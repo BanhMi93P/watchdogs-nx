@@ -401,11 +401,38 @@ public:
         if (paths.game_data_root.empty()) {
             const auto folder = rex::filesystem::GetExecutableFolder();
             std::error_code ec;
-            for (const char* name : {"game", "game_root", "disc1"}) {
-                const auto extracted = folder / name;
-                if (!folder.empty() && std::filesystem::is_directory(extracted, ec)) {
-                    paths.game_data_root = extracted;
-                    break;
+            if (!folder.empty()) {
+                const std::vector<std::filesystem::path> play_candidates = {
+                    folder / "game",
+                    folder / "game" / "disc2",
+                    folder / "game" / "Disc2",
+                    folder / "disc2",
+                    folder / "Disc2",
+                    folder / "game_root",
+                    folder / "game_root" / "disc2",
+                    folder / "game_root" / "Disc2",
+                };
+                auto has_play_disc_files = [](const std::filesystem::path& dir) {
+                    std::error_code fec;
+                    return std::filesystem::is_regular_file(dir / "early_loc.xml", fec) ||
+                           std::filesystem::is_regular_file(dir / "game.xex", fec);
+                };
+                for (const auto& cand : play_candidates) {
+                    if (std::filesystem::is_directory(cand, ec) && has_play_disc_files(cand)) {
+                        paths.game_data_root = cand;
+                        break;
+                    }
+                    ec.clear();
+                }
+                if (paths.game_data_root.empty()) {
+                    for (const char* name : {"game", "disc2", "game_root", "disc1"}) {
+                        const auto extracted = folder / name;
+                        if (std::filesystem::is_directory(extracted, ec)) {
+                            paths.game_data_root = extracted;
+                            break;
+                        }
+                        ec.clear();
+                    }
                 }
             }
         }
@@ -510,14 +537,26 @@ private:
         if (!rt || !vfs) return;
 
         const auto& game_root = rt->game_data_root();
+        REXLOG_INFO("[watchdogs] game_data_root={}", game_root.string());
         const auto parent_root = game_root.parent_path();
+        const auto exe_dir = rex::filesystem::GetExecutableFolder();
         const std::vector<std::filesystem::path> candidates = {
             game_root / "installation1",
             game_root / "installation2",
             parent_root / "disc1" / "installation1",
             parent_root / "disc1" / "installation2",
+            parent_root / "Disc1" / "installation1",
+            parent_root / "Disc1" / "installation2",
             parent_root / "disc2" / "installation1",
             parent_root / "disc2" / "installation2",
+            exe_dir / "game" / "installation1",
+            exe_dir / "game" / "installation2",
+            exe_dir / "game" / "disc1" / "installation1",
+            exe_dir / "game" / "disc1" / "installation2",
+            exe_dir / "disc1" / "installation1",
+            exe_dir / "disc1" / "installation2",
+            exe_dir / "Disc1" / "installation1",
+            exe_dir / "Disc1" / "installation2",
         };
         std::vector<std::filesystem::path> mounted_canonical;
         for (const auto& dir : candidates) {

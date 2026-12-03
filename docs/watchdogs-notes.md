@@ -32,11 +32,15 @@ Game-specific fixes, censuses, XDK `2.0.21256.16384` hook/offset findings, and d
   - Built native `deko3d`-only (`REXGLUE_SWITCH_NVK=OFF`) ELF (`197,176,976` B), map (`85,554,627` B), NACP (`16,384` B), and NRO (`160,358,453` B / `152.93 MB`).
   - Verified `NRO0` + `ASET` JPEG icon + UTF-8 NACP (`Watch Dogs` | `Bánh Mì` | `1.0.0`), embedded builtin TOML, `dkDeviceCreate` / `plume::Deko3DDevice` / `WatchDogsStartupDialog` / `resolve_fmt8_ps` / `tiled_8_32_alias_ps` symbols, and `switch_vulkan_stubs` with `0` `libvulkan.a` linkage.
 - **Release Package (`tools/package_switch_watchdogs.ps1` -> `G:\!Project\!port\Watch Dogs\output\`):**
-  - `watchdogs_nx.nro` (`152.93 MB`, `md5=d08523e310f3c20db4acef2ca89b484a`)
+  - `watchdogs_nx.nro` (`152.94 MB`, `md5=5c61fef3e121866876b104c3edaedffc`)
   - `deko3d_glsl.bin` (`63.20 MB`, `md5=648a00359dcf7e8d31b1a5c338190965`)
   - `deko3d_shaders.bin` (`328.50 MB`, `md5=b4fe488a294238f5801c635b23f5d398`)
   - `deko3d_shaders.bin.idx` (`0.36 MB`, `md5=b567bb49593c157beec507e8ed6aafe1`)
-  - `watchdogs-nx-v1.0.0.zip` (`231.41 MB`, `md5=062a9c7ee6e5dee03bf8d7f13c992583`, `symbols/` and `log/`/`logs/` excluded for SD card; `symbols/watchdogs_nx.{elf,map}` preserved outside the ZIP).
+  - ZIP creation is opt-in via `-Zip` (not created during test iterations); `symbols/watchdogs_nx.{elf,map}` kept beside the staged folder.
+- **BUG-007 (Fixed — Switch `Disc Read Error` / `game:\early_loc.xml` missing):**
+  - **Symptom & Log (`output/watchdogs-nx/log/renut_001.log`):** After Update/DLC installation and splash, TU1 booted cleanly into `update:\disc001\game.xex` then triggered `XamShowDirtyDiscErrorUI` due to `[NtCreateFile] FAILED: path='game:\early_loc.xml' -> 0xc000000f`.
+  - **Root Cause:** `early_loc.xml` resides on Watch Dogs Disc 2 (Play Disc), while Disc 1 (Install Disc) only contains `installation1/` and `installation2/`. Previously `OnConfigurePaths` checked `{"game", "game_root", "disc1"}` by directory existence only, so an empty `game/`, a nested `game/disc2/`, or a side-by-side `disc1/` + `disc2/` layout pointed `game:` away from the Play Disc.
+  - **Fix:** Updated `OnConfigurePaths` (`app/src/renut_app.h`) to probe `game/`, `game/disc2/`, `disc2/`, `game_root/`, `game_root/disc2/` for `early_loc.xml` or `game.xex`, expanded `MountWatchDogsDiscLayers` to mount `installation1/` & `installation2/` across both `game_data_root` and `exe_dir` layouts, added `license_mask = 1` + `kernel_scatter_read_offset_zero = true` to `app/watchdogs_switch_defaults.toml`, and clarified Disc 1 + Disc 2 SD card layouts in `README_INSTALL.txt`.
 - **BUG-006 (Fixed — Switch installer crash in `eh_globals_dtor`):**
   - **Symptom & Log (`output/watchdogs-nx/log/rex_crash.log`):** On real Switch at the installer screen (`watchdogs_nx.nro`), `image+0x7cfe3f4` (`eh_globals_dtor(void* x0 = 0xffffff04179f1cdf)`) faulted via `threadExit` (`image+0x7e8e070`) <- `__syscall_thread_exit` (`image+0x7ea2154`) <- `_EntryWrap` (`image+0x7e8e168`) when a short-lived thread exited after `apm_thread_` / startup initialization.
   - **Root Cause:** `libnx 4.9.0`'s `_EntryWrap` leaves the 27 TLS slots at `armGetTls() + 0x108..0x1e0` uninitialized; when `threadExit()` runs `eh_globals_dtor` on non-null garbage in `tls_array[0]`, `ldr x19, [x0]` faults.

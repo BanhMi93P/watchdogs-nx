@@ -1,4 +1,4 @@
-﻿# Watch Dogs (TU1) - Package Nintendo Switch SD Card Release & ZIP
+# Watch Dogs (TU1) - Package Nintendo Switch SD Card Release & ZIP
 param(
     [string]$BuildDir = 'app\out\switch',
     [string]$OutRoot  = 'G:\!Project\!port\Watch Dogs\output',
@@ -72,9 +72,13 @@ Watch Dogs (Title Update 1, 555308B7) - Nintendo Switch (`deko3d`) SD Card Guide
    - Thu muc rong cho du lieu Xbox 360 cua ban: `game/`, `Update/`, `dlc/`
 
 3. Cach chep du lieu Xbox 360 Watch Dogs (Title ID `555308B7`) cua ban:
-   - **Base game (BAT BUOC):** Chep toan bo file Xbox 360 Disc 1 + Disc 2 da giai nen (`default.xex`, `installation1/`, `installation2/`, ...) vao:
-       sdmc:/switch/watchdogs-nx/game/
-     (Hoac dat `disc1/` va `disc2/` canh nhau truc tiep trong `sdmc:/switch/watchdogs-nx/`.)
+   - **Base game (BAT BUOC — can DU Disc 1 Install Disc + Disc 2 Play Disc):**
+     + **Disc 2 (Play Disc — BAT BUOC co `early_loc.xml`, `game.xex`, `sound_*.dat`):**
+     + **Disc 1 (Install Disc — `installation1/`, `installation2/`):**
+     Ban co the dat theo 1 trong 3 cach sau (NRO tu dong nhan dien dung `Disc 2` va mount `installation1/2`):
+       - Cach 1 (Gop chung): Chep ca Disc 1 + Disc 2 (de Disc 2 ghi de) vao `sdmc:/switch/watchdogs-nx/game/`.
+       - Cach 2 (Tach trong game/): Dat `disc1/` va `disc2/` vao ben trong `sdmc:/switch/watchdogs-nx/game/`.
+       - Cach 3 (De ngang hang): Dat `disc1/` va `disc2/` ngay canh NRO trong `sdmc:/switch/watchdogs-nx/`.
    - **Title Update 1 (BAT BUOC — MediaID 3547CA94, `tu00000003_00000000`):**
      Chep file STFS Title Update 1 goc vao:
        sdmc:/switch/watchdogs-nx/Update/
