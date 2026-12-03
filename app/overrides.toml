@@ -25,3 +25,13 @@ indirect_calls = []
 "0x837F4198" = { }  # 5-insn leaf (tail of 0x8388D098)
 "0x837F4330" = { }  # 2-insn leaf (tail of 0x83898AC8)
 "0x83F23078" = { }  # 2-insn leaf (tail of 0x83C337E8)
+# Second codegen validation: remaining adjustor thunk (0x83898AA8 from 0x83898B14) + verified sibling thunks & blr leaves in 0x83898A98..0x83898AC8 gap:
+"0x83898AA8" = { }  # 2-insn adjustor thunk -> 0x837F4310 (from 0x83898B14)
+"0x837F4310" = { }  # 4-insn leaf (tail of 0x83898AA8)
+"0x83898A98" = { }  # 2-insn adjustor thunk -> 0x837F4308
+"0x837F4308" = { }  # leaf (tail of 0x83898A98)
+"0x83898AB0" = { }  # 2-insn adjustor thunk -> 0x837F4320
+"0x837F4320" = { }  # leaf (tail of 0x83898AB0)
+"0x83898AB8" = { }  # 2-insn adjustor thunk -> 0x837F4320
+"0x83898AC0" = { }  # 2-insn adjustor thunk -> 0x837F4338
+"0x837F4338" = { }  # leaf (tail of 0x83898AC0)
