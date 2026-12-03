@@ -358,19 +358,24 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
   std::string xex_image = "game:\\default.xex";
   OnLoadXexImage(xex_image);
 
-  // Mirrors the game:\ / d:\ -> game_data_root mapping in Runtime::SetupVfs.
+  // Mirrors the game:\ / d:\ -> game_data_root and update:\ -> update_data_root mapping in Runtime::SetupVfs.
   {
     constexpr std::string_view kGameDevice = "game:\\";
     constexpr std::string_view kDDevice = "d:\\";
+    constexpr std::string_view kUpdateDevice = "update:\\";
     std::string_view tail = xex_image;
+    std::filesystem::path host_base = paths.game_data_root;
     if (tail.starts_with(kGameDevice)) {
       tail.remove_prefix(kGameDevice.size());
     } else if (tail.starts_with(kDDevice)) {
       tail.remove_prefix(kDDevice.size());
+    } else if (tail.starts_with(kUpdateDevice)) {
+      tail.remove_prefix(kUpdateDevice.size());
+      host_base = paths.update_data_root;
     }
     std::string host_tail{tail};
     std::replace(host_tail.begin(), host_tail.end(), '\\', '/');
-    auto xex_host = paths.game_data_root / host_tail;
+    auto xex_host = host_base / host_tail;
     if (!std::filesystem::is_regular_file(xex_host)) {
       auto msg = fmt::format("Entrypoint XEX not found: {}", xex_host.string());
       REXLOG_ERROR("{}", msg);

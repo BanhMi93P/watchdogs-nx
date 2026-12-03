@@ -31,7 +31,12 @@
 #include "me/me_native_system.h"
 #include "watchdogs_startup_overlay.h"
 
+namespace watchdogs {
+void RegisterExtraThunks(rex::runtime::FunctionDispatcher* fd);
+}
+
 REXCVAR_DECLARE(std::string, profile);
+REXCVAR_DECLARE(std::string, update_data_root);
 // banjo-nx (2026-10-16): Renut's Direct3D-level renderer, the boot choice banjo_renderer = "renut"
 // (app/src/renut_engine/gpu, tools/renut_gpu_import.py, docs/renut-renderer-port.md).
 #if BANJO_RENUT_RENDERER
@@ -272,12 +277,31 @@ public:
     void StartRenutRenderer() {}
 #endif
 
+    void OnLoadXexImage(std::string& xex_image) override {
+        auto* rt = runtime();
+        if (!rt) return;
+        std::error_code ec;
+        const auto& upd = rt->update_data_root();
+        const auto& game = rt->game_data_root();
+        if (!upd.empty() && std::filesystem::is_regular_file(upd / "disc001" / "game.xex", ec)) {
+            xex_image = "update:\\disc001\\game.xex";
+        } else if (!upd.empty() && std::filesystem::is_regular_file(upd / "game.xex", ec)) {
+            xex_image = "update:\\game.xex";
+        } else if (!game.empty() && std::filesystem::is_regular_file(game / "game.xex", ec)) {
+            xex_image = "game:\\game.xex";
+        }
+        REXLOG_INFO("[watchdogs] Selected entrypoint XEX: {}", xex_image);
+    }
+
     void OnPostSetup() override {
         REXLOG_INFO("[build] {}", RexAppBuildStamp());  // port 193 (TFU-nx's): ties this log to its build
         // blur-nx (2026-11-17, #220; renut-ultimate port 151): the small-block arena, blur_small_alloc_mb (32 MB by
         // default, Blur's size; 0 in a game's toml turns it off). Before the DLC install, as Blur has it.
         blur::small_alloc::Enable();
         MountWatchDogsDiscLayers();
+        if (runtime()) {
+            watchdogs::RegisterExtraThunks(runtime()->function_dispatcher());
+        }
         // katamari-nx (2026-10-31): DLC packages in the "dlc" folder next to the NRO / exe installed before the game
         // starts (reNut upstream's installer, renut_engine/dlc_install.cpp, as banjo-nx does).
         renut::dlc::InstallPackages(runtime());
@@ -394,7 +418,21 @@ public:
         std::function<void(rex::PathConfig)> resume) override
     {
         StartRenutRenderer();
-        auto run_startup = [this, resume](rex::PathConfig resolved) {
+        auto resolve_update_root = [](rex::PathConfig& cfg) {
+            if (!cfg.update_data_root.empty()) return;
+            const std::string upd_cvar = REXCVAR_GET(update_data_root);
+            if (!upd_cvar.empty()) {
+                cfg.update_data_root = upd_cvar;
+                return;
+            }
+            std::error_code uec;
+            const auto exe_upd = rex::filesystem::GetExecutableFolder() / "Update";
+            if (std::filesystem::is_regular_file(exe_upd / "disc001" / "game.xex", uec)) {
+                cfg.update_data_root = exe_upd;
+            }
+        };
+        auto run_startup = [this, resume, resolve_update_root](rex::PathConfig resolved) {
+            resolve_update_root(resolved);
             renut::dlc::SetUserDataRoot(resolved.user_data_root);
             if (!startup_dialog_) {
                 app_context().CallInUIThreadDeferred(
@@ -435,12 +473,25 @@ public:
         std::function<void(rex::PathConfig)> resume) override
     {
         StartRenutRenderer();
-        if (!startup_dialog_) {
-            return rex::ReXApp::OnFinalizePaths(defaults, std::move(resume));
+        rex::PathConfig resolved = defaults;
+        if (resolved.update_data_root.empty()) {
+            const std::string upd_cvar = REXCVAR_GET(update_data_root);
+            if (!upd_cvar.empty()) {
+                resolved.update_data_root = upd_cvar;
+            } else {
+                std::error_code uec;
+                const auto exe_upd = rex::filesystem::GetExecutableFolder() / "Update";
+                if (std::filesystem::is_regular_file(exe_upd / "disc001" / "game.xex", uec)) {
+                    resolved.update_data_root = exe_upd;
+                }
+            }
         }
-        renut::dlc::SetUserDataRoot(defaults.user_data_root);
+        if (!startup_dialog_) {
+            return rex::ReXApp::OnFinalizePaths(resolved, std::move(resume));
+        }
+        renut::dlc::SetUserDataRoot(resolved.user_data_root);
         startup_dialog_->Begin(
-            defaults,
+            resolved,
             [this, resume](rex::PathConfig final_paths) {
                 app_context().CallInUIThreadDeferred([resume, final_paths = std::move(final_paths)]() mutable {
                     renut::dlc::SetUserDataRoot(final_paths.user_data_root);

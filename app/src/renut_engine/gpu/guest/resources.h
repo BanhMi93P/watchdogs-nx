@@ -163,6 +163,11 @@ void PrefetchShaderBehind(u32 shader_va);
 // Requires State().mutex.
 void ReleaseGuestShaderLocked(u32 shader_va);
 
+// Looks up or drops a native guest vertex declaration (D3DDevice_CreateVertexDeclaration).
+// Requires State().mutex.
+VertexDeclarationRecord *FindDeclarationLocked(u32 declaration_va);
+void ReleaseGuestDeclarationLocked(u32 declaration_va);
+
 // blur-nx (2026-11-13, #13's fix, banjo_renut_deferred_narrow): the cache entry of the in-place shader of 'kind' last
 // registered at 'shader_va' (XGRegisterVertexShader/PixelShader), for a capture made on a game thread (the render
 // thread's own map, FindShaderLocked's, is not read there). False when no such shader is registered there; '*entry' is

@@ -195,6 +195,7 @@ constexpr u32 kPixelShaderPhysical = 0x18;
 // Guest shader objects registered in place, by object address. The render
 // thread's (State().mutex).
 std::unordered_map<u32, std::unique_ptr<ShaderRecord>> g_guest_shaders;
+std::unordered_map<u32, std::unique_ptr<VertexDeclarationRecord>> g_guest_declarations;
 
 // Recent FindShaderLocked results (two lookups a draw otherwise, one under a
 // shared lock). An entry goes when its shader does (ForgetShader): both kinds
@@ -422,6 +423,24 @@ void ReleaseGuestShaderLocked(u32 shader_va) {
   }
   g_guest_shaders.erase(it);
   ForgetShader(shader_va);
+}
+
+VertexDeclarationRecord *FindDeclarationLocked(u32 declaration_va) {
+  if (!declaration_va)
+    return nullptr;
+  if (auto *record = FindRecord<VertexDeclarationRecord>(declaration_va, RecordKind::VertexDeclaration))
+    return record;
+  auto it = g_guest_declarations.find(declaration_va);
+  return it != g_guest_declarations.end() ? it->second.get() : nullptr;
+}
+
+void ReleaseGuestDeclarationLocked(u32 declaration_va) {
+  auto it = g_guest_declarations.find(declaration_va);
+  if (it == g_guest_declarations.end())
+    return;
+  InvalidateFastDrawForRecordLocked(it->second.get());
+  ForgetVertexDeclarationLocked(declaration_va);
+  g_guest_declarations.erase(it);
 }
 
 void BuildDeclarationLayout(VertexDeclarationRecord &declaration) {

@@ -1,0 +1,30 @@
+game_data_root = "G:/!Project/!port/Watch Dogs/disc2"
+update_data_root = "G:/!Project/!port/Watch Dogs/dlc-update/update"
+user_data_root = "G:/!Project/!port/Watch Dogs/watchdogs-nx/out/pc_user"
+banjo_renderer = "renut"
+renut_gpu_backend = "vulkan"
+gpu_plugin = ""
+masseffect_renderer_native = false
+license_mask = 1
+mnk_mode = true
+banjo_mnk_pad_keystrokes = true
+audio_mute = false
+fullscreen = false
+window_width = 1280
+window_height = 720
+video_mode_width = 1280
+video_mode_height = 720
+window_start_minimized = false
+renut_resolution = "720p"
+profile = "default"
+gpu_allow_invalid_fetch_constants = true
+kernel_scatter_read_offset_zero = true
+
+# Fixed 720p (no dynamic scaling on PC)
+banjo_renut_dynamic_resolution = false
+banjo_renut_dynamic_resolution_handheld = false
+banjo_renut_dynamic_resolution_docked = false
+banjo_renut_render_height_handheld = 720
+banjo_renut_render_height_docked = 720
+banjo_renut_display_height_docked = 720
+blur_small_alloc_mb = 0

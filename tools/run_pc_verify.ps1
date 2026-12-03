@@ -27,8 +27,7 @@ if ((Test-Path $cache) -and (Select-String -Path $cache -Pattern '^SASRT_HOT_IN_
 # Port 511 (vivapinata-nx 4d7d1d1c, 2026-12-02): the script's own keys in $runKeys. PowerShell's names ignore case, so a
 # `$extra` here was the -Extra parameter itself: it replaced the caller's keys, then `$extra += " $Extra"` appended the
 # script's string to itself (every key twice: CLI11 refused --banjo_renderer given twice, and no capture started).
-$runKeys = "--banjo_cpu_verify=true --banjo_hot_guard_calls=4000 --banjo_hot_guard_period=1 " +
-           "--katamari_hand_transform_chain_verify=true --katamari_hand_sphere_box=true"
+$runKeys = "--banjo_cpu_verify=true --banjo_hot_guard_calls=4000 --banjo_hot_guard_period=1"
 # renut-ultimate (port 70, 2026-11-10): an empty --input_script= stopped the run at the command line ("1 required TEXT
 # missing"), so the documented command without -Script never started.
 if ($Extra) { $runKeys += " $Extra" }

@@ -1787,7 +1787,10 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
   alignment = rex::round_up(alignment, page_size_);
   uint32_t page_count = get_page_count(size, page_size_, page_size_shift_);
   low_address = std::max(heap_base_, rex::align(low_address, alignment));
-  high_address = std::min(heap_base_ + (heap_size_ - 1), rex::align(high_address, alignment));
+  // watchdogs-nx: high_address is an inclusive upper byte bound (e.g. max_addr_range = 0x19C50FFF)
+  // converted to high_page_number via right-shift below; rounding it UP with rex::align adds an extra
+  // page past max_addr_range and shifts top-down ranged physical allocations up by +page_size.
+  high_address = std::min(heap_base_ + (heap_size_ - 1), high_address);
   if (high_address < low_address) {
     REXSYS_ERROR("BaseHeap::Alloc invalid requested range");
     return false;

@@ -144,19 +144,19 @@ constexpr u32 kRingDataSize = 1u << 20;
 // offsets into the device allocation.
 // Byte whose 0x80 bit marks a device without GPU hardware (its device-type-2
 // path sets it); D3D's code skips hardware work for it.
-constexpr u32 kDeviceOffsetFlags = 10940;
+constexpr u32 kDeviceOffsetFlags = 11068;  // Watch Dogs XDK 21256 (native::off::Flags)
 constexpr u8 kDeviceFlagNoHardware = 0x80;
-// Byte whose 0x2 bit makes CDevice::SetFence (0x82246420) write each fence's
+// Byte whose 0x2 bit makes CDevice::SetFence write each fence's
 // completion value itself instead of waiting for the GPU to. The title device
 // runs without it once created: its fences complete on the render thread.
-constexpr u32 kDeviceOffsetFlags2 = 10941;
+constexpr u32 kDeviceOffsetFlags2 = 11069;  // Watch Dogs XDK 21256 (native::off::Flags1)
 constexpr u8 kDeviceFlagImmediateFences = 0x02;
 // Pointer to the completed-fence word IsFencePending / BlockOnFence read.
-constexpr u32 kDeviceOffsetFenceCompletion = 10896;
+constexpr u32 kDeviceOffsetFenceCompletion = 11024;  // Watch Dogs XDK 21256 (native::off::FenceCompletion)
 // Nonzero while a KickOff is in progress (BlockOnFence does not kick then).
-constexpr u32 kDeviceOffsetInKickOff = 13216;  // katamari-nx: 13232->13216
+constexpr u32 kDeviceOffsetInKickOff = 13600;  // Watch Dogs XDK 21256 (sub_8241D8C0)
 // Side buffer (0x12C0 bytes) every device gets.
-constexpr u32 kDeviceOffsetSideBuffer = 16704;  // katamari-nx: 16728->16704
+constexpr u32 kDeviceOffsetSideBuffer = 17136;  // Watch Dogs XDK 21256 (native::off::SideBuffer)
 constexpr u32 kSideBufferSize = 0x12C0;
 // Set to -1 by the device-type-2 path.
 constexpr u32 kDeviceOffsetsMinusOne[] = {21968, 21972, 15340};
@@ -169,8 +169,8 @@ constexpr u32 kDeviceOffsetCriticalSection0 = 15348;
 constexpr u32 kDeviceOffsetCriticalSection1 = 15376;
 constexpr u32 kDeviceOffsetPerfFrequency = 21996;
 constexpr u32 kDeviceOffsetTitleMinusOne = 23792;
-// Import slot holding the address of the kernel's VdGlobalDevice variable (sub_824E0600).
-constexpr u32 kVdGlobalDeviceImportSlot = 0x82000A64;
+// Import slot holding the address of the kernel's VdGlobalDevice variable (xboxkrnl:0x1be; 0x82000A64 is VdGlobalXamDevice).
+constexpr u32 kVdGlobalDeviceImportSlot = 0x82000A68;
 // The device's gamma (+0x3C30 here: red, green, blue, 256 words each) for the display to pick up.
 constexpr u32 kDeviceOffsetGammaRamp = 0x3C30;
 // SetScalerParameters' copy of the scaler parameters (+0x3730 = 14128 in sub_824DE5F8),
@@ -1087,13 +1087,22 @@ void D3DDevice_Swap_hook(u32 device_va, u32 front_buffer, u32 parameters) {
       for (int i = 0; i < 4; ++i)
         scaler[i] = i32(u32(p[i]));
   }
-  render_thread::QueueFrame([front_buffer, swap_ordinal, scaler] {
+  bool has_front_fetch = false;
+  d3d::TextureFetchConstant front_fetch{};
+  if (const auto *hdr = front_buffer ? GuestPtr<const d3d::BaseTexture>(front_buffer) : nullptr) {
+    front_fetch = hdr->Format;
+    has_front_fetch = true;
+  }
+  render_thread::QueueFrame([front_buffer, swap_ordinal, scaler, has_front_fetch, front_fetch] {
     PresentImage image;
     {
       std::lock_guard lock(State().mutex);
-      image = crop ? FrontBufferImageLocked(front_buffer, scaler.data()) : FrontBufferImageLocked(front_buffer);
+      u32 resolved_va = front_buffer;
+      const d3d::TextureFetchConstant *fetch_ptr = has_front_fetch ? &front_fetch : nullptr;
+      image = crop ? FrontBufferImageLocked(front_buffer, scaler.data(), fetch_ptr, &resolved_va)
+                   : FrontBufferImageLocked(front_buffer, fetch_ptr, &resolved_va);
       if (image.texture)
-        State().last_front_buffer = front_buffer;
+        State().last_front_buffer = resolved_va;
       if (!after) {
         AdvanceTextureFrameLocked();
         AdvanceStreamCacheFrameLocked();
@@ -1499,7 +1508,7 @@ void WatchDogsCreateDevice(PPCContext &ctx, uint8_t *base) {
     return;
   }
   if (!g_ring_sink)
-    g_ring_sink = records::AllocPhysicalBlock(kRingSinkSize);
+    g_ring_sink = records::AllocPhysicalBlock(RingSinkSize());
   if (!g_ring_data)
     g_ring_data = records::AllocPhysicalBlock(kRingDataSize);
   const u32 fence_va = records::AllocPhysicalBlock(0x80 + 0x20);
@@ -1508,7 +1517,7 @@ void WatchDogsCreateDevice(PPCContext &ctx, uint8_t *base) {
     ctx.r3.u64 = kE_OUTOFMEMORY;
     return;
   }
-  std::memset(GuestPtr<u8>(g_ring_sink), 0, kRingSinkSize);
+  std::memset(GuestPtr<u8>(g_ring_sink), 0, RingSinkSize());
   std::memset(GuestPtr<u8>(fence_va), 0, 0x80 + 0x20);
 
   // Create Watch Dogs's no-hardware device using its own CreateDevice so all XDK 21256

@@ -14131,7 +14131,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     declaration_from_va = declaration_va != 0;
     if (declaration_va) {
       if (declaration_va != g_last_declaration_va) {
-        g_last_declaration = FindRecord<VertexDeclarationRecord>(declaration_va, RecordKind::VertexDeclaration);
+        g_last_declaration = FindDeclarationLocked(declaration_va);
         g_last_declaration_va = g_last_declaration ? declaration_va : 0;
       }
       declaration = g_last_declaration_va == declaration_va ? g_last_declaration : nullptr;
@@ -17194,7 +17194,7 @@ void S4CaptureDrawLocked(const GuestDevice &device, const DrawCall &call, const 
     x += fmt::format("  vs inputs ({}):{}\n", vs->entry->vertexInputCount, inputs);
     const u32 decl_va = device.U32(d3d::kDeviceOffsetVertexDeclaration);
     const VertexDeclarationRecord *decl =
-        decl_va ? FindRecord<VertexDeclarationRecord>(decl_va, RecordKind::VertexDeclaration) : nullptr;
+        decl_va ? FindDeclarationLocked(decl_va) : nullptr;
     std::string elements;
     if (decl)
       for (const GuestVertexElement &e : decl->elements)
@@ -17759,8 +17759,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   const u32 *shader_strides = nullptr;  // see GetStreamSource
   if (declaration_va) {
     if (declaration_va != g_last_declaration_va) {
-      g_last_declaration =
-          FindRecord<VertexDeclarationRecord>(declaration_va, RecordKind::VertexDeclaration);
+      g_last_declaration = FindDeclarationLocked(declaration_va);
       g_last_declaration_va = g_last_declaration ? declaration_va : 0;
     }
     declaration = g_last_declaration_va == declaration_va ? g_last_declaration : nullptr;
@@ -24505,12 +24504,45 @@ bool FrontBufferWrittenLocked(u32 texture_va) {
   return texture && texture->texture && texture->gpu_written;
 }
 
+namespace {
+
+HostTexture *FindFrontBufferTextureLocked(u32 texture_va, const d3d::TextureFetchConstant *front_fetch) {
+  HostTexture *texture = FindHostTextureLocked(texture_va);
+  if (texture && texture->texture && texture->slot != UINT32_MAX)
+    return texture;
+  const d3d::TextureFetchConstant *fetch_ptr = front_fetch;
+  if (!fetch_ptr && texture_va) {
+    if (const auto *hdr = GuestPtr<const d3d::BaseTexture>(texture_va))
+      fetch_ptr = &hdr->Format;
+  }
+  if (fetch_ptr) {
+    if (HostTexture *aliased = FindResolvedTextureByFetchLocked(*fetch_ptr)) {
+      static uint32_t logged_hit = 0;
+      if (logged_hit++ < 4) {
+        const TextureFetch f = TextureFetch::FromHeader(*fetch_ptr);
+        RGPU_INFO("[front] alias hit #{}: swap_va={:08X} -> resolved_va={:08X} page={:X} ({}x{})", logged_hit,
+                  texture_va, aliased->guest_va, f.BasePage(), aliased->width, aliased->height);
+      }
+      return aliased;
+    }
+  }
+  LogFrontBufferMissLocked(texture_va, fetch_ptr);
+  return nullptr;
+}
+
+}  // namespace
+
 // Port 169 (from fnxf_xiii, banjo_renut_scaler_crop): the scaler's source rect, the part of the front buffer the video
 // hardware scans out and stretches to the screen. A game that renders below 720p into a corner of its front buffer
 // was shown whole (its frame in a corner of the window). Only a rect from the corner, inside the texture.
-PresentImage FrontBufferImageLocked(u32 texture_va, const i32 scaler[4]) {
-  PresentImage image = FrontBufferImageLocked(texture_va);
-  const HostTexture *texture = image.texture ? FindHostTextureLocked(texture_va) : nullptr;
+PresentImage FrontBufferImageLocked(u32 texture_va, const i32 scaler[4],
+                                    const d3d::TextureFetchConstant *front_fetch,
+                                    u32 *resolved_va_out) {
+  u32 resolved_va = texture_va;
+  PresentImage image = FrontBufferImageLocked(texture_va, front_fetch, &resolved_va);
+  if (resolved_va_out)
+    *resolved_va_out = resolved_va;
+  const HostTexture *texture = image.texture ? FindHostTextureLocked(resolved_va) : nullptr;
   if (!texture)
     return image;
   const i32 x1 = scaler[0], y1 = scaler[1], x2 = scaler[2], y2 = scaler[3];
@@ -24530,10 +24562,13 @@ PresentImage FrontBufferImageLocked(u32 texture_va, const i32 scaler[4]) {
   return image;
 }
 
-PresentImage FrontBufferImageLocked(u32 texture_va) {
-  NoteScanOut(texture_va);  // ssasr-nx (2026-12-01, ssasr_scanout_rows_handover)
+PresentImage FrontBufferImageLocked(u32 texture_va, const d3d::TextureFetchConstant *front_fetch,
+                                    u32 *resolved_va_out) {
+  HostTexture *texture = FindFrontBufferTextureLocked(texture_va, front_fetch);
+  NoteScanOut(texture ? texture->guest_va : texture_va);  // ssasr-nx (2026-12-01, ssasr_scanout_rows_handover)
+  if (resolved_va_out && texture)
+    *resolved_va_out = texture->guest_va;
   PresentImage image;
-  HostTexture *texture = FindHostTextureLocked(texture_va);
   if (!texture || !texture->texture || texture->slot == UINT32_MAX)
     return image;
   image.texture = texture->texture.get();

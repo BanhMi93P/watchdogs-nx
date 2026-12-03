@@ -360,6 +360,9 @@ HostTexture *GetDepthSliceScratchLocked(const HostTexture &like);
 
 // Existing host texture for a guest texture VA, or nullptr.
 HostTexture *FindHostTextureLocked(u32 texture_va);
+// Existing resolve target matching a guest texture header's GPU base page, or nullptr.
+HostTexture *FindResolvedTextureByFetchLocked(const d3d::TextureFetchConstant &header_format);
+void LogFrontBufferMissLocked(u32 texture_va, const d3d::TextureFetchConstant *header_format);
 // vivapinata-nx (2026-11-11): 't''s texels as stored (no swizzle, no red-blue swap), or kInvalidDescriptor.
 uint32_t RawViewSlotLocked(HostTexture &t);
 

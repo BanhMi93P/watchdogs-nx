@@ -10,7 +10,9 @@
 # (a fresh profile: an empty folder); -License N passes --license_mask=N (an XBLA game: 1 the full game, 0 the
 # trial; the SDK's default is 0). Not given: not passed.
 param([int]$Seconds = 90, [string]$Name = "run", [int]$Every = 15, [string]$Extra = "", [switch]$Visible,
-      [string]$Game = "D:/beautifulkatamari/game", [int]$License = -1, [string]$UserData = "")
+      [string]$Game = "G:/!Project/!port/Watch Dogs/disc2",
+      [string]$Update = "G:/!Project/!port/Watch Dogs/dlc-update/update",
+      [int]$License = -1, [string]$UserData = "")
 $root = Split-Path -Parent $PSScriptRoot
 $dir = Join-Path $root "app\out\pc"
 $exe = Join-Path $dir "renut.exe"
@@ -22,6 +24,7 @@ $min = if ($Visible) { "false" } else { "true" }
 $args = @("--log_file=$log", "--audio_mute=true", "--window_start_minimized=$min", "--fullscreen=false",
           "--game_data_root=$Game", "--user_data_root=$(if ($UserData) { $UserData } else { "$root/out/pc_user" })",
           "--nfsmw_captura_cada_s=$Every", "--nfsmw_captura_max=60", "--log_file_writer=false") +
+        @(if ($Update) { "--update_data_root=$Update" }) +
         @(if ($License -ge 0) { "--license_mask=$License" }) +
         @($Extra -split ' ' | Where-Object { $_ })
 # banjo-nx (2026-11-19): Start-Process joins -ArgumentList's elements with spaces and quotes none of them, so a path

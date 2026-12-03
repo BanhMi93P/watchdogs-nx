@@ -258,6 +258,7 @@ set(RENUT_SOURCES
     # PNG captures of the presented game image (nfsmw_captura_cada_s), from nfsmw-nx: for testing.
     src/native/nfsmw_nativo_captura.cpp
     src/watchdogs_startup_overlay.cpp
+    src/watchdogs_thunks.cpp
     generated/watchdogs_embedded_assets.cpp
 )
 

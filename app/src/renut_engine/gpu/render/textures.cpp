@@ -2450,6 +2450,61 @@ HostTexture *FindHostTextureLocked(u32 texture_va) {
   return it != g_textures.end() ? it->second.get() : nullptr;
 }
 
+HostTexture *FindResolvedTextureByFetchLocked(const d3d::TextureFetchConstant &header_format) {
+  const TextureFetch fetch = TextureFetch::FromHeader(header_format);
+  if (!fetch.IsTexture())
+    return nullptr;
+  const u32 page = fetch.BasePage();
+  if (auto it = g_resolve_targets.find(page); it != g_resolve_targets.end()) {
+    HostTexture *t = it->second;
+    if (t && t->texture && t->slot != UINT32_MAX)
+      return t;
+  }
+  if (auto p = g_resolve_targets_previous.find(page); p != g_resolve_targets_previous.end()) {
+    for (HostTexture *t : p->second) {
+      if (t && t->texture && t->slot != UINT32_MAX)
+        return t;
+    }
+  }
+  return nullptr;
+}
+
+void LogFrontBufferMissLocked(u32 texture_va, const d3d::TextureFetchConstant *header_format) {
+  static uint32_t logged = 0;
+  if (logged++ >= 8)
+    return;
+  bool is_tex = false;
+  u32 page = 0, w = 0, h = 0, depth = 0, fmt = 0;
+  u32 dw0 = 0, dw1 = 0, dw2 = 0, dw3 = 0, dw4 = 0, dw5 = 0;
+  if (header_format) {
+    const TextureFetch fetch = TextureFetch::FromHeader(*header_format);
+    is_tex = fetch.IsTexture();
+    page = fetch.BasePage();
+    fmt = u32(fetch.Format());
+    if (is_tex)
+      fetch.Size(w, h, depth);
+    dw0 = header_format->dword[0];
+    dw1 = header_format->dword[1];
+    dw2 = header_format->dword[2];
+    dw3 = header_format->dword[3];
+    dw4 = header_format->dword[4];
+    dw5 = header_format->dword[5];
+  }
+  std::string sample_rts;
+  uint32_t shown = 0;
+  for (const auto &[rt_page, t] : g_resolve_targets) {
+    if (shown++ >= 6)
+      break;
+    if (t) {
+      sample_rts += fmt::format(" [page={:X}->va={:08X} {}x{} fmt={}]", rt_page, t->guest_va, t->width, t->height,
+                                u32(t->guest_format));
+    }
+  }
+  RGPU_WARN("[front] miss #{}: va={:08X} has_fetch={} is_tex={} page={:X} {}x{} fmt={} dw=[{:08X} {:08X} {:08X} {:08X} {:08X} {:08X}] textures={} resolve_targets={}{}",
+            logged, texture_va, header_format != nullptr, is_tex, page, w, h, fmt, dw0, dw1, dw2, dw3, dw4, dw5,
+            g_textures.size(), g_resolve_targets.size(), sample_rts);
+}
+
 // vivapinata-nx (2026-11-11, vivapinata_resolve_from_sibling): a slot that reads 't''s texels as stored: a view with the
 // x, y, z, w mapping and no red-blue swap whatever the texture's own view does (2026-11-12: the RGBA8 resolve destinations
 // are viewed with red and blue swapped, so the swizzle views could not serve). A copy through it into a texture of the

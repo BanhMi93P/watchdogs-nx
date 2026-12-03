@@ -1,0 +1,138 @@
+#include <rex/hook.h>
+#include <rex/logging.h>
+#include <rex/system/function_dispatcher.h>
+
+#include <cstring>
+
+REX_EXTERN(__imp__sub_831B0008);
+REX_EXTERN(__imp__sub_83204F70);
+REX_EXTERN(__imp__sub_833A4428);
+REX_EXTERN(__imp__sub_8377B708);
+REX_EXTERN(__imp__sub_83A92088);
+REX_EXTERN(__imp__sub_83EB23D0);
+
+namespace watchdogs {
+
+namespace {
+
+// 0x826E19A8 (96 B leaf): copies 10 x 32-bit fields from r4+0x04..0x28 into r3+0x64..0x88,
+// sets r10 = 0x820174B0, stores big-endian 0x820174B0 to *(uint32_t*)(r4), and returns.
+void wd_thunk_826E19A8(PPCContext& ctx, uint8_t* base) {
+  const uint32_t dst_va = ctx.r3.u32 + 0x64u;
+  const uint32_t src_va = ctx.r4.u32 + 0x04u;
+  std::memcpy(base + dst_va, base + src_va, 40);
+
+  uint32_t be_r11 = 0;
+  std::memcpy(&be_r11, base + (ctx.r4.u32 + 0x1Cu), 4);
+  const uint32_t r11 = ((be_r11 & 0xFFu) << 24) | ((be_r11 & 0xFF00u) << 8) |
+                       ((be_r11 >> 8) & 0xFF00u) | ((be_r11 >> 24) & 0xFFu);
+  ctx.r11.u64 = r11;
+
+  constexpr uint32_t kVtable = 0x820174B0u;
+  ctx.r10.s64 = static_cast<int32_t>(kVtable);
+  constexpr uint32_t kBeVtable = ((kVtable & 0xFFu) << 24) | ((kVtable & 0xFF00u) << 8) |
+                                 ((kVtable >> 8) & 0xFF00u) | ((kVtable >> 24) & 0xFFu);
+  std::memcpy(base + ctx.r4.u32, &kBeVtable, 4);
+}
+
+// 0x831B12A8: addi r3, r3, 4; b 0x831B0008 (vtable ptr at 0x8215B268)
+void wd_thunk_831B12A8(PPCContext& ctx, uint8_t* base) {
+  ctx.r3.s64 = ctx.r3.s64 + 4;
+  __imp__sub_831B0008(ctx, base);
+}
+
+// 0x8321F160: lis r11, 0x8322; addi r4, r11, -9040 (0x8321DCB0); b 0x83204F70 (ptr at 0x821642E4)
+void wd_thunk_8321F160(PPCContext& ctx, uint8_t* base) {
+  ctx.r11.s64 = static_cast<int32_t>(0x83220000u);
+  ctx.r4.s64 = ctx.r11.s64 + -9040;
+  __imp__sub_83204F70(ctx, base);
+}
+
+// 0x833ABFA0: lis r11, 0x833A; addi r4, r11, -9880 (0x8339D968); b 0x833A4428
+void wd_thunk_833ABFA0(PPCContext& ctx, uint8_t* base) {
+  ctx.r11.s64 = static_cast<int32_t>(0x833A0000u);
+  ctx.r4.s64 = ctx.r11.s64 + -9880;
+  __imp__sub_833A4428(ctx, base);
+}
+
+// 0x8377B6F8: cmpwi cr6, r4, 0; bne cr6, 0x8377B708; li r3, 0; blr (ptr at 0x82210564)
+void wd_thunk_8377B6F8(PPCContext& ctx, uint8_t* base) {
+  if (ctx.r4.s32 != 0) {
+    __imp__sub_8377B708(ctx, base);
+    return;
+  }
+  ctx.r3.s64 = 0;
+}
+
+// 0x83A92C98: li r8, 0; li r7, 0; b 0x83A92088
+void wd_thunk_83A92C98(PPCContext& ctx, uint8_t* base) {
+  ctx.r8.s64 = 0;
+  ctx.r7.s64 = 0;
+  __imp__sub_83A92088(ctx, base);
+}
+
+// 0x83EB2430: mr r3, r4; b 0x83EB23D0 (ptrs at 0x822E22A0, 0x822E2418)
+void wd_thunk_83EB2430(PPCContext& ctx, uint8_t* base) {
+  ctx.r3.u64 = ctx.r4.u64;
+  __imp__sub_83EB23D0(ctx, base);
+}
+
+// 4-byte `blr` (0x4E800020) stubs inside unclaimed true gaps
+void wd_thunk_blr(PPCContext& /*ctx*/, uint8_t* /*base*/) {}
+
+}  // namespace
+
+void RegisterExtraThunks(rex::runtime::FunctionDispatcher* fd) {
+  if (!fd) {
+    return;
+  }
+  struct ThunkEntry {
+    uint32_t addr;
+    ::PPCFunc* fn;
+  };
+  static constexpr ThunkEntry kThunks[] = {
+      {0x826E19A8u, &wd_thunk_826E19A8},
+      {0x831B12A8u, &wd_thunk_831B12A8},
+      {0x8321F160u, &wd_thunk_8321F160},
+      {0x833ABFA0u, &wd_thunk_833ABFA0},
+      {0x8377B6F8u, &wd_thunk_8377B6F8},
+      {0x83A92C98u, &wd_thunk_83A92C98},
+      {0x83EB2430u, &wd_thunk_83EB2430},
+      {0x82A61358u, &wd_thunk_blr},
+      {0x82AAB994u, &wd_thunk_blr},
+      {0x82AB634Cu, &wd_thunk_blr},
+      {0x82D14DF8u, &wd_thunk_blr},
+      {0x82D6AE28u, &wd_thunk_blr},
+      {0x82D6B13Cu, &wd_thunk_blr},
+      {0x82D6B170u, &wd_thunk_blr},
+      {0x82DFEEDCu, &wd_thunk_blr},
+      {0x82E22684u, &wd_thunk_blr},
+      {0x82E227E4u, &wd_thunk_blr},
+      {0x83717BF8u, &wd_thunk_blr},
+      {0x839BABECu, &wd_thunk_blr},
+      {0x839BAC50u, &wd_thunk_blr},
+      {0x839BAF58u, &wd_thunk_blr},
+      {0x839BAFB4u, &wd_thunk_blr},
+      {0x839BB1E0u, &wd_thunk_blr},
+      {0x839BB23Cu, &wd_thunk_blr},
+      {0x839BB288u, &wd_thunk_blr},
+      {0x839C03DCu, &wd_thunk_blr},
+      {0x839C0438u, &wd_thunk_blr},
+      {0x839C0488u, &wd_thunk_blr},
+      {0x83B22934u, &wd_thunk_blr},
+      {0x83BFC708u, &wd_thunk_blr},
+      {0x83CAB28Cu, &wd_thunk_blr},
+      {0x83CAB2FCu, &wd_thunk_blr},
+  };
+  int count = 0;
+  for (const auto& entry : kThunks) {
+    if (fd->SetFunction(entry.addr, entry.fn)) {
+      ++count;
+    } else {
+      REXLOG_WARN("[watchdogs] Failed to register extra guest thunk at {:#010x}", entry.addr);
+    }
+  }
+  REXLOG_INFO("[watchdogs] Registered {} extra guest thunks", count);
+}
+
+}  // namespace watchdogs
