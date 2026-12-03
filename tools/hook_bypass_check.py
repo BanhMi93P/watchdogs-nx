@@ -22,7 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # renut-ultimate (port 291's hardening): REX_FUNC(sub_X) and BANJO_RENUT_YIELD_SHARED(sub_X) define sub_X too
 # (app/src/me).
 HOOK = re.compile(r'\b(?:REX_HOOK_RAW|REX_HOOK|REX_FUNC|BANJO_RENUT_HOOK(?:_RAW)?(?:_SHARED)?|BANJO_RENUT_YIELD_SHARED'
-                  r'|BANJO_HOT_HOOK\w*)\s*\(\s*sub_([0-9A-Fa-f]{8})')
+                  r'|BANJO_HOT_HOOK\w*|WD_RENUT_HOOK(?:_RAW)?|WD_D3DQUERY_(?:GETDATA|ISSUE)_HOOK)\s*\(\s*sub_([0-9A-Fa-f]{8})')
 
 
 def hooked(src):

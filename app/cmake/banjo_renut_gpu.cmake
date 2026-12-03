@@ -177,8 +177,14 @@ target_link_libraries(renut PRIVATE banjo_renut_gpu)
 target_compile_definitions(renut PRIVATE BANJO_RENUT_RENDERER=1)
 # katamari-nx (2026-10-30): Renut's hooks at Beautiful Katamari's functions (tools/renut_hook_remap_katamari.py,
 # docs/katamari-notes.md) are registered in this build; OFF compiles them unregistered (banjo_renut_select.h).
-option(KATAMARI_RENUT_HOOKS "Register Renut's hooks at Beautiful Katamari's functions" ON)
+option(KATAMARI_RENUT_HOOKS "Register Renut's hooks at Beautiful Katamari's functions" OFF)
 if(KATAMARI_RENUT_HOOKS)
     target_compile_definitions(banjo_renut_gpu PRIVATE KATAMARI_RENUT_HOOKS=1)
     target_compile_definitions(renut PRIVATE KATAMARI_RENUT_HOOKS=1)
+endif()
+# watchdogs-nx: Renut's hooks at Watch Dogs TU1 (XDK 2.0.21256.16384) D3D9 functions.
+option(WATCHDOGS_RENUT_HOOKS "Register Renut's hooks at Watch Dogs TU1 functions" ON)
+if(WATCHDOGS_RENUT_HOOKS)
+    target_compile_definitions(banjo_renut_gpu PRIVATE WATCHDOGS_RENUT_HOOKS=1)
+    target_compile_definitions(renut PRIVATE WATCHDOGS_RENUT_HOOKS=1)
 endif()

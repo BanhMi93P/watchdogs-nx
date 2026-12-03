@@ -1,4 +1,4 @@
-﻿# renut - ReXGlue Recompiled Project
+# renut - ReXGlue Recompiled Project
 #
 # This file is yours to edit. 'rexglue migrate' will NOT overwrite it.
 # SDK boilerplate lives in generated/rexglue.cmake.
@@ -257,6 +257,8 @@ set(RENUT_SOURCES
     src/profiler/banjo_pc_profiler.cpp
     # PNG captures of the presented game image (nfsmw_captura_cada_s), from nfsmw-nx: for testing.
     src/native/nfsmw_nativo_captura.cpp
+    src/watchdogs_startup_overlay.cpp
+    generated/watchdogs_embedded_assets.cpp
 )
 
 # Keyboard + mouse needs a desktop window; the Switch gets no-op hooks instead.
@@ -300,6 +302,7 @@ add_custom_target(renut_build_stamp
 add_dependencies(renut renut_build_stamp)
 target_include_directories(renut PRIVATE "${RENUT_BUILD_STAMP_DIR}")
 set_source_files_properties(src/build_stamp.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+set_source_files_properties(generated/watchdogs_embedded_assets.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 
 # GPU_PLUGINS stages the emulated-GPU backend (rexgpu-xenos.dll) next to the exe.
 # It is only used when the gpu_plugin cvar is "xenos"; empty means no GPU at all

@@ -18,12 +18,20 @@
 #include "renut_engine/hooks.h"
 // katamari-nx: N&B's title update is not part of this port (Beautiful Katamari has no title update in the user's
 // files). The DLC installer is (2026-10-31, the user's 16 DLC packages): reNut upstream's, game-agnostic.
+#include <rex/filesystem/devices/host_path_device.h>
+#include <rex/filesystem/vfs.h>
+#include <rex/runtime.h>
+#include <vector>
+
 #include "renut_engine/dlc_install.h"
 #include "profiler/profiler.h"
 #include "profiler/profiler_overlay.h"
 #include "game_menu.h"  // blur-nx (2026-11-18): the game menu (A+B+X+Y+L+R, F8)
 #include "shader_prep_screen.h"  // S4ep2-XBLA-nx: the "Preparing shaders" screen (s4ep2_prepare_shaders_list)
 #include "me/me_native_system.h"
+#include "watchdogs_startup_overlay.h"
+
+REXCVAR_DECLARE(std::string, profile);
 // banjo-nx (2026-10-16): Renut's Direct3D-level renderer, the boot choice banjo_renderer = "renut"
 // (app/src/renut_engine/gpu, tools/renut_gpu_import.py, docs/renut-renderer-port.md).
 #if BANJO_RENUT_RENDERER
@@ -167,6 +175,8 @@ public:
         // asks for no ImGui frame while closed (WantsFrame), so the drawer builds none for it then.
         game_menu_ = std::make_unique<blur::GameMenuDialog>(drawer, config_path(), [this] { return runtime(); },
                                                             [this] { return immediate_drawer(); });
+        startup_dialog_ = std::make_unique<watchdogs::WatchDogsStartupDialog>(
+            drawer, [this] { return immediate_drawer(); });
 #if !REX_PLATFORM_SWITCH
         path_wizard_ = new PathSetupWizard(drawer);
         drawer->AddDialog(path_wizard_);
@@ -183,6 +193,8 @@ public:
     // (src/me, from masseffect-nx) and the emulated Xenos GPU plugin is not loaded (ReXApp only loads it
     // when config.graphics is empty).
     void OnPreSetup(rex::RuntimeConfig& config) override {
+        REXLOG_INFO("[watchdogs] Watch Dogs TU1 (555308B7) build={} profile={}", RexAppBuildStamp(),
+                    REXCVAR_GET(profile));
         banjo::ApplyMasterSwitches();
 #if REX_PLATFORM_SWITCH
         // Before the Vulkan device exists (the graphics system creates it after this). Mesa's own disk cache
@@ -265,6 +277,7 @@ public:
         // blur-nx (2026-11-17, #220; renut-ultimate port 151): the small-block arena, blur_small_alloc_mb (32 MB by
         // default, Blur's size; 0 in a game's toml turns it off). Before the DLC install, as Blur has it.
         blur::small_alloc::Enable();
+        MountWatchDogsDiscLayers();
         // katamari-nx (2026-10-31): DLC packages in the "dlc" folder next to the NRO / exe installed before the game
         // starts (reNut upstream's installer, renut_engine/dlc_install.cpp, as banjo-nx does).
         renut::dlc::InstallPackages(runtime());
@@ -327,6 +340,10 @@ public:
         // ImGui::IsAnyMouseDown (~GameMenuDialog -> ~ImGuiDialog -> ImGuiDrawer::ClearInput). The game menu first, as
         // Peggle's fix; the overlays the same way. OnDestroy runs this on the UI thread, where the overlay pump records
         // them (app_integration.cpp); port 159's close path runs it on a worker while the UI thread waits for it.
+        if (startup_dialog_) {
+            startup_dialog_->Stop();
+            startup_dialog_.reset();
+        }
         game_menu_.reset();
         profiler_dialog_.reset();
         fps_dialog_.reset();
@@ -377,6 +394,23 @@ public:
         std::function<void(rex::PathConfig)> resume) override
     {
         StartRenutRenderer();
+        auto run_startup = [this, resume](rex::PathConfig resolved) {
+            renut::dlc::SetUserDataRoot(resolved.user_data_root);
+            if (!startup_dialog_) {
+                app_context().CallInUIThreadDeferred(
+                    [resume, resolved = std::move(resolved)]() mutable { resume(std::move(resolved)); });
+                return;
+            }
+            startup_dialog_->Begin(
+                resolved,
+                [this, resume](rex::PathConfig final_paths) {
+                    app_context().CallInUIThreadDeferred([resume, final_paths = std::move(final_paths)]() mutable {
+                        renut::dlc::SetUserDataRoot(final_paths.user_data_root);
+                        resume(std::move(final_paths));
+                    });
+                },
+                [this] { app_context().QuitFromUIThread(); });
+        };
         // renut-ultimate (port 69, 2026-11-10, blur-nx): with no saved paths, a game folder given on the command line or
         // in the toml (or the game_root next to the executable) that holds default.xex is used as given, with no wizard.
         // Before, a new port's first PC run waited for a click on the path dialog, which looked like a hang right after
@@ -387,15 +421,12 @@ public:
                             std::filesystem::is_regular_file(defaults.game_data_root / "default.xex", given_ec)) &&
                            !PathConfigStore::TryLoad(app_name_);
         if (!path_wizard_ || given) {
-            // katamari-nx (2026-11-01): banjo_renderer = "emulated" creates no app dialogs (OnCreateDialogs), so no
-            // wizard: the paths as given (the command line / the toml).
-            renut::dlc::SetUserDataRoot(defaults.user_data_root);
-            return rex::ReXApp::OnFinalizePaths(defaults, std::move(resume));
+            run_startup(defaults);
+            return std::nullopt;
         }
-        path_wizard_->Init(app_name_, defaults, [resume](rex::PathConfig resolved) {
-            renut::dlc::SetUserDataRoot(resolved.user_data_root);
-            resume(resolved);
-            });
+        path_wizard_->Init(app_name_, defaults, [run_startup](rex::PathConfig resolved) {
+            run_startup(std::move(resolved));
+        });
         return std::nullopt;
     }
 #else
@@ -404,11 +435,66 @@ public:
         std::function<void(rex::PathConfig)> resume) override
     {
         StartRenutRenderer();
-        return rex::ReXApp::OnFinalizePaths(defaults, std::move(resume));
+        if (!startup_dialog_) {
+            return rex::ReXApp::OnFinalizePaths(defaults, std::move(resume));
+        }
+        renut::dlc::SetUserDataRoot(defaults.user_data_root);
+        startup_dialog_->Begin(
+            defaults,
+            [this, resume](rex::PathConfig final_paths) {
+                app_context().CallInUIThreadDeferred([resume, final_paths = std::move(final_paths)]() mutable {
+                    renut::dlc::SetUserDataRoot(final_paths.user_data_root);
+                    resume(std::move(final_paths));
+                });
+            },
+            [this] { app_context().QuitFromUIThread(); });
+        return std::nullopt;
     }
 #endif
 
 private:
+    void MountWatchDogsDiscLayers() {
+        auto* rt = runtime();
+        auto* vfs = rt ? rt->file_system() : nullptr;
+        if (!rt || !vfs) return;
+
+        const auto& game_root = rt->game_data_root();
+        const auto parent_root = game_root.parent_path();
+        const std::vector<std::filesystem::path> candidates = {
+            game_root / "installation1",
+            game_root / "installation2",
+            parent_root / "disc1" / "installation1",
+            parent_root / "disc1" / "installation2",
+            parent_root / "disc2" / "installation1",
+            parent_root / "disc2" / "installation2",
+        };
+        std::vector<std::filesystem::path> mounted_canonical;
+        for (const auto& dir : candidates) {
+            std::error_code ec;
+            if (!std::filesystem::is_directory(dir, ec)) continue;
+            auto canon = std::filesystem::weakly_canonical(dir, ec);
+            if (ec) canon = dir;
+            bool duplicate = false;
+            for (const auto& prev : mounted_canonical) {
+                if (prev == canon) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+
+            auto dev = std::make_unique<rex::filesystem::HostPathDevice>(
+                "\\Device\\Harddisk0\\Partition1", dir, !REXCVAR_GET(allow_game_relative_writes));
+            if (dev->Initialize() && vfs->RegisterDevice(std::move(dev))) {
+                mounted_canonical.push_back(std::move(canon));
+                REXLOG_INFO("[watchdogs] Mounted multi-disc layer {} -> \\Device\\Harddisk0\\Partition1",
+                            dir.string());
+            } else {
+                REXLOG_WARN("[watchdogs] Failed to mount multi-disc layer {}", dir.string());
+            }
+        }
+    }
+
     std::string      app_name_;
 #if !REX_PLATFORM_SWITCH
     PathSetupWizard* path_wizard_ = nullptr;
@@ -417,6 +503,7 @@ private:
     std::unique_ptr<FpsOverlayDialog> fps_dialog_;
     std::unique_ptr<ProfilerOverlayDialog> profiler_dialog_;
     std::unique_ptr<blur::GameMenuDialog> game_menu_;  // blur-nx (2026-11-18)
+    std::unique_ptr<watchdogs::WatchDogsStartupDialog> startup_dialog_;
     std::thread census_reporter_;  // port 395 (Gears-NX): the census under the emulated GPU (OnPostSetup)
     std::thread apm_thread_;       // port 395 (Gears-NX): the handheld GPU profile (OnPreSetup)
     std::atomic<bool> census_stop_{false};

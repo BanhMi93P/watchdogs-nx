@@ -170,3 +170,7 @@ std::atomic<uint64_t> g_banjo_game_frames{0};
 // renut_engine/cvar_menu.cpp's toml writer (N&B's in-game settings menu, not built): the keyboard controls dialog
 // calls it after a rebind. Not written here: the toml a test or the user wrote stays as it is.
 void RenutSaveConfig() {}
+
+REXCVAR_DEFINE_STRING(profile, "default", "WatchDogs",
+                      "Performance profile: default or safe (disables aggressive GPU/CPU shortcuts)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);

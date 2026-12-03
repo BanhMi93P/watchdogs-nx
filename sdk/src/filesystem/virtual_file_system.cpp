@@ -116,11 +116,27 @@ Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
     normalized_path = resolved_path;
   }
 
-  // Find the device.
-  auto it = std::find_if(devices_.cbegin(), devices_.cend(), [&](const auto& d) {
-    return rex::string::utf8_starts_with_case(normalized_path, d->mount_path());
-  });
-  if (it == devices_.cend()) {
+  // Find matching devices in registration order (allows layered read-only discs
+  // sharing \Device\Harddisk0\Partition1).
+  bool any_device = false;
+  for (const auto& device : devices_) {
+    if (!rex::string::utf8_starts_with_case(normalized_path, device->mount_path())) {
+      continue;
+    }
+    any_device = true;
+    auto relative_path = normalized_path.substr(device->mount_path().size());
+    if (auto* entry = device->ResolvePath(relative_path)) {
+      if (had_symlink) {
+        REXFS_TRACE("VFS resolved '{}' via symlink '{}' on device '{}' -> '{}'", path,
+                    normalized_path, device->mount_path(), entry->absolute_path());
+      } else {
+        REXFS_TRACE("VFS resolved '{}' on device '{}' -> '{}'", path, device->mount_path(),
+                    entry->absolute_path());
+      }
+      return entry;
+    }
+  }
+  if (!any_device) {
     REXFS_WARN("VFS: '{}' -> [no device]", path);
     // Supress logging the error for ShaderDumpxe:\CompareBackEnds as this is
     // not an actual problem nor something we care about.
@@ -130,28 +146,14 @@ Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
     return nullptr;
   }
 
-  const auto& device = *it;
-  auto relative_path = normalized_path.substr(device->mount_path().size());
-  auto* entry = device->ResolvePath(relative_path);
-
-  if (entry) {
-    if (had_symlink) {
-      REXFS_TRACE("VFS resolved '{}' via symlink '{}' on device '{}' -> '{}'", path,
-                  normalized_path, device->mount_path(), entry->absolute_path());
-    } else {
-      REXFS_TRACE("VFS resolved '{}' on device '{}' -> '{}'", path, device->mount_path(),
-                  entry->absolute_path());
-    }
+  if (had_symlink) {
+    REXFS_DEBUG("VFS: entry not found for '{}' (via symlink '{}') across mounted devices", path,
+                normalized_path);
   } else {
-    if (had_symlink) {
-      REXFS_DEBUG("VFS: entry not found for '{}' (via symlink '{}') on device '{}'", path,
-                  normalized_path, device->mount_path());
-    } else {
-      REXFS_DEBUG("VFS: entry not found for '{}' on device '{}'", path, device->mount_path());
-    }
+    REXFS_DEBUG("VFS: entry not found for '{}' across mounted devices", path);
   }
 
-  return entry;
+  return nullptr;
 }
 
 Entry* VirtualFileSystem::CreatePath(const std::string_view path, uint32_t attributes) {
@@ -218,18 +220,36 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
 
   auto base_path = rex::string::utf8_find_base_guest_path(path);
   if (!base_path.empty()) {
-    parent_entry = !root_entry ? ResolvePath(base_path) : root_entry->ResolvePath(base_path);
-    if (!parent_entry) {
-      // fable2-nx (2026-11-24): a folder that does not resolve (a device not mounted, a stale link) said nothing.
-      static std::atomic<uint32_t> logged{0};
-      if (logged.fetch_add(1, std::memory_order_relaxed) < 32)
-        REXFS_WARN("[io] open '{}': its folder '{}' does not resolve (no device or link for it)", path, base_path);
-      *out_action = FileAction::kDoesNotExist;
-      return X_STATUS_NO_SUCH_FILE;
-    }
+    if (!root_entry) {
+      entry = ResolvePath(path);
+      if (entry) {
+        parent_entry = entry->parent();
+      } else {
+        parent_entry = ResolvePath(base_path);
+        if (!parent_entry) {
+          static std::atomic<uint32_t> logged{0};
+          if (logged.fetch_add(1, std::memory_order_relaxed) < 32)
+            REXFS_WARN("[io] open '{}': its folder '{}' does not resolve (no device or link for it)", path, base_path);
+          *out_action = FileAction::kDoesNotExist;
+          return X_STATUS_NO_SUCH_FILE;
+        }
+        auto file_name = rex::string::utf8_find_name_from_guest_path(path);
+        entry = parent_entry->GetChild(file_name);
+      }
+    } else {
+      parent_entry = root_entry->ResolvePath(base_path);
+      if (!parent_entry) {
+        // fable2-nx (2026-11-24): a folder that does not resolve (a device not mounted, a stale link) said nothing.
+        static std::atomic<uint32_t> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 32)
+          REXFS_WARN("[io] open '{}': its folder '{}' does not resolve (no device or link for it)", path, base_path);
+        *out_action = FileAction::kDoesNotExist;
+        return X_STATUS_NO_SUCH_FILE;
+      }
 
-    auto file_name = rex::string::utf8_find_name_from_guest_path(path);
-    entry = parent_entry->GetChild(file_name);
+      auto file_name = rex::string::utf8_find_name_from_guest_path(path);
+      entry = parent_entry->GetChild(file_name);
+    }
   } else {
     entry = !root_entry ? ResolvePath(path) : root_entry->GetChild(path);
   }

@@ -115,6 +115,40 @@ static_assert(offsetof(PPCContext, f31) - offsetof(PPCContext, f14) == 17 * size
 #define BANJO_RENUT_HOOK_RAW_SHARED(subroutine) \
   extern "C" void renut_native_##subroutine([[maybe_unused]] PPCContext& __restrict ctx, uint8_t* base)
 
+#ifndef WATCHDOGS_RENUT_HOOKS
+#define WATCHDOGS_RENUT_HOOKS 0
+#endif
+
+#if WATCHDOGS_RENUT_HOOKS
+#define WD_RENUT_HOOK(subroutine, function)                                            \
+  REX_EXTERN(__imp__##subroutine);                                                     \
+  extern "C" REX_FUNC(subroutine) {                                                    \
+    if (::banjo::renut_gpu::Active()) {                                                \
+      ::rex::ppc::HostToGuestFunction<function>(ctx, base);                            \
+      return;                                                                          \
+    }                                                                                  \
+    ::banjo::renut_gpu::PreservedNonVolatiles wd_keep_(ctx);                           \
+    __imp__##subroutine(ctx, base);                                                    \
+  }
+#define WD_RENUT_HOOK_RAW(subroutine)                                                  \
+  REX_EXTERN(__imp__##subroutine);                                                     \
+  static void wd_renut_raw_##subroutine(PPCContext& ctx, uint8_t* base);               \
+  extern "C" REX_FUNC(subroutine) {                                                    \
+    if (::banjo::renut_gpu::Active()) {                                                \
+      wd_renut_raw_##subroutine(ctx, base);                                            \
+      return;                                                                          \
+    }                                                                                  \
+    ::banjo::renut_gpu::PreservedNonVolatiles wd_keep_(ctx);                           \
+    __imp__##subroutine(ctx, base);                                                    \
+  }                                                                                    \
+  static void wd_renut_raw_##subroutine([[maybe_unused]] PPCContext& __restrict ctx, uint8_t* base)
+#else
+#define WD_RENUT_HOOK(subroutine, function) \
+  [[maybe_unused]] static constexpr auto wd_renut_unhooked_##subroutine = &function;
+#define WD_RENUT_HOOK_RAW(subroutine) \
+  [[maybe_unused]] static void wd_renut_raw_##subroutine([[maybe_unused]] PPCContext& __restrict ctx, uint8_t* base)
+#endif  // WATCHDOGS_RENUT_HOOKS
+
 // For banjo-nx's own renderer hooks, first thing in their body: with Renut's renderer chosen, Renut's side at a shared
 // address (BANJO_RENUT_YIELD_SHARED) or the game's original (BANJO_RENUT_YIELD), and nothing of banjo-nx's renderer.
 #define BANJO_RENUT_YIELD_SHARED(subroutine)                                           \
