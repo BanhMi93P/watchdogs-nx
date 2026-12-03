@@ -89,7 +89,19 @@ REXCVAR_DEFINE_BOOL(sd_renut_scale_ratio_keys, true, "Renut",
                     "Sleeping Dogs. false: the code alone, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// watchdogs-nx: Fmt8 resolve (D3DFMT_A8/L8) + bidirectional 8bpp <-> 32bpp Xenos tiled alias.
+REXCVAR_DEFINE_BOOL(watchdogs_renut_fmt8_alias, false, "WatchDogs/Renut",
+                    "Resolve 8-bit Fmt8 (D3DFMT_A8/L8) targets into R8_UNORM extracting the console's "
+                    "channel, and alias tiled 8bpp (W x H) <-> 32bpp (W/4 x H) resolve targets at the same "
+                    "physical base page. false: as before. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace renut::gpu {
+
+bool WatchdogsFmt8AliasOn() {
+  static std::atomic<int8_t> on_latch{0};
+  return ::rex::LatchedFlag(on_latch, [] { return bool(REXCVAR_GET(watchdogs_renut_fmt8_alias)); });
+}
 
 // Port 482: sd_renut_scale_ratio_keys, latched.
 bool ScaleRatioKeysOn() {
@@ -1315,6 +1327,7 @@ bool SignsOnly(const u32 a[6], const u32 b[6]) {
 }
 
 HostTexture *DepthWordsSource(const TextureFetch &fetch);  // below (sasrt-nx 2026-11-22: ResolvedAlias asks it)
+HostTexture *Tiled8_32ResolveSource(u32 texture_va, const TextureFetch &fetch);
 
 // The resolve destination another header wrote this texture's memory through,
 // when it holds the same data (SameData). Only the GPU has what the resolve
@@ -1359,7 +1372,8 @@ HostTexture *ResolvedAlias(u32 texture_va, const TextureFetch &fetch, const u32 
   // An older RGBA8 resolve on the same page took such a read instead: SASRT's EDRAM depth restore copy (A393B1E0) drew
   // that colour as depth, and below 1x (dynamic resolution) its race showed vertical stripes of sky and sea through
   // the far scenery (console, 1 player, 2026-11-22; gone with this key off).
-  if (!g_resolve_targets_previous.empty() && !(resolved->words && DepthWordsSource(fetch) == resolved)) {
+  if (!g_resolve_targets_previous.empty() && !(resolved->words && DepthWordsSource(fetch) == resolved) &&
+      !(WatchdogsFmt8AliasOn() && Tiled8_32ResolveSource(texture_va, fetch) == resolved)) {
     auto p = g_resolve_targets_previous.find(fetch.BasePage());
     if (p != g_resolve_targets_previous.end()) {
       for (HostTexture *earlier : p->second) {
@@ -1631,6 +1645,111 @@ void CopyStackedResolve(HostTexture &t, HostTexture &source) {
               "{:08X} ({}x{}) into stacked {:08X}",
               t.depth, copy_w, copy_h, slice_stride, source.guest_va,
               source.width, source.height, t.guest_va);
+}
+
+bool IsTiled32HostFormat(plume::RenderFormat f) {
+  return f == plume::RenderFormat::R8G8B8A8_UNORM ||
+         f == plume::RenderFormat::R16G16B16A16_UNORM ||
+         f == plume::RenderFormat::B8G8R8A8_UNORM;
+}
+
+HostTexture *Tiled8_32ResolveSource(u32 texture_va, const TextureFetch &fetch) {
+  if (!WatchdogsFmt8AliasOn() || fetch.Dimension() != TextureDimension::Tex2D || fetch.Stacked() ||
+      !fetch.Tiled() || g_resolve_targets.empty())
+    return nullptr;
+  auto it = g_resolve_targets.find(fetch.BasePage());
+  if (it == g_resolve_targets.end() || !it->second)
+    return nullptr;
+  HostTexture *src = it->second;
+  if (!src->texture || src->guest_va == texture_va || src->dimension != TextureDimension::Tex2D ||
+      src->stacked || src->words || src->color_resolve_seq == 0)
+    return nullptr;
+  u32 fw = 0, fh = 0, fd = 0;
+  fetch.Size(fw, fh, fd);
+  if (src->guest_format == GpuTextureFormat::Fmt8 && src->host_format == plume::RenderFormat::R8_UNORM &&
+      fetch.Format() == GpuTextureFormat::Fmt8_8_8_8 && fw != 0 && (fw & 31u) == 0 &&
+      fw * 4u == src->width && fh == src->height)
+    return src;
+  if (src->guest_format == GpuTextureFormat::Fmt8_8_8_8 &&
+      IsTiled32HostFormat(src->host_format) && fetch.Format() == GpuTextureFormat::Fmt8 &&
+      src->width != 0 && (src->width & 31u) == 0 && fw == src->width * 4u && fh == src->height)
+    return src;
+  return nullptr;
+}
+
+void CopyTiled8_32AliasLocked(HostTexture &dst, HostTexture &src) {
+  if (src.color_resolve_seq == 0 || dst.copied_resolve == src.color_resolve_seq ||
+      dst.color_resolve_seq >= src.color_resolve_seq)
+    return;
+  dst.has_tiled_alias = true;
+  src.has_tiled_alias = true;
+  auto &s = State();
+  plume::RenderCommandList *cmd = s.command_list;
+  if (!cmd || !s.tiled_8_32_alias_ps || !s.present_vs || !dst.texture || !src.texture || !dst.render_target)
+    return;
+  const uint32_t src_slot = RawViewSlotLocked(src);
+  if (src_slot == kInvalidDescriptor)
+    return;
+  if (!dst.copy_framebuffer) {
+    const plume::RenderTexture *targets[] = {dst.texture.get()};
+    dst.copy_framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(targets, 1));
+    if (!dst.copy_framebuffer)
+      return;
+  }
+  auto &pipeline = s.tiled_8_32_alias_pipelines[uint32_t(dst.host_format)];
+  if (!pipeline) {
+    plume::RenderGraphicsPipelineDesc pdesc;
+    pdesc.pipelineLayout = s.utility_layout.get();
+    pdesc.vertexShader = s.present_vs.get();
+    pdesc.pixelShader = s.tiled_8_32_alias_ps.get();
+    pdesc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+    pdesc.cullMode = plume::RenderCullMode::NONE;
+    pdesc.renderTargetCount = 1;
+    pdesc.renderTargetFormat[0] = dst.host_format;
+    pdesc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+    pdesc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+    pipeline = s.device->createGraphicsPipeline(pdesc);
+    if (!pipeline)
+      return;
+    pipeline->setName("renut tiled 8<->32 alias");
+  }
+  const bool dir_32_to_8 = (dst.guest_format == GpuTextureFormat::Fmt8);
+  const HostTexture &t32 = dir_32_to_8 ? src : dst;
+  const bool swap_rb = t32.view_swap_red_blue;
+  const bool swap_8in32 = (((t32.desc[1] >> 6) & 3u) == 2u);
+  const uint32_t mode = (dir_32_to_8 ? 1u : 0u) | (swap_rb ? 2u : 0u) | (swap_8in32 ? 4u : 0u);
+  FlushResolveMipsLocked(src);
+  TransitionTextureLocked(&src, plume::RenderTextureLayout::SHADER_READ);
+  TransitionTextureLocked(&dst, plume::RenderTextureLayout::COLOR_WRITE);
+  cmd->setFramebuffer(dst.copy_framebuffer.get());
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dst.alloc_width), float(dst.alloc_height)));
+  cmd->setScissors(plume::RenderRect(0, 0, int32_t(dst.alloc_width), int32_t(dst.alloc_height)));
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setPipeline(pipeline.get());
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  UtilityPush push{};
+  push.scale[0] = float(src.alloc_width) / float(src.width);
+  push.scale[1] = float(src.alloc_height) / float(src.height);
+  push.translate[0] = float(dst.width) / float(dst.alloc_width);
+  push.translate[1] = float(dst.height) / float(dst.alloc_height);
+  push.texture_index = src_slot;
+  push.sampler_index = kPointClampSamplerSlot;
+  push.param0 = float(mode);
+  push.param1 = 0.0f;
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
+  TransitionTextureLocked(&dst, plume::RenderTextureLayout::SHADER_READ);
+  ForgetBoundGraphicsStateLocked();
+  dst.copied_resolve = src.color_resolve_seq;
+  dst.resolve_signature = 0;
+  dst.uploaded = true;
+  static uint32_t logged_8to32 = 0, logged_32to8 = 0;
+  uint32_t &logged_dir = dir_32_to_8 ? logged_32to8 : logged_8to32;
+  if (logged_dir++ < 4)
+    RGPU_INFO("[renut] tiled {} alias {:08X} ({}x{}) -> {:08X} ({}x{}) mode={} (watchdogs_renut_fmt8_alias)",
+              dir_32_to_8 ? "32->8" : "8->32", src.guest_va, src.width, src.height,
+              dst.guest_va, dst.width, dst.height, mode);
 }
 
 // blur-nx (2026-11-10, port 76; its key 212: blur_renut_resolve_keep_dest): colour formats a converting draw writes and
@@ -2779,8 +2898,14 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
                                     : nullptr;
   if (stacked_source)
     stacked_source->has_stacked_alias = true;
+  HostTexture *tiled_source = WatchdogsFmt8AliasOn() && !depth_source && !stacked_source
+                                  ? Tiled8_32ResolveSource(texture_va, fetch)
+                                  : nullptr;
+  if (tiled_source)
+    tiled_source->has_tiled_alias = true;
   const RenderScale scale = depth_source     ? depth_source->scale
                             : stacked_source ? stacked_source->scale
+                            : tiled_source   ? tiled_source->scale
                                              : RenderScale{};
   if (slot && !slot->gpu_written && slot->scale != scale) {
     Retire(*slot);
@@ -2810,11 +2935,24 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     Retire(*slot);
     slot.reset();
   }
+  const plume::RenderFormat tiled_fmt =
+      (fetch.Format() == GpuTextureFormat::Fmt8) ? plume::RenderFormat::R8_UNORM : plume::RenderFormat::R8G8B8A8_UNORM;
+  const bool tiled_swap_rb = (fetch.Format() == GpuTextureFormat::Fmt8_8_8_8) && ((fetch.Swizzle() & 7u) != 0u);
+  const bool tiled_fmt_ok =
+      slot && slot->render_target &&
+      (fetch.Format() == GpuTextureFormat::Fmt8 ? slot->host_format == plume::RenderFormat::R8_UNORM
+                                                : IsTiled32HostFormat(slot->host_format));
+  if (tiled_source && slot &&
+      (!tiled_fmt_ok || slot->scale != scale ||
+       slot->alloc_width != scale.Size(slot->width) || slot->alloc_height != scale.Size(slot->height))) {
+    Retire(*slot);
+    slot.reset();
+  }
   if (!slot) {
     // banjo-nx (2026-10-18, the colour flashes): memory a resolve wrote, sampled as other data than the resolve's
     // (ResolvedAlias said no) and not as its depth words: this texture is made from guest memory, which only has what
     // the CPU wrote there.
-    if (!depth_source && !stacked_source) {
+    if (!depth_source && !stacked_source && !tiled_source) {
       auto it = g_resolve_targets.find(fetch.BasePage());
       if (it != g_resolve_targets.end() && it->second && it->second->texture) {
         static uint32_t logged = 0;
@@ -2829,8 +2967,16 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     slot = std::make_unique<HostTexture>();
     slot->guest_va = texture_va;
     std::memcpy(slot->desc, desc, sizeof(desc));
-    if (!Create(*slot, fetch, false, stacked_source ? stacked_source->host_format : plume::RenderFormat::UNKNOWN,
-                stacked_source ? stacked_source->view_swap_red_blue : false, scale)) {
+    const bool create_rt = tiled_source != nullptr;
+    const plume::RenderFormat create_fmt =
+        tiled_source     ? tiled_fmt
+        : stacked_source ? stacked_source->host_format
+                         : plume::RenderFormat::UNKNOWN;
+    const bool create_swap_rb =
+        tiled_source     ? tiled_swap_rb
+        : stacked_source ? stacked_source->view_swap_red_blue
+                         : false;
+    if (!Create(*slot, fetch, create_rt, create_fmt, create_swap_rb, scale, false)) {
       static uint32_t logged = 0;
       if (logged++ < 16) {
         RGPU_WARN("Texture {:08X}: format {} {}x{}x{} not supported", texture_va,
@@ -2883,6 +3029,10 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     CopyDepthWords(t, *depth_source);
   } else if (stacked_source && !t.gpu_written) {
     CopyStackedResolve(t, *stacked_source);  // asura-nx
+  } else if (tiled_source) {
+    CopyTiled8_32AliasLocked(t, *tiled_source);  // watchdogs-nx
+    if (fx)
+      fx->tiled_alias = true;
   } else if (!t.gpu_written && t.checked_frame != g_frame) {
     t.checked_frame = g_frame;
     if (!fetch.Tiled()) {
@@ -2979,7 +3129,8 @@ uint32_t g_texture_va_epochs[kTextureEpochBuckets] = {};
 bool RefreshBindingLocked(u32 texture_va, const TextureFetch &device_fetch, const BindEffects &fx) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kRefreshBinding);  // blur-nx (2026-11-17)
   HostTexture *t = fx.transition[0];
-  if (!t || fx.depth_source || fx.words_viewed || fx.handover_surface || fx.handover_image || fx.transition[1])
+  if (!t || fx.depth_source || fx.words_viewed || fx.handover_surface || fx.handover_image || fx.transition[1] ||
+      fx.tiled_alias)
     return false;
   t->used_frame = g_frame;
   // A resolve's alias, or a texture the GPU wrote: BindTextureLocked checks nothing for them.

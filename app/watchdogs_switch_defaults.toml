@@ -19,3 +19,10 @@ banjo_cpu_profiler = false
 banjo_cpu_enhancements = true
 banjo_noncpu_enhancements = true
 banjo_gpu_boost = true
+
+# Watch Dogs (Disrupt Engine) exact rendering fixes
+sasrt_renut_depth_restore = true
+renut_restore_stencil = true
+asura_renut_view_sync_32bpp = true
+dmc_renut_view_sync_write_seq = true
+watchdogs_renut_fmt8_alias = true

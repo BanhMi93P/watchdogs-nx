@@ -301,6 +301,8 @@ function(renut_gpu_setup TARGET)
     renut_host_shader(${TARGET} depth_resolve_float_ps ps_6_0)  # sasrt-nx (2026-11-08, sasrt_gpu_depth_resolve_float_ps)
     renut_host_shader(${TARGET} texture_mip_ps ps_6_0)
     renut_host_shader(${TARGET} resolve_copy_ps ps_6_0)  # banjo-nx (2026-10-18)
+    renut_host_shader(${TARGET} resolve_fmt8_ps ps_6_0)  # watchdogs-nx (watchdogs_renut_fmt8_alias)
+    renut_host_shader(${TARGET} tiled_8_32_alias_ps ps_6_0)  # watchdogs-nx (watchdogs_renut_fmt8_alias)
     renut_host_shader(${TARGET} view_fp10_encode_ps ps_6_0)  # halo3-nx (2026-11-03)
     renut_host_shader(${TARGET} view_fp10_encode_1x_ps ps_6_0)  # asura-nx (asura_renut_view_sync_32bpp)
     renut_host_shader(${TARGET} view_fp10_decode_ps ps_6_0)  # asura-nx: 32bpp <-> 7e3 / 8888 <-> 2101010 EDRAM views

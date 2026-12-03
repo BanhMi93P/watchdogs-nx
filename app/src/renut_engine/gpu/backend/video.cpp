@@ -69,6 +69,8 @@ bool SsasrPresentComputeOn();
 #include "host_shaders/target_readback_cs.spirv.h"
 #include "host_shaders/texture_mip_ps.spirv.h"
 #include "host_shaders/resolve_copy_ps.spirv.h"
+#include "host_shaders/resolve_fmt8_ps.spirv.h"  // watchdogs-nx (watchdogs_renut_fmt8_alias)
+#include "host_shaders/tiled_8_32_alias_ps.spirv.h"  // watchdogs-nx (watchdogs_renut_fmt8_alias)
 #include "host_shaders/view_fp10_encode_ps.spirv.h"  // halo3-nx
 #include "host_shaders/view_fp10_encode_1x_ps.spirv.h"  // asura-nx
 #include "host_shaders/view_fp10_decode_ps.spirv.h"  // asura-nx
@@ -99,6 +101,8 @@ bool SsasrPresentComputeOn();
 #include "host_shaders/target_readback_cs.deko3d.h"
 #include "host_shaders/texture_mip_ps.deko3d.h"
 #include "host_shaders/resolve_copy_ps.deko3d.h"
+#include "host_shaders/resolve_fmt8_ps.deko3d.h"  // watchdogs-nx (watchdogs_renut_fmt8_alias)
+#include "host_shaders/tiled_8_32_alias_ps.deko3d.h"  // watchdogs-nx (watchdogs_renut_fmt8_alias)
 #include "host_shaders/view_fp10_encode_ps.deko3d.h"  // halo3-nx
 #include "host_shaders/view_fp10_encode_1x_ps.deko3d.h"  // asura-nx
 #include "host_shaders/view_fp10_decode_ps.deko3d.h"  // asura-nx
@@ -130,6 +134,8 @@ bool SsasrPresentComputeOn();
 #include "host_shaders/target_readback_cs.dxil.h"
 #include "host_shaders/texture_mip_ps.dxil.h"
 #include "host_shaders/resolve_copy_ps.dxil.h"
+#include "host_shaders/resolve_fmt8_ps.dxil.h"  // watchdogs-nx (watchdogs_renut_fmt8_alias)
+#include "host_shaders/tiled_8_32_alias_ps.dxil.h"  // watchdogs-nx (watchdogs_renut_fmt8_alias)
 #include "host_shaders/view_fp10_encode_ps.dxil.h"  // halo3-nx
 #include "host_shaders/view_fp10_encode_1x_ps.dxil.h"  // asura-nx
 #include "host_shaders/view_fp10_decode_ps.dxil.h"  // asura-nx
@@ -590,6 +596,12 @@ bool BuildPresentPipeline(VideoState &s) {
 bool BuildDepthResolvePipelines(VideoState &s) {
   // banjo-nx (2026-10-18): the colour resolves drawn on deko3d (DrawResolveCopy); optional.
   s.resolve_copy_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(resolve_copy_ps), "resolve_copy_ps");
+  // watchdogs-nx (watchdogs_renut_fmt8_alias): Fmt8 resolve and bidirectional 8bpp <-> 32bpp tiled alias.
+  if (WatchdogsFmt8AliasOn()) {
+    s.resolve_fmt8_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(resolve_fmt8_ps), "resolve_fmt8_ps");
+    s.tiled_8_32_alias_ps =
+        CreateHostShader(s.device.get(), RENUT_HOST_SHADER(tiled_8_32_alias_ps), "tiled_8_32_alias_ps");
+  }
   // halo3-nx (2026-11-03): one EDRAM view read through another (SyncColorViewLocked).
   s.view_fp10_encode_ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(view_fp10_encode_ps), "view_fp10_encode_ps");
   // asura-nx: the other 32bpp EDRAM view pairs, only with asura_renut_view_sync_32bpp (draw.cpp).

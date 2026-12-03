@@ -28,3 +28,10 @@ banjo_renut_render_height_handheld = 720
 banjo_renut_render_height_docked = 720
 banjo_renut_display_height_docked = 720
 blur_small_alloc_mb = 0
+
+# Watch Dogs (Disrupt Engine) exact rendering fixes
+sasrt_renut_depth_restore = true
+renut_restore_stencil = true
+asura_renut_view_sync_32bpp = true
+dmc_renut_view_sync_write_seq = true
+watchdogs_renut_fmt8_alias = true

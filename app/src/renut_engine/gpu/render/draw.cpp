@@ -22380,6 +22380,75 @@ bool DrawResolveCopy(HostSurface *surface, HostTexture *dest, const plume::Rende
   return DrawCopyFromSlotLocked(source_slot, dest, rect, host_x, host_y, color_scale, split ? surface : nullptr);
 }
 
+// watchdogs-nx (watchdogs_renut_fmt8_alias): resolve a single-sampled colour target (e.g. k_8_8_8_8) into an
+// 8-bit Fmt8 (R8_UNORM) destination, extracting the channel the console wrote (.w for D3DFMT_A8, .x for L8).
+bool DrawResolveFmt8Locked(HostSurface *surface, HostTexture *dest, const plume::RenderRect &rect, uint32_t host_x,
+                           uint32_t host_y, float color_scale) {
+  auto &s = State();
+  if (!s.resolve_fmt8_ps || !s.present_vs || !dest->texture || !dest->render_target ||
+      dest->host_format != plume::RenderFormat::R8_UNORM || dest->dimension != TextureDimension::Tex2D ||
+      dest->stacked || surface->samples != plume::RenderSampleCount::COUNT_1)
+    return false;
+  const uint32_t source_slot = SurfaceSampleSlotLocked(surface);
+  if (source_slot == kInvalidDescriptor)
+    return false;
+  if (!s.resolve_fmt8_pipeline) {
+    plume::RenderGraphicsPipelineDesc desc;
+    desc.pipelineLayout = s.utility_layout.get();
+    desc.vertexShader = s.present_vs.get();
+    desc.pixelShader = s.resolve_fmt8_ps.get();
+    desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+    desc.cullMode = plume::RenderCullMode::NONE;
+    desc.renderTargetCount = 1;
+    desc.renderTargetFormat[0] = plume::RenderFormat::R8_UNORM;
+    desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+    desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+    s.resolve_fmt8_pipeline = s.device->createGraphicsPipeline(desc);
+    if (!s.resolve_fmt8_pipeline)
+      return false;
+    s.resolve_fmt8_pipeline->setName("renut resolve fmt8");
+  }
+  if (!dest->copy_framebuffer) {
+    const plume::RenderTexture *targets[] = {dest->texture.get()};
+    dest->copy_framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(targets, 1));
+    if (!dest->copy_framebuffer)
+      return false;
+  }
+  const u32 surf_swizzle = (surface->format_word >> 18) & 0xFFFu;
+  const u32 dest_swizzle = (dest->desc[3] >> 1) & 0xFFFu;
+  const bool is_a8 = (surf_swizzle == 0x124u) || (dest_swizzle == 0x124u);
+  plume::RenderCommandList *cmd = s.command_list;
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
+  TransitionTextureLocked(dest, plume::RenderTextureLayout::COLOR_WRITE);
+  cmd->setFramebuffer(dest->copy_framebuffer.get());
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dest->alloc_width), float(dest->alloc_height)));
+  cmd->setScissors(plume::RenderRect(int32_t(host_x), int32_t(host_y), int32_t(host_x) + (rect.right - rect.left),
+                                     int32_t(host_y) + (rect.bottom - rect.top)));
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setPipeline(s.resolve_fmt8_pipeline.get());
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  UtilityPush push{};
+  push.scale[0] = color_scale;
+  push.scale[1] = 1.0f;
+  push.translate[0] = float(rect.left - int32_t(host_x));
+  push.translate[1] = float(rect.top - int32_t(host_y));
+  push.texture_index = source_slot;
+  push.sampler_index = kPointClampSamplerSlot;
+  push.param0 = is_a8 ? 3.0f : 0.0f;
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
+  g_bound.framebuffer = nullptr;
+  g_bound.pipeline = nullptr;
+  g_bound.layout = false;
+  g_bound.viewport_set = false;
+  static uint32_t logged = 0;
+  if (logged++ < 4)
+    RGPU_INFO("[renut] Fmt8 resolve {:08X} (fmt_word {:08X}) -> {:08X} ({}x{}, ch={}) (watchdogs_renut_fmt8_alias)",
+              surface->guest_va, surface->format_word, dest->guest_va, dest->width, dest->height, is_a8 ? 3 : 0);
+  return true;
+}
+
 // pgr3-nx (2026-12-02, pgr3_resolve_layer_draw; the GPU block): a colour resolve into a face of a cube destination drawn
 // into that face (DrawCopyFromSlotLocked through a framebuffer over the one layer), as DrawResolveCopy draws a 2D one,
 // instead of copied by the copy engine. PGR3 renders its reflection cube every frame as six 256x256 RGBA16F faces into
@@ -23949,7 +24018,26 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
         }
       }
     } else if (HostTexture *dest = hb_rs.Time([&] {
-                 return GetResolveTextureLocked(dest_texture_va, surface->format, surface->scale, dest_format,
+                 plume::RenderFormat resolve_format = surface->format;
+                 if (WatchdogsFmt8AliasOn() &&
+                     (surface->format == plume::RenderFormat::R8G8B8A8_UNORM ||
+                      surface->format == plume::RenderFormat::R16G16B16A16_UNORM ||
+                      surface->format == plume::RenderFormat::B8G8R8A8_UNORM) &&
+                     surface->samples == plume::RenderSampleCount::COUNT_1 && dest_level == 0 && dest_slice == 0) {
+                   const d3d::TextureFetchConstant *hdr_fmt = dest_format;
+                   if (!hdr_fmt && dest_texture_va) {
+                     if (const auto *hdr = GuestPtr<const d3d::BaseTexture>(dest_texture_va))
+                       hdr_fmt = &hdr->Format;
+                   }
+                   if (hdr_fmt) {
+                     const TextureFetch df = TextureFetch::FromHeader(*hdr_fmt);
+                     if (df.IsTexture() && df.Format() == GpuTextureFormat::Fmt8 &&
+                         df.Dimension() == TextureDimension::Tex2D && !df.Stacked()) {
+                       resolve_format = plume::RenderFormat::R8_UNORM;
+                     }
+                   }
+                 }
+                 return GetResolveTextureLocked(dest_texture_va, resolve_format, surface->scale, dest_format,
                                                 ResolveCoverPixels(surface, source_rect));  // port 76 (212)
                })) {
       // Port 507 (gears_fused_fp10_resolve, off): a 2_10_10_10 view whose newer 7e3 view is encoded straight into dest
@@ -24010,7 +24098,7 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
         if (S4CaptureActive()) [[unlikely]]
           S4CaptureNote("path: skipped (the same resolve of an unchanged source is in the destination already)");
       } else if (fits && slice == 0 && z == 0 && dest_level == 0 && exp_bias == 0 && !fused_from &&  // port 507
-                 !dest->has_stacked_alias &&  // asura-nx: its stacked alias copies from the image (key on only)
+                 !dest->has_stacked_alias && !dest->has_tiled_alias &&
                  HandOverResolveLocked(surface, dest, src, dest_x, dest_y, false)) {
         // kameo-nx (2026-11-03, banjo_deko3d_color_handover): left in the target's image; the target stays bound
         // (banjo_deko3d_resolve_keeps_target): nothing was drawn and no target changed.
@@ -24142,6 +24230,11 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
             RGPU_INFO("[renut] resolve of a {}x{} {}x view drawn from the {}x{} target of its sample grid "
                       "(blur_renut_sample_grid_resolve)", surface->width, surface->height, grid_x * 2,
                       grid_alias->width, grid_alias->height);
+        } else if (WatchdogsFmt8AliasOn() && dest->guest_format == GpuTextureFormat::Fmt8 &&
+                   dest->host_format == plume::RenderFormat::R8_UNORM && !multisampled &&
+                   slice == 0 && z == 0 && dest_level == 0 &&
+                   DrawResolveFmt8Locked(surface, dest, rect, host_x, host_y, exp_scale)) {
+          // watchdogs-nx: 8-bit Fmt8 resolve (D3DFMT_A8 extracts .w, else .x) into R8_UNORM.
         } else if (AsuraFixed16BiasOn() && IsFixed16Surface(surface) && !multisampled && slice == 0 && z == 0 &&
                    dest_level == 0 && banjo::renut_gpu::Fixed16ClampOn() &&
                    ResolveFixed16Locked(surface, dest, rect, host_x, host_y, exp_scale)) {
@@ -24313,10 +24406,11 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
         TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
         // asura-nx (asura_renut_stacked_resolve_alias, textures.cpp): what its stacked alias copies from.
         static const bool stacked_alias_on = REXCVAR_QUERY(bool, asura_renut_stacked_resolve_alias);
-        if (stacked_alias_on) [[unlikely]] {
+        static const bool fmt8_alias_on = WatchdogsFmt8AliasOn();
+        if (stacked_alias_on || fmt8_alias_on) [[unlikely]] {
           static uint64_t g_color_resolve_seq = 0;
           dest->color_resolve_seq = ++g_color_resolve_seq;
-          if (dest->has_stacked_alias) {
+          if (dest->has_stacked_alias || (fmt8_alias_on && dest->has_tiled_alias)) {
             ++g_texture_epoch;
             BumpTexturePage(dest->base_page);
           }

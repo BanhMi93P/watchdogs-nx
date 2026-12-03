@@ -153,6 +153,7 @@ struct HostTexture {
   // StackedResolveSource); the stacked texture's per-layer views and framebuffers for the copy draw.
   uint64_t color_resolve_seq = 0;
   bool has_stacked_alias = false;
+  bool has_tiled_alias = false;
   std::vector<std::unique_ptr<plume::RenderTextureView>> stacked_layer_views;
   std::vector<std::unique_ptr<plume::RenderFramebuffer>> stacked_layer_framebuffers;
   // banjo-nx (2026-10-19, banjo_renut_resolve_skip): the signature of the last resolve into it (render/draw.cpp), 0 once
@@ -269,6 +270,7 @@ struct BindEffects {
   // banjo-nx (2026-10-19, render-thread proposal 3): the bind went through a depth resolve's words (a view of them, or
   // a copy; EnsureDepthWordsLocked), which every depth resolve can change: such a memo entry also holds g_depth_epoch.
   bool depth_source = false;
+  bool tiled_alias = false;
   // banjo-nx (2026-10-27, render thread night): transition[0] is the fetch's own texture (TextureSlot), not a resolve's
   // alias or depth words: the one the frame's content check is for (RefreshBindingLocked).
   bool slot_texture = false;
@@ -414,6 +416,8 @@ uint32_t ResolveSourceStagingSlotLocked(plume::RenderFormat format, uint32_t wid
 uint32_t SamplerSlotLocked(const TextureFetch &device_fetch, RenderScale lod_scale = {});
 // Port 482 (sd_renut_scale_ratio_keys, on): the sampler and viewport caches keyed on a scale code's ratio too.
 bool ScaleRatioKeysOn();
+// watchdogs-nx (watchdogs_renut_fmt8_alias): Fmt8 resolve + bidirectional 8bpp <-> 32bpp tiled alias.
+bool WatchdogsFmt8AliasOn();
 
 // For the memory report: host textures, and of them the resolve destinations
 // (which the render resolution scales), with the video memory their levels

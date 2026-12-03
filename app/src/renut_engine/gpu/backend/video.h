@@ -220,6 +220,11 @@ struct VideoState {
   std::unique_ptr<plume::RenderShader> depth_resolve_ps[2];
   std::unique_ptr<plume::RenderShader> resolve_copy_ps;  // banjo-nx (2026-10-18): DrawResolveCopy
   std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> resolve_copy_pipelines;  // by format
+  // watchdogs-nx (watchdogs_renut_fmt8_alias): Fmt8 resolve and bidirectional 8bpp <-> 32bpp tiled alias.
+  std::unique_ptr<plume::RenderShader> resolve_fmt8_ps;
+  std::unique_ptr<plume::RenderPipeline> resolve_fmt8_pipeline;
+  std::unique_ptr<plume::RenderShader> tiled_8_32_alias_ps;
+  std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> tiled_8_32_alias_pipelines;
   // halo3-nx (2026-11-03): SyncColorViewLocked's, by the target's format.
   std::unique_ptr<plume::RenderShader> view_fp10_encode_ps;
   std::unordered_map<uint32_t, std::unique_ptr<plume::RenderPipeline>> view_fp10_encode_pipelines;
