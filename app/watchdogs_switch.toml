@@ -4,8 +4,18 @@
 # Profile: "default" (normal) or "safe" (disables aggressive optimizations, caches, SMAA, profiler overlay)
 profile = "default"
 
-# Display & Resolution (deko3d native: 480p / 540p / 720p, default 720p)
+# Display & Resolution (deko3d native: 720p crisp HUD + dynamic 3D resolution 450p-648p handheld / 540p-720p docked)
 renut_resolution = "720p"
+banjo_renut_dynamic_resolution = false
+banjo_renut_dynamic_resolution_handheld = true
+banjo_renut_dynamic_handheld_low = 450
+banjo_renut_dynamic_handheld_high = 648
+sasrt_dynamic_lines_handheld = 18
+banjo_renut_render_height_handheld = 540
+banjo_renut_dynamic_resolution_docked = true
+banjo_renut_dynamic_docked_low = 540
+banjo_renut_dynamic_docked_high = 720
+banjo_renut_render_height_docked = 720
 renut_vsync = false
 
 # Anti-aliasing: SMAA off by default on Switch, MSAA 1 (off), 2, or 4
@@ -29,14 +39,14 @@ log_file_writer = true
 # Set > 0 (e.g. 120) to auto-capture 1 full GPU diag frame N seconds after boot
 s4ep2_capture_auto_s = 0
 
-# Switch stability & memory reserve tuning (eliminates loading flicker & 307 MB RT/texture thrashing)
+# Switch stability & memory reserve tuning (below Chicago steady-state free heap: avoids RT refusals & texture thrashing)
 rr6_frames_ahead = 0
-sasrt_region_cpu_reserve_mb = 192
-banjo_renut_textures_reserve_mb = 256
-sasrt_memory_low_mb = 288
-sasrt_memory_critical_mb = 192
-sasrt_memory_cpu_low_mb = 256
-sasrt_memory_cpu_critical_mb = 160
+sasrt_region_cpu_reserve_mb = 80
+banjo_renut_textures_reserve_mb = 112
+sasrt_memory_low_mb = 144
+sasrt_memory_critical_mb = 80
+sasrt_memory_cpu_low_mb = 128
+sasrt_memory_cpu_critical_mb = 64
 
 [input_p1]
 a = ""
