@@ -1,23 +1,30 @@
-# Watch Dogs for Nintendo Switch: player options.
-# Other engine defaults are built into the NRO (app/watchdogs_switch_defaults.toml).
+# Watch Dogs for Nintendo Switch: player options (watchdogs_nx.toml).
+# Delete this file to regenerate defaults at next launch.
 
 # Profile: "default" (normal) or "safe" (disables aggressive optimizations, caches, SMAA, profiler overlay)
 profile = "default"
 
-# MSAA sample count: 1 (off, default), 2, or 4
+# Display & Resolution (deko3d native: 480p / 540p / 720p, default 720p)
+renut_resolution = "720p"
+renut_vsync = false
+
+# Anti-aliasing: SMAA off by default on Switch, MSAA 1 (off), 2, or 4
+banjo_renut_smaa = false
 msaa_level = 1
 
 # Frame rate cap: "Game" (game's presentation interval), "Off" (uncapped), or "30"
 frame_cap = "Game"
 
+# Controls (Hold PLUS + MINUS or A+B+X+Y+L+R for the in-game Settings menu)
 # Face buttons by position, as on an Xbox pad (bottom = A). false = Switch letters.
 input_xbox_layout = true
+input_rumble = true
 
-# Diagnostics / overlay toggles
+# Diagnostics / overlay toggles (off by default to prevent SD I/O stutter)
 banjo_show_fps = false
 banjo_show_profiler = false
-log_level = "info"
-log_file_writer = true
+log_level = "warn"
+log_file_writer = false
 
 [input_p1]
 a = ""

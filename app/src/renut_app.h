@@ -401,7 +401,7 @@ public:
         if (paths.game_data_root.empty()) {
             const auto folder = rex::filesystem::GetExecutableFolder();
             std::error_code ec;
-            for (const char* name : {"game", "game_root"}) {
+            for (const char* name : {"game", "game_root", "disc1"}) {
                 const auto extracted = folder / name;
                 if (!folder.empty() && std::filesystem::is_directory(extracted, ec)) {
                     paths.game_data_root = extracted;

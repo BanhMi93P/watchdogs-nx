@@ -17,3 +17,24 @@ Game-specific fixes, censuses, XDK `2.0.21256.16384` hook/offset findings, and d
 - **Verification (`wd_3d_fix4`, 420s PC Vulkan, 1280x720):**
   - Clean 3D rendering confirmed visually across both pre-gameplay cutscene (`captura_034`–`035`) and real-time `"Shoot Maurice."` May Stadium locker room (`captura_036`–`041`): full deferred lighting, SSAO, textures, shadows, zero black cutouts or edge strips.
   - Performance & CPU verification: steady **30.00 fps** (`mean 33.33 ms`, GPU `12.68 ms`, render thread `10.65 ms`), `0` differences across `1.30B` flush checks / `3.96B` r1 mirror checks / `18.97M` stack forwards.
+
+## Phase 3 — Nintendo Switch Native `deko3d` Build & Release Packaging
+- **Compiler / Linker & Runtime Fixes:**
+  - `sdk/src/ui/switch_crash_hooks.c`: added `#include <sys/stdio.h>` and switched `flockfile`/`funlockfile` to newlib macros `_flockfile`/`_funlockfile` so `RexSwitchStderrToFile` links cleanly with `devkitA64` GCC 15.1.0.
+  - `app/src/watchdogs_startup_overlay.cpp` & `app/src/renut_app.h`: added `/switch/watchdogs-nx/{Update,dlc}` fallback scan directories and `"disc1"` auto-detection alongside `"game"` / `"game_root"` for Switch SD card layouts.
+  - `app/watchdogs_switch_defaults.toml` & `app/watchdogs_switch.toml`: validated via Python 3.11 `tomllib`; configured native `deko3d` (`renut_gpu_backend = "deko3d"`, `banjo_renderer = "renut"`), 720p, `renut_vsync = false`, `banjo_renut_smaa = false`, `log_file_writer = false`, and all 5 Watch Dogs rendering flags enabled.
+- **Shader Pipeline (`tools/switch_shaders_watchdogs.ps1`, `uam 1.1.0`, tag `uam110-sw8-bnx4`):**
+  - Custom Watch Dogs host shaders `resolve_fmt8_ps.hlsl` and `tiled_8_32_alias_ps.hlsl` verified through DXC -> SPIRV-Cross -> `deko3d_glsl.py` -> `uam` with exit code 0 and `0` warnings.
+  - Translated all `13,964` unique Xenos shaders (`4,701 VS`, `9,263 PS`) to `deko3d` GLSL: **`13,964` compiled, `0` failed, `0` timeouts**.
+  - Packaged external `deko3d_glsl.bin` (`66,269,712` B / `63.20 MB`, `BDKG` v1 verified) and stripped SPIR-V from `shader_cache_switch.cpp` (`incbin`-free, `BANJO_RENUT_RELEASE_SHADERS=ON`).
+  - Precompiled `23,394 / 23,394` Maxwell DKSH stage variants (`0` failed) from `pipeline_list.bin` + generic variants into `deko3d_shaders.bin` (`344,454,576` B / `328.50 MB`) and `deko3d_shaders.bin.idx` (`374,384` B / `0.36 MB`, `BDKI` v1 verified via `tools/make_dksh_idx.py`).
+- **Switch NRO Build & Static Verification (`tools/build_switch_watchdogs.ps1`):**
+  - Built native `deko3d`-only (`REXGLUE_SWITCH_NVK=OFF`) ELF (`197,176,976` B), map (`85,554,627` B), NACP (`16,384` B), and NRO (`160,358,453` B / `152.93 MB`).
+  - Verified `NRO0` + `ASET` JPEG icon + UTF-8 NACP (`Watch Dogs` | `Bánh Mì` | `1.0.0`), embedded builtin TOML, `dkDeviceCreate` / `plume::Deko3DDevice` / `WatchDogsStartupDialog` / `resolve_fmt8_ps` / `tiled_8_32_alias_ps` symbols, and `switch_vulkan_stubs` with `0` `libvulkan.a` linkage.
+- **Release Package (`tools/package_switch_watchdogs.ps1` -> `G:\!Project\!port\Watch Dogs\output\`):**
+  - `watchdogs_nx.nro` (`152.93 MB`, `md5=86d8d99d85cc5c7a3f466d87c6a59596`)
+  - `deko3d_glsl.bin` (`63.20 MB`, `md5=648a00359dcf7e8d31b1a5c338190965`)
+  - `deko3d_shaders.bin` (`328.50 MB`, `md5=b4fe488a294238f5801c635b23f5d398`)
+  - `deko3d_shaders.bin.idx` (`0.36 MB`, `md5=b567bb49593c157beec507e8ed6aafe1`)
+  - `watchdogs-nx-v1.0.0.zip` (`231.41 MB`, `md5=373e15cd755b7cd804b20268fab77dc4`, `symbols/` excluded for SD card; `symbols/watchdogs_nx.{elf,map}` preserved outside the ZIP).
+  - **Testing note:** Hardware / Ryujinx execution of the Switch NRO is pending (Ryujinx is not installed on this build machine).

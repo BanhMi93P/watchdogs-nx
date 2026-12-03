@@ -1,15 +1,20 @@
-# Watch Dogs for the Switch: fixed settings compiled into the NRO.
+# Watch Dogs for Nintendo Switch: fixed settings compiled into the NRO.
 # Applied before watchdogs_nx.toml, which holds the player's options.
+renut_gpu_backend = "deko3d"
+banjo_renderer = "renut"
 gpu_plugin = ""
 masseffect_renderer_native = false
-banjo_renderer = "renut"
 gpu_allow_invalid_fetch_constants = true
 readback_memexport = false
 readback_memexport_fast = false
 msaa_level = 1
-banjo_renut_smaa = true
-log_level = "info"
-log_file_writer = true
+banjo_renut_smaa = false
+renut_vsync = false
+renut_resolution = "720p"
+banjo_renut_render_height_handheld = 720
+banjo_renut_render_height_docked = 720
+log_level = "warn"
+log_file_writer = false
 switch_software_keyboard = true
 banjo_show_profiler = false
 banjo_show_fps = false

@@ -236,6 +236,8 @@ void WatchDogsStartupDialog::ScanQueuedPackages() {
     candidates.push_back({user_dir / "dlc", false});
   }
 #if defined(__SWITCH__)
+  candidates.push_back({fs::path("/switch/watchdogs-nx/Update"), true});
+  candidates.push_back({fs::path("/switch/watchdogs-nx/dlc"), false});
   candidates.push_back({fs::path("/switch/watchdogs/Update"), true});
   candidates.push_back({fs::path("/switch/watchdogs/dlc"), false});
 #endif
