@@ -2,3 +2,26 @@
 indirect_calls = []
 
 [functions]
+# First codegen validation: 17 UnresolvedCall targets + 4 transitive leaf targets (all missing from .pdata).
+"0x8288DB90" = { }  # 5-insn leaf (from 0x82946B60)
+"0x82BC2F90" = { }  # 9-insn gap func (from 0x82D240B4)
+"0x82E8F098" = { }  # 2-insn thunk -> 0x82E8ED80 (from 0x82619018)
+"0x8329CCF0" = { }  # 19-insn gap func (from 0x8329E3E4)
+"0x8388D098" = { }  # 2-insn thunk -> 0x837F4198 (from 0x8326D39C)
+"0x8388D0A0" = { }  # 2-insn thunk -> 0x837F7798 (from 0x8326D32C)
+"0x83893158" = { }  # 2-insn adjustor thunk -> 0x837FFD08 (from 0x8389316C)
+"0x83895250" = { }  # 2-insn adjustor thunk -> 0x837F4648 (from 0x8389525C)
+"0x83895890" = { }  # 3-insn adjustor thunk -> 0x8385C9D0 (from 0x838958A4)
+"0x83895AB8" = { }  # 2-insn adjustor thunk -> 0x837FFD08 (from 0x83895ACC)
+"0x838987E8" = { }  # 2-insn adjustor thunk -> 0x8383A5D8 (from 0x83898A04)
+"0x83898AC8" = { }  # 2-insn adjustor thunk -> 0x837F4330 (from 0x83898B0C)
+"0x83899100" = { }  # 2-insn adjustor thunk -> 0x83840800 (from 0x83898994)
+"0x8389BC58" = { }  # 2-insn adjustor thunk -> 0x83809C08 (from 0x8389BD6C)
+"0x83A0E7F0" = { }  # 4-insn vcall thunk (from 0x839C1B04)
+"0x83C337E8" = { }  # 6-insn gap func -> 0x83F23078 (from 0x83C4AF40)
+"0x83F230A8" = { }  # 2-insn thunk -> 0x83BE2D68 (from 0x83C33AC0)
+# Transitive leaves (pure blr leaves reached by the thunks above):
+"0x82E8ED80" = { }  # 25-insn leaf (tail of 0x82E8F098)
+"0x837F4198" = { }  # 5-insn leaf (tail of 0x8388D098)
+"0x837F4330" = { }  # 2-insn leaf (tail of 0x83898AC8)
+"0x83F23078" = { }  # 2-insn leaf (tail of 0x83C337E8)
