@@ -1,0 +1,38 @@
+# Watch Dogs for Nintendo Switch: player options.
+# Other engine defaults are built into the NRO (app/watchdogs_switch_defaults.toml).
+
+# Profile: "default" (normal) or "safe" (disables aggressive optimizations, caches, SMAA, profiler overlay)
+profile = "default"
+
+# MSAA sample count: 1 (off, default), 2, or 4
+msaa_level = 1
+
+# Frame rate cap: "Game" (game's presentation interval), "Off" (uncapped), or "30"
+frame_cap = "Game"
+
+# Face buttons by position, as on an Xbox pad (bottom = A). false = Switch letters.
+input_xbox_layout = true
+
+# Diagnostics / overlay toggles
+banjo_show_fps = false
+banjo_show_profiler = false
+log_level = "info"
+log_file_writer = true
+
+[input_p1]
+a = ""
+b = ""
+x = ""
+y = ""
+lb = ""
+rb = ""
+lt = ""
+rt = ""
+start = ""
+back = ""
+ls = ""
+rs = ""
+up = ""
+down = ""
+left = ""
+right = ""

@@ -1,0 +1,21 @@
+# Watch Dogs for the Switch: fixed settings compiled into the NRO.
+# Applied before watchdogs_nx.toml, which holds the player's options.
+gpu_plugin = ""
+masseffect_renderer_native = false
+banjo_renderer = "renut"
+gpu_allow_invalid_fetch_constants = true
+readback_memexport = false
+readback_memexport_fast = false
+msaa_level = 1
+banjo_renut_smaa = true
+log_level = "info"
+log_file_writer = true
+switch_software_keyboard = true
+banjo_show_profiler = false
+banjo_show_fps = false
+banjo_stall_watch_seconds = 0
+switch_profile_stacks = false
+banjo_cpu_profiler = false
+banjo_cpu_enhancements = true
+banjo_noncpu_enhancements = true
+banjo_gpu_boost = true
