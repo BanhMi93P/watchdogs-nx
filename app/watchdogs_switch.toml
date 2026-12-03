@@ -23,10 +23,20 @@ input_rumble = true
 # Active porting/profiling diagnostics (FPS + background logs ON; toggle overlay with PLUS+MINUS; L3+R3 = frame capture)
 banjo_show_fps = true
 banjo_show_profiler = false
+banjo_renut_diag_gpu_shaders = false
 log_level = "info"
 log_file_writer = true
 # Set > 0 (e.g. 120) to auto-capture 1 full GPU diag frame N seconds after boot
 s4ep2_capture_auto_s = 0
+
+# Switch stability & memory reserve tuning (eliminates loading flicker & 307 MB RT/texture thrashing)
+rr6_frames_ahead = 0
+sasrt_region_cpu_reserve_mb = 192
+banjo_renut_textures_reserve_mb = 256
+sasrt_memory_low_mb = 288
+sasrt_memory_critical_mb = 192
+sasrt_memory_cpu_low_mb = 256
+sasrt_memory_cpu_critical_mb = 160
 
 [input_p1]
 a = ""

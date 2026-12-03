@@ -44,7 +44,7 @@ switch_perf_count_calls = true
 deadpool_switch_profiler_counters = true
 renut_gpu_profile = 10.0
 renut_gpu_profile_counters = false
-banjo_renut_diag_gpu_shaders = true
+banjo_renut_diag_gpu_shaders = false
 sasrt_deko3d_diag_barriers = false
 banjo_deko3d_log_misses = true
 banjo_deko3d_variant_log = false
@@ -59,14 +59,14 @@ s4ep2_capture_auto_s = 0
 
 # Switch memory budget & open-world CPU/GPU balance (prevents Windy City OOM & upload-ring reclaim thrashing)
 banjo_renut_memory_policy = true
-sasrt_region_cpu_reserve_mb = 320
-banjo_renut_textures_reserve_mb = 384
+sasrt_region_cpu_reserve_mb = 192
+banjo_renut_textures_reserve_mb = 256
 sasrt_memory_governor = true
-sasrt_memory_low_mb = 448
-sasrt_memory_critical_mb = 320
+sasrt_memory_low_mb = 288
+sasrt_memory_critical_mb = 192
 sasrt_memory_cpu_governor = true
-sasrt_memory_cpu_low_mb = 384
-sasrt_memory_cpu_critical_mb = 288
+sasrt_memory_cpu_low_mb = 256
+sasrt_memory_cpu_critical_mb = 160
 sasrt_target_block_cache_mb = 32
 renut_deko3d_image_pool_mb = 16
 blur_renut_image_spare_chunk = false
@@ -77,10 +77,10 @@ banjo_xma_frame_cache_mb = 8
 switch_thread_stack_pool = 1
 heap_used_bitmap = true
 
-# Loading-screen / EDRAM overlap flicker fixes + 1-frame CPU/render pipelining
+# Loading-screen / EDRAM overlap flicker fixes
 blur_renut_wipe_overwritten = true
 banjo_renut_kick_reuse = false
-rr6_frames_ahead = 1
+rr6_frames_ahead = 0
 banjo_deko3d_scanout_handover = false
 
 # Watch Dogs (Disrupt Engine) exact rendering fixes
