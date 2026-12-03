@@ -1,7 +1,8 @@
 ﻿# Watch Dogs (TU1) - Package Nintendo Switch SD Card Release & ZIP
 param(
     [string]$BuildDir = 'app\out\switch',
-    [string]$OutRoot  = 'G:\!Project\!port\Watch Dogs\output'
+    [string]$OutRoot  = 'G:\!Project\!port\Watch Dogs\output',
+    [switch]$Zip
 )
 
 $ErrorActionPreference = 'Stop'
@@ -97,8 +98,15 @@ English Quick Guide:
 [System.IO.File]::WriteAllText((Join-Path $sdDir 'README_INSTALL.txt'), $readme, [System.Text.UTF8Encoding]::new($false))
 
 $zipPath = Join-Path $OutRoot 'watchdogs-nx-v1.0.0.zip'
-Write-Host "Creating SD release zip: $zipPath (excluding symbols/)..."
-& $py -c @"
+$artifacts = @(
+    (Join-Path $sdDir 'watchdogs_nx.nro'),
+    (Join-Path $sdDir 'deko3d_glsl.bin'),
+    (Join-Path $sdDir 'deko3d_shaders.bin'),
+    (Join-Path $sdDir 'deko3d_shaders.bin.idx')
+)
+if ($Zip) {
+    Write-Host "Creating SD release zip: $zipPath (excluding symbols/, log/, logs/)..."
+    & $py -c @"
 import os, sys, zipfile
 sd_dir, zip_path = sys.argv[1], sys.argv[2]
 tmp_zip = zip_path + '.tmp'
@@ -119,16 +127,11 @@ with zipfile.ZipFile(tmp_zip, 'r') as zf:
     print('zip entries:', len(zf.namelist()))
 os.replace(tmp_zip, zip_path)
 "@ $sdDir $zipPath
-if ($LASTEXITCODE -ne 0) { throw "Zip creation/verification failed" }
+    if ($LASTEXITCODE -ne 0) { throw "Zip creation/verification failed" }
+    $artifacts += $zipPath
+}
 
-Write-Host "`n--- Release Artifacts & Checksums ---"
-$artifacts = @(
-    (Join-Path $sdDir 'watchdogs_nx.nro'),
-    (Join-Path $sdDir 'deko3d_glsl.bin'),
-    (Join-Path $sdDir 'deko3d_shaders.bin'),
-    (Join-Path $sdDir 'deko3d_shaders.bin.idx'),
-    $zipPath
-)
+Write-Host "`n--- Staged Artifacts & Checksums ---"
 foreach ($a in $artifacts) {
     $it = Get-Item $a
     $md5 = (Get-FileHash -Algorithm MD5 $a).Hash.ToLower()
