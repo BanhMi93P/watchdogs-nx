@@ -22,7 +22,7 @@ renut_post_process_precision = "Game"
 log_level = "info"
 log_file_writer = true
 switch_software_keyboard = true
-banjo_show_profiler = true
+banjo_show_profiler = false
 banjo_show_fps = true
 banjo_cpu_enhancements = true
 banjo_noncpu_enhancements = true
@@ -37,20 +37,25 @@ banjo_deko3d_background_compile_share = 25
 banjo_system_core_xma = true
 system_core_duty_cap_pct = 25
 
-# Deep Switch profiling & diagnostics (active porting/optimization phase)
+# Streamlined Switch profiling & diagnostics (low-overhead during active port/optimization)
 switch_profile_stacks = true
-switch_profile_stacks_ms = 2
+switch_profile_stacks_ms = 5
 switch_perf_count_calls = true
 deadpool_switch_profiler_counters = true
 renut_gpu_profile = 10.0
-renut_gpu_profile_counters = true
+renut_gpu_profile_counters = false
 banjo_renut_diag_gpu_shaders = true
-sasrt_deko3d_diag_barriers = true
+sasrt_deko3d_diag_barriers = false
 banjo_deko3d_log_misses = true
-banjo_deko3d_variant_log = true
-banjo_cpu_profiler = true
-banjo_slow_frame_profile_ms = 100
+banjo_deko3d_variant_log = false
+banjo_cpu_profiler = false
+banjo_slow_frame_profile_ms = 150
 banjo_stall_watch_seconds = 3
+
+# On-demand full GPU frame diag capture (press L3 + R3 together -> captures/ next to NRO)
+s4ep2_frame_capture = true
+s4ep2_capture_combo = true
+s4ep2_capture_auto_s = 0
 
 # Switch memory budget & open-world CPU/GPU balance (prevents Windy City OOM & upload-ring reclaim thrashing)
 banjo_renut_memory_policy = true
@@ -72,10 +77,10 @@ banjo_xma_frame_cache_mb = 8
 switch_thread_stack_pool = 1
 heap_used_bitmap = true
 
-# Loading-screen / EDRAM overlap flicker fixes
+# Loading-screen / EDRAM overlap flicker fixes + 1-frame CPU/render pipelining
 blur_renut_wipe_overwritten = true
 banjo_renut_kick_reuse = false
-rr6_frames_ahead = 0
+rr6_frames_ahead = 1
 banjo_deko3d_scanout_handover = false
 
 # Watch Dogs (Disrupt Engine) exact rendering fixes

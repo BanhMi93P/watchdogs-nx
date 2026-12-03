@@ -20,11 +20,13 @@ frame_cap = "Game"
 input_xbox_layout = true
 input_rumble = true
 
-# Active porting/profiling diagnostics (will be turned off for final release)
+# Active porting/profiling diagnostics (FPS + background logs ON; toggle overlay with PLUS+MINUS; L3+R3 = frame capture)
 banjo_show_fps = true
-banjo_show_profiler = true
+banjo_show_profiler = false
 log_level = "info"
 log_file_writer = true
+# Set > 0 (e.g. 120) to auto-capture 1 full GPU diag frame N seconds after boot
+s4ep2_capture_auto_s = 0
 
 [input_p1]
 a = ""

@@ -266,6 +266,7 @@ CALL = re.compile(r'\b([A-Za-z_]\w*)\(ctx, base\);|\bREX_CALL_INDIRECT_FUNC(?:_A
 PROMOTED = re.compile(r'\bREX_PROMOTED_CALL\(0x[0-9A-F]{8}, (\w+)\)')
 LEAF_REG = re.compile(r'\bREX_LEAF_LOCAL\(\w+, l_\w+, (\w+)\)')
 RETURN = re.compile(r'\breturn;')
+MUSTTAIL = re.compile(r'\bREX_MUSTTAIL\s+return\s+([^;]+;)')
 LABEL = re.compile(r'^loc_[0-9A-F]{8}:\s*$')
 GOTO = re.compile(r'\bgoto loc_[0-9A-F]{8};')
 # Every name the generator writes in front of a parenthesis (tools/loop_locals.py's list): anything else is a
@@ -1893,6 +1894,8 @@ def localize(index, hooks, reach, root, what, opts, out_dir, quiet=False, hand=N
                             ''.join(f'ctx.{r} = l_{r}; ' for r in here if keep_out(r)))
                 if name in member_refs:
                     sync_ret = ''  # (SSASR_MEMBER_REFS: its registers are its caller's locals)
+                if 'REX_MUSTTAIL' in l:
+                    l = MUSTTAIL.sub(r'{ \1 /*tail*/ return; }', l)
                 if localized:
                     if LABEL.match(l):
                         block = blocks
