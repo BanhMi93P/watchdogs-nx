@@ -100,7 +100,7 @@ if(NOT TARGET rexglue_switch_startup)
     # banjo-nx (2026-10-27): svcSetThreadCoreMask, to keep the game threads off the system core when the process
     # is granted four cores (threading_switch.cpp, banjo_system_core).
     target_link_options(rexglue_switch_startup INTERFACE
-        "LINKER:--wrap=threadCreate,--wrap=threadClose"
+        "LINKER:--wrap=threadCreate,--wrap=threadClose,--wrap=threadExit"
         "LINKER:--wrap=nvFenceWait,--wrap=nvGpuChannelKickoff,--wrap=nvMapCreate"
         "LINKER:--wrap=nvAddressSpaceAllocFixed,--wrap=nvioctlNvhostAsGpu_MapBufferEx"
         "LINKER:--wrap=armDCacheClean,--wrap=nwindowQueueBuffer,--wrap=bqDequeueBuffer"
@@ -109,7 +109,9 @@ if(NOT TARGET rexglue_switch_startup)
         "LINKER:--wrap=svcSleepThread,--wrap=svcSetThreadCoreMask"
         # blur-nx (2026-11-23, the boot crash): deko3d's aborts write rex_crash.log and leave a record on the stack
         # (switch_perf.cpp, __wrap_diagAbortWithResult).
-        "LINKER:--wrap=diagAbortWithResult")
+        "LINKER:--wrap=diagAbortWithResult"
+        "LINKER:--wrap=__cxa_get_globals,--wrap=__cxa_get_globals_fast"
+        "LINKER:--wrap=_ZSt18uncaught_exceptionv,--wrap=_ZSt19uncaught_exceptionsv")
 endif()
 
 function(rexglue_switch_configure_target target_name)

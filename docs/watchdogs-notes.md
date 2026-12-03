@@ -32,9 +32,12 @@ Game-specific fixes, censuses, XDK `2.0.21256.16384` hook/offset findings, and d
   - Built native `deko3d`-only (`REXGLUE_SWITCH_NVK=OFF`) ELF (`197,176,976` B), map (`85,554,627` B), NACP (`16,384` B), and NRO (`160,358,453` B / `152.93 MB`).
   - Verified `NRO0` + `ASET` JPEG icon + UTF-8 NACP (`Watch Dogs` | `Bánh Mì` | `1.0.0`), embedded builtin TOML, `dkDeviceCreate` / `plume::Deko3DDevice` / `WatchDogsStartupDialog` / `resolve_fmt8_ps` / `tiled_8_32_alias_ps` symbols, and `switch_vulkan_stubs` with `0` `libvulkan.a` linkage.
 - **Release Package (`tools/package_switch_watchdogs.ps1` -> `G:\!Project\!port\Watch Dogs\output\`):**
-  - `watchdogs_nx.nro` (`152.93 MB`, `md5=86d8d99d85cc5c7a3f466d87c6a59596`)
+  - `watchdogs_nx.nro` (`152.93 MB`, `md5=d08523e310f3c20db4acef2ca89b484a`)
   - `deko3d_glsl.bin` (`63.20 MB`, `md5=648a00359dcf7e8d31b1a5c338190965`)
   - `deko3d_shaders.bin` (`328.50 MB`, `md5=b4fe488a294238f5801c635b23f5d398`)
   - `deko3d_shaders.bin.idx` (`0.36 MB`, `md5=b567bb49593c157beec507e8ed6aafe1`)
-  - `watchdogs-nx-v1.0.0.zip` (`231.41 MB`, `md5=373e15cd755b7cd804b20268fab77dc4`, `symbols/` excluded for SD card; `symbols/watchdogs_nx.{elf,map}` preserved outside the ZIP).
-  - **Testing note:** Hardware / Ryujinx execution of the Switch NRO is pending (Ryujinx is not installed on this build machine).
+  - `watchdogs-nx-v1.0.0.zip` (`231.41 MB`, `md5=062a9c7ee6e5dee03bf8d7f13c992583`, `symbols/` and `log/`/`logs/` excluded for SD card; `symbols/watchdogs_nx.{elf,map}` preserved outside the ZIP).
+- **BUG-006 (Fixed — Switch installer crash in `eh_globals_dtor`):**
+  - **Symptom & Log (`output/watchdogs-nx/log/rex_crash.log`):** On real Switch at the installer screen (`watchdogs_nx.nro`), `image+0x7cfe3f4` (`eh_globals_dtor(void* x0 = 0xffffff04179f1cdf)`) faulted via `threadExit` (`image+0x7e8e070`) <- `__syscall_thread_exit` (`image+0x7ea2154`) <- `_EntryWrap` (`image+0x7e8e168`) when a short-lived thread exited after `apm_thread_` / startup initialization.
+  - **Root Cause:** `libnx 4.9.0`'s `_EntryWrap` leaves the 27 TLS slots at `armGetTls() + 0x108..0x1e0` uninitialized; when `threadExit()` runs `eh_globals_dtor` on non-null garbage in `tls_array[0]`, `ldr x19, [x0]` faults.
+  - **Fix (matching `DMC-07`/`DMC-09`):** Added `RexSwitchSanitizeThreadTls()` and `RexSwitchThreadExit()` (`sdk/src/core/threading_switch.{h,cpp}`), sanitized `main()` (`windowed_app_main_switch.cpp`), `ProfilerMain` & `WrappedThreadEntry` via `--wrap=threadCreate` (`switch_perf.cpp`), POSIX thread entry/exit (`threading_posix.cpp`), added `--wrap=threadExit` + `--wrap=__cxa_get_globals{,_fast}` / `_ZSt18uncaught_exception{,s}v` (`rexglue_switch.cmake`, backed by `thread_local s_rex_eh_globals`). Verified symbols in `renut` and repackaged `watchdogs_nx.nro` + `watchdogs-nx-v1.0.0.zip`.

@@ -105,7 +105,7 @@ tmp_zip = zip_path + '.tmp'
 with zipfile.ZipFile(tmp_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
     for root, dirs, files in os.walk(sd_dir):
         rel_root = os.path.relpath(root, os.path.dirname(sd_dir))
-        dirs[:] = sorted(d for d in dirs if d != 'symbols')
+        dirs[:] = sorted(d for d in dirs if d not in ('symbols', 'log', 'logs'))
         if not files and not dirs:
             zf.writestr(rel_root.replace(os.sep, '/') + '/', b'')
         for fn in sorted(files):
