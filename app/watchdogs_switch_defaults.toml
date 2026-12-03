@@ -19,28 +19,49 @@ banjo_renut_dynamic_resolution_docked = false
 banjo_renut_render_height_handheld = 720
 banjo_renut_render_height_docked = 720
 renut_post_process_precision = "Game"
-log_level = "warn"
-log_file_writer = false
+log_level = "info"
+log_file_writer = true
 switch_software_keyboard = true
-banjo_show_profiler = false
-banjo_show_fps = false
-banjo_stall_watch_seconds = 0
-switch_profile_stacks = false
-banjo_cpu_profiler = false
+banjo_show_profiler = true
+banjo_show_fps = true
 banjo_cpu_enhancements = true
 banjo_noncpu_enhancements = true
 banjo_gpu_boost = true
 
-# Switch memory budget & open-world CPU/GPU balance (prevents Windy City OOM)
+# Threading & background shader compile unblocking (BUG-009: keep uam + XMA off busy game cores)
+sasrt_compile_threads_core = -1
+ssasr_gpu_round_urgent = false
+banjo_deko3d_async_variants = true
+banjo_deko3d_fast_first_compile = true
+banjo_deko3d_background_compile_share = 25
+banjo_system_core_xma = true
+system_core_duty_cap_pct = 25
+
+# Deep Switch profiling & diagnostics (active porting/optimization phase)
+switch_profile_stacks = true
+switch_profile_stacks_ms = 2
+switch_perf_count_calls = true
+deadpool_switch_profiler_counters = true
+renut_gpu_profile = 10.0
+renut_gpu_profile_counters = true
+banjo_renut_diag_gpu_shaders = true
+sasrt_deko3d_diag_barriers = true
+banjo_deko3d_log_misses = true
+banjo_deko3d_variant_log = true
+banjo_cpu_profiler = true
+banjo_slow_frame_profile_ms = 100
+banjo_stall_watch_seconds = 3
+
+# Switch memory budget & open-world CPU/GPU balance (prevents Windy City OOM & upload-ring reclaim thrashing)
 banjo_renut_memory_policy = true
-sasrt_region_cpu_reserve_mb = 512
-banjo_renut_textures_reserve_mb = 640
+sasrt_region_cpu_reserve_mb = 320
+banjo_renut_textures_reserve_mb = 384
 sasrt_memory_governor = true
-sasrt_memory_low_mb = 700
-sasrt_memory_critical_mb = 576
+sasrt_memory_low_mb = 448
+sasrt_memory_critical_mb = 320
 sasrt_memory_cpu_governor = true
-sasrt_memory_cpu_low_mb = 640
-sasrt_memory_cpu_critical_mb = 512
+sasrt_memory_cpu_low_mb = 384
+sasrt_memory_cpu_critical_mb = 288
 sasrt_target_block_cache_mb = 32
 renut_deko3d_image_pool_mb = 16
 blur_renut_image_spare_chunk = false

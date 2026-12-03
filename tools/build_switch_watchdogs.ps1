@@ -39,6 +39,7 @@ if ($Reconfigure -or -not (Test-Path -LiteralPath (Join-Path $bdir 'CMakeCache.t
         -DBANJO_RENUT_RELEASE_SHADERS=ON `
         -DKATAMARI_BUILTIN_CONFIG=ON `
         -DBANJO_SWITCH_LTO=OFF `
+        -DBANJO_SWITCH_RENUT_DEBUG_INFO=ON `
         "-DPYTHON_EXECUTABLE=$pyFwd" `
         "-DPython3_EXECUTABLE=$pyFwd"
     if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }

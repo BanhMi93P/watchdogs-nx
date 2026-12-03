@@ -832,6 +832,8 @@ def main():
     ap.add_argument('--earlykill-ab', action='store_true',
                     help='vivapinata-nx (2026-11-12): also every pixel variant with constant 977 = 1 (the alpha test '
                          'moved up: vivapinata_shader_earlykill, A/B 152)')
+    ap.add_argument('--game-precision-924', action='store_true',
+                    help='also every listed pixel shader variant with constant 924 = 1 (renut_post_process_precision = "Game" on Switch)')
     ap.add_argument('--noearly-ab', action='store_true',
                     help='vivapinata-nx (2026-11-12): also every pixel variant with constant 976 = 0 (the early alpha '
                          'test skipped: vivapinata_shader_noearly, A/B 151)')
@@ -910,6 +912,8 @@ def main():
         pipelines += [(h, {**sp, 977: 1}) for h, sp in list(pipelines) if h[1] != '0' * 16 and 977 not in sp]
     if a.round_ab:  # vivapinata-nx (2026-11-12): each pixel shader's variant also with 975 = 0 (A/B 150's off half)
         pipelines += [(h, {**sp, 975: 0}) for h, sp in list(pipelines) if h[1] != '0' * 16 and 975 not in sp]
+    if a.game_precision_924:
+        pipelines += [(h, {**sp, 924: 1}) for h, sp in list(pipelines) if h[1] != '0' * 16 and 924 not in sp]
     for pair in a.code_copy:  # ssasr-nx (2026-12-01): see --code-copy
         src, dst = (int(x) for x in pair.split(':'))
         added = []

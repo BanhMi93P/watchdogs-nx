@@ -20,11 +20,11 @@ frame_cap = "Game"
 input_xbox_layout = true
 input_rumble = true
 
-# Diagnostics / overlay toggles (off by default to prevent SD I/O stutter)
-banjo_show_fps = false
-banjo_show_profiler = false
-log_level = "warn"
-log_file_writer = false
+# Active porting/profiling diagnostics (will be turned off for final release)
+banjo_show_fps = true
+banjo_show_profiler = true
+log_level = "info"
+log_file_writer = true
 
 [input_p1]
 a = ""
