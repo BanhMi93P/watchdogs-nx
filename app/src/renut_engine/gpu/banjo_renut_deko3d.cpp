@@ -107,6 +107,12 @@ REXCVAR_DEFINE_BOOL(watchdogs_deko3d_upload_no_full_barrier, true, "WatchDogs/GP
                     "deko3d: elide leading DkBarrier_Full before COPY_DEST on fresh or already-drained non-target "
                     "textures (Wave 11, A/B 422). false: always emit full barrier before upload")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// watchdogs-nx Wave 12 (A/B 423): batch non-target upload copies into a per-list preamble command buffer with one
+// leading and one trailing DkBarrier_Full instead of ~47 mid-frame Full + ImageInvalidate stalls per frame.
+REXCVAR_DEFINE_BOOL(watchdogs_deko3d_preamble_uploads, true, "WatchDogs/GPU",
+                    "deko3d: batch non-target texture uploads into a per-list preamble command buffer to eliminate "
+                    "mid-frame DkBarrier_Full + ImageInvalidate stalls (Wave 12, A/B 423). false: inline uploads")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 161 (from fnxf_xiii, its note of 2026-11-05): see DiagLogWriter.
 REXCVAR_DEFINE_BOOL(banjo_deko3d_log_writer, true, "Banjo/Enhancements",
                     "deko3d.log's progress lines (memory blocks, compile threads, swapchain) written and flushed by a "
@@ -1002,6 +1008,7 @@ void InstallShaderCache() {
   options.asyncCacheReads = Deko3DAsyncCacheReadsOn();     // 2026-10-23
   options.directCacheRead = REXCVAR_GET(watchdogs_deko3d_direct_cache_read);  // watchdogs-nx Wave 9 (A/B 411)
   options.uploadNoFullBarrier = REXCVAR_GET(watchdogs_deko3d_upload_no_full_barrier);  // watchdogs-nx Wave 11 (A/B 422)
+  options.preambleUploads = REXCVAR_GET(watchdogs_deko3d_preamble_uploads);  // watchdogs-nx Wave 12 (A/B 423)
   options.vtxSlotBound = REXCVAR_GET(asura_deko3d_vtx_slot_bound);  // asura-nx
   options.userClipEnable = Deko3DUserClipEnable();  // renut-ultimate, from rr6-nx (2026-11-05)
   options.depthResolve = Deko3DDepthResolveOn();  // sasrt-nx (2026-10-21)
@@ -1235,7 +1242,7 @@ std::string ReportBody(const plume::Deko3DStats &st, uint64_t compiles) {
                      "background rests {:.1f} s), "
                      "DKSH cache {} hits, {} added, {} unpacked ({} MB in {:.0f} ms); memory: images {} MB, buffers {} MB, code {} KB, commands {} KB; "
                      "barriers: {} primitives, {} fragments, {} full ({} invalidating textures); copy and 2D engines: {} "
-                     "buffer copies, {} texture uploads, {} readbacks, {} image copies, {} resolves, {} blits; multisampled pipelines {} ({} with alpha to coverage, {} given the standard sample positions: banjo_deko3d_msaa_positions); indexed strips drawn with primitive restart {} (banjo_deko3d_strip_restart); compiles a draw waited for made in one pass {} (banjo_deko3d_fast_first_compile)",
+                     "buffer copies, {} texture uploads ({} preamble), {} readbacks, {} image copies, {} resolves, {} blits; multisampled pipelines {} ({} with alpha to coverage, {} given the standard sample positions: banjo_deko3d_msaa_positions); indexed strips drawn with primitive restart {} (banjo_deko3d_strip_restart); compiles a draw waited for made in one pass {} (banjo_deko3d_fast_first_compile)",
                      st.draws.load(), st.windowDraws.load(), st.pipelineBinds.load(), st.stateBinds.load(),
                      st.textureRuns.load(), st.textureSkips.load(), compiles,
                      compiles ? double(st.shaderCompileNs.load()) / 1e6 / double(compiles) : 0.0,
@@ -1247,7 +1254,7 @@ std::string ReportBody(const plume::Deko3DStats &st, uint64_t compiles) {
                      double(g_cache.unpack_ns) / 1e6, st.imageBytes.load() >> 20,
                      st.bufferBytes.load() >> 20, st.codeBytes.load() >> 10, st.commandBytes.load() >> 10,
                      st.barriersPrimitives.load(), st.barriersFragments.load(), st.barriersFull.load(),
-                     st.barriersImageInvalidate.load(), st.copyBuffer.load(), st.copyUpload.load(), st.copyReadback.load(),
+                     st.barriersImageInvalidate.load(), st.copyBuffer.load(), st.copyUpload.load(), st.preambleUploads.load(), st.copyReadback.load(),
                      st.copyImage.load(), st.copyResolve.load(), st.copyBlit.load(), st.msaaPipelines.load(),
                      st.msaaAlphaToCoverage.load(), st.msaaPositioned.load(), st.stripRestartDraws.load(),
                      st.fastCompiles.load());

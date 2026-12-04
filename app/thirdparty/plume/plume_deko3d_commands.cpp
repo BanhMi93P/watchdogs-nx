@@ -113,7 +113,9 @@ namespace plume {
     static constexpr uint32_t TexSizeUboSlot = 3;  // banjo-nx (2026-10-19, txq)
     static constexpr uint32_t AddressWindowSlot = 15;
     static constexpr uint32_t CommandBlockSize = 1u << 20;
+    static constexpr uint32_t UploadCommandBlockSize = 64u << 10;
     static constexpr uint32_t TransientBlockSize = 256u << 10;
+    static std::atomic<uint64_t> g_deko3dListSerial{1};
     static const DkStage GraphicsStages[3] = {DkStage_Vertex, DkStage_Geometry, DkStage_Fragment};
     // Debug builds: the first operations of each kind, logged (what the frame is made of).
     static std::atomic<uint32_t> g_traceClears{0}, g_traceCopies{0}, g_traceTargets{0};
@@ -122,6 +124,10 @@ namespace plume {
 
     static void addMemoryCallback(void *user, DkCmdBuf, size_t minimum) {
         static_cast<Deko3DCommandList *>(user)->addMemory(minimum);
+    }
+
+    static void addUploadMemoryCallback(void *user, DkCmdBuf, size_t minimum) {
+        static_cast<Deko3DCommandList *>(user)->addUploadMemory(minimum);
     }
 
     Deko3DCommandList::Deko3DCommandList(Deko3DCommandQueue *queue) : queue(queue), device(queue->device) {
@@ -137,9 +143,13 @@ namespace plume {
             dkQueueWaitIdle(device->queue);
         if (cmd)
             dkCmdBufDestroy(cmd);
+        if (uploadCmd)
+            dkCmdBufDestroy(uploadCmd);
         for (auto &m : memory)
             device->destroyBlock(m.first);
         for (auto &m : memoryCached)  // banjo-nx (2026-11-21)
+            device->destroyBlock(m.first);
+        for (auto &m : uploadMemory)
             device->destroyBlock(m.first);
         for (auto &t : transient)
             device->destroyBlock(t.first);
@@ -200,6 +210,37 @@ namespace plume {
         memoryUsed++;
     }
 
+    void Deko3DCommandList::addUploadMemory(size_t minimum) {
+        const uint32_t want = alignUp(uint32_t(std::max<size_t>(minimum, UploadCommandBlockSize)), DK_MEMBLOCK_ALIGNMENT);
+        while (uploadMemoryUsed < uploadMemory.size() && uploadMemory[uploadMemoryUsed].second < want)
+            uploadMemoryUsed++;
+        if (uploadMemoryUsed == uploadMemory.size()) {
+            DkMemBlock block = device->makeBlock(want, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "upload preamble commands");
+            uploadMemory.push_back({block, want});
+            GetDeko3DStats().commandBytes += want;
+        }
+        dkCmdBufAddMemory(uploadCmd, uploadMemory[uploadMemoryUsed].first, 0, uploadMemory[uploadMemoryUsed].second);
+        uploadMemoryUsed++;
+    }
+
+    void Deko3DCommandList::ensureUploadCmd() {
+        if (!uploadCmd) {
+            DkCmdBufMaker m;
+            dkCmdBufMakerDefaults(&m, device->dk);
+            m.userData = this;
+            m.cbAddMem = addUploadMemoryCallback;
+            uploadCmd = dkCmdBufCreate(&m);
+        }
+        if (!preambleHasCopies) {
+            dkCmdBufClear(uploadCmd);
+            uploadMemoryUsed = 0;
+            addUploadMemory(0);
+            // One leading Full barrier before the preamble batch ensures any previous list's 3D reads of these textures complete first.
+            dkCmdBufBarrier(uploadCmd, DkBarrier_Full, 0);
+            preambleHasCopies = true;
+        }
+    }
+
     bool Deko3DCommandList::transientAlloc(uint32_t size, uint32_t alignment, void **cpu, DkGpuAddr *gpu) {
         if (size > TransientBlockSize)
             return false;
@@ -231,6 +272,10 @@ namespace plume {
         pendingBarrierInvalidate = 0;
         copyRunFenced = false;  // port 161
         listStartFullEpoch = g_deko3dFullEpoch.load(std::memory_order_relaxed);  // watchdogs-nx Wave 11
+        listSerial = g_deko3dListSerial.fetch_add(1, std::memory_order_relaxed);  // watchdogs-nx Wave 12
+        uploadList = 0;
+        preambleHasCopies = false;
+        statPreambleUploads = 0;
         sampleMaskSet = 0xFFFFFFFFu;  // port 166
         srgbSet = 0xFFu;  // dmc_devil-nx (Deko3DOptions::srgbRegisterKept): unknown in a new list
         memoryUsed = 0;
@@ -349,7 +394,19 @@ namespace plume {
         else
             resolveBoundDepth(false);
         flushBarriers();
+        // watchdogs-nx Wave 12 (sasrt_gpu_tiled_cache): flush tiled cache cleanly at command list end before any next list preamble copy.
+        if (Deko3DGetOptions().tiledCache)
+            dkCmdBufTiledCacheOp(cmd, DkTiledCacheOp_Flush);
         list = dkCmdBufFinishList(cmd);
+        if (preambleHasCopies && uploadCmd) {
+            dkCmdBufBarrier(uploadCmd, DkBarrier_Full, DkInvalidateFlags_Image);
+            uploadList = dkCmdBufFinishList(uploadCmd);
+            if (g_deko3dCounts) {
+                Deko3DStats &st = GetDeko3DStats();
+                st.barriersFull.store(st.barriersFull.load(std::memory_order_relaxed) + 2, std::memory_order_relaxed);
+                st.barriersImageInvalidate.store(st.barriersImageInvalidate.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            }
+        }
         // banjo-nx (2026-11-21, cachedCommands): every word the list wrote, to memory before any submission reads it.
         if (cachedList) {
             if (cachedChunk)
@@ -373,9 +430,12 @@ namespace plume {
         st.textureRuns.store(st.textureRuns.load(std::memory_order_relaxed) + statTexRuns, std::memory_order_relaxed);
         st.textureSkips.store(st.textureSkips.load(std::memory_order_relaxed) + statTexSkips, std::memory_order_relaxed);
         st.stripRestartDraws.store(st.stripRestartDraws.load(std::memory_order_relaxed) + statStripRestarts, std::memory_order_relaxed);
+        if (statPreambleUploads)
+            st.preambleUploads.store(st.preambleUploads.load(std::memory_order_relaxed) + statPreambleUploads, std::memory_order_relaxed);
         statDraws = statWindowDraws = 0;
         statStripRestarts = 0;
         statTexRuns = statTexSkips = 0;
+        statPreambleUploads = 0;
     }
 
     void Deko3DCommandList::flushDescriptorInvalidate() {
@@ -461,6 +521,40 @@ namespace plume {
         }
         if (bufferBarriersCount)
             ++bufferWaits;  // sasrt-nx (2026-11-08, Deko3DBufferWaits)
+        // watchdogs-nx Wave 12 (watchdogs_deko3d_preamble_uploads): non-target uploads not yet touched in this list
+        // execute in uploadCmd before cmd starts (with leading DkBarrier_Full and trailing DkBarrier_Full|Image).
+        // Skip both the leading COPY_DEST and trailing COPY->SHADER_READ mid-frame Full barriers for those textures.
+        if (Deko3DGetOptions().preambleUploads &&
+            bufferBarriersCount == 0 && textureBarriersCount > 0 &&
+            !(stages & RenderBarrierStage::COMPUTE)) {
+            bool allPreambleDst = true;
+            bool allPreambleRead = true;
+            for (uint32_t i = 0; i < textureBarriersCount && (allPreambleDst || allPreambleRead); i++) {
+                const Deko3DTexture *t = static_cast<const Deko3DTexture *>(textureBarriers[i].texture);
+                const RenderTextureLayout l = textureBarriers[i].layout;
+                const bool isTarget = t && (t->desc.flags & (RenderTextureFlag::RENDER_TARGET | RenderTextureFlag::DEPTH_TARGET));
+                if (!t || isTarget || t->usedInList == listSerial) {
+                    allPreambleDst = false;
+                    allPreambleRead = false;
+                    break;
+                }
+                if (l != RenderTextureLayout::COPY_DEST || t->preambleList == listSerial)
+                    allPreambleDst = false;
+                if (t->preambleList != listSerial ||
+                    (l != RenderTextureLayout::SHADER_READ && l != RenderTextureLayout::DEPTH_READ &&
+                     l != RenderTextureLayout::GENERAL))
+                    allPreambleRead = false;
+            }
+            if (allPreambleDst)
+                return;
+            if (allPreambleRead) {
+                for (uint32_t i = 0; i < textureBarriersCount; i++) {
+                    if (const Deko3DTexture *t = static_cast<const Deko3DTexture *>(textureBarriers[i].texture))
+                        t->usedInList = listSerial;
+                }
+                return;
+            }
+        }
         // watchdogs-nx Wave 11: non-target textures fresh or already drained since last usedFullEpoch need no
         // leading DkBarrier_Full before COPY_DEST (SHADER_READ after the copy still barriers + invalidates).
         if (Deko3DGetOptions().uploadNoFullBarrier &&
@@ -486,10 +580,12 @@ namespace plume {
             const uint64_t fullNow = g_deko3dFullEpoch.load(std::memory_order_relaxed);
             for (uint32_t i = 0; i < textureBarriersCount; i++) {
                 const RenderTextureLayout l = textureBarriers[i].layout;
-                if (l != RenderTextureLayout::COLOR_WRITE && l != RenderTextureLayout::DEPTH_WRITE && textureBarriers[i].texture) {
-                    const Deko3DTexture *t = static_cast<const Deko3DTexture *>(textureBarriers[i].texture);
-                    t->usedWaitEpoch = now;
-                    t->usedFullEpoch = fullNow;
+                if (const Deko3DTexture *t = static_cast<const Deko3DTexture *>(textureBarriers[i].texture)) {
+                    t->usedInList = listSerial;
+                    if (l != RenderTextureLayout::COLOR_WRITE && l != RenderTextureLayout::DEPTH_WRITE) {
+                        t->usedWaitEpoch = now;
+                        t->usedFullEpoch = fullNow;
+                    }
                 }
             }
         }
@@ -812,10 +908,12 @@ namespace plume {
                 t->sampledEpoch = g_deko3dTexDropEpoch.load(std::memory_order_relaxed);
                 t->usedWaitEpoch = g_deko3dWaitEpoch.load(std::memory_order_relaxed);
                 t->usedFullEpoch = g_deko3dFullEpoch.load(std::memory_order_relaxed);
+                t->usedInList = listSerial;
                 if (const Deko3DTexture *of = t->aliasOf) {  // ssasr-nx (2026-11-28, Deko3DRowAlias): its memory's own
                     of->sampledEpoch = t->sampledEpoch;
                     of->usedWaitEpoch = t->usedWaitEpoch;
                     of->usedFullEpoch = t->usedFullEpoch;
+                    of->usedInList = listSerial;
                 }
             }
         }
@@ -830,11 +928,13 @@ namespace plume {
             if (const Deko3DTexture *t = framebuffer->colorTextures[i]) {
                 t->writtenWaitEpoch = now;
                 t->usedFullEpoch = fullNow;
+                t->usedInList = listSerial;
             }
         }
         if (framebuffer->hasDepth && framebuffer->depthTexture) {
             framebuffer->depthTexture->writtenWaitEpoch = now;
             framebuffer->depthTexture->usedFullEpoch = fullNow;
+            framebuffer->depthTexture->usedInList = listSerial;
         }
     }
 
@@ -1847,18 +1947,18 @@ namespace plume {
 
     // sasrt-nx (2026-11-08, Deko3DOptions::trackedTargetWait, trackedImageInvalidate): a texture a copy, resolve, blit
     // or decompression uses now: the next move into a target layout waits for it (and a read move drops the cache).
-    static inline void markUsed(const RenderTexture *texture) {
+    static inline void markUsed(const RenderTexture *texture, uint64_t listSerial = 0) {
         if (const Deko3DTexture *t = static_cast<const Deko3DTexture *>(texture)) {
             t->usedWaitEpoch = g_deko3dWaitEpoch.load(std::memory_order_relaxed);
             t->usedFullEpoch = g_deko3dFullEpoch.load(std::memory_order_relaxed);
             t->writtenWaitEpoch = t->usedWaitEpoch;  // sasrt-nx (2026-11-08, trackedReadWait): a write, or so taken
             t->sampledEpoch = g_deko3dTexDropEpoch.load(std::memory_order_relaxed);
+            if (listSerial)
+                t->usedInList = listSerial;
         }
     }
 
     void Deko3DCommandList::copyTextureRegion(const RenderTextureCopyLocation &dstLoc, const RenderTextureCopyLocation &srcLoc, uint32_t dstX, uint32_t dstY, uint32_t dstZ, const RenderBox *srcBox) {
-        markUsed(dstLoc.texture);  // sasrt-nx (2026-11-08)
-        markUsed(srcLoc.texture);
 #if defined(PLUME_DEKO3D_GUARDS)
         if (g_traceCopies.fetch_add(1) < 60) {
             auto describe = [](const RenderTextureCopyLocation &l, char *out, size_t n) {
@@ -1890,6 +1990,18 @@ namespace plume {
             DkImageView v = subresourceView(t, dstLoc.subresource.mipLevel, dstLoc.subresource.arrayIndex);
             const bool layered = t->type == DkImageType_3D;
             const DkImageRect rect = {dstX, dstY, layered ? dstZ : 0, fp.width, fp.height, std::max<uint32_t>(fp.depth, 1)};
+            const bool isTarget = (t->desc.flags & (RenderTextureFlag::RENDER_TARGET | RenderTextureFlag::DEPTH_TARGET)) != 0;
+            if (Deko3DGetOptions().preambleUploads && !isTarget && b->desc.heapType == RenderHeapType::UPLOAD &&
+                t->usedInList != listSerial) {
+                ensureUploadCmd();
+                markUsed(dstLoc.texture, 0);
+                t->preambleList = listSerial;
+                GetDeko3DStats().copyUpload.store(GetDeko3DStats().copyUpload.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+                ++statPreambleUploads;
+                dkCmdBufCopyBufferToImage(uploadCmd, &src, &v, &rect, 0);
+                return;
+            }
+            markUsed(dstLoc.texture, listSerial);
             flushBarriers();
             GetDeko3DStats().copyUpload.store(GetDeko3DStats().copyUpload.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);  // banjo-nx (2026-10-19)
             if (g_deko3dTrace)
@@ -1899,6 +2011,7 @@ namespace plume {
             invalidateZcullAfterCopy(t);  // banjo-nx (2026-10-18): an upload into a depth target, the same as a copy
         }
         else if (dstLoc.type == RenderTextureCopyType::PLACED_FOOTPRINT && srcLoc.type == RenderTextureCopyType::SUBRESOURCE) {
+            markUsed(srcLoc.texture, listSerial);
             const Deko3DTexture *t = static_cast<const Deko3DTexture *>(srcLoc.texture);
             const Deko3DBuffer *b = static_cast<const Deko3DBuffer *>(dstLoc.buffer);
             if (!t || !t->valid || !b)
@@ -1949,6 +2062,8 @@ namespace plume {
             }
         }
         else {
+            markUsed(dstLoc.texture, listSerial);
+            markUsed(srcLoc.texture, listSerial);
             const Deko3DTexture *dt = static_cast<const Deko3DTexture *>(dstLoc.texture);
             const Deko3DTexture *st = static_cast<const Deko3DTexture *>(srcLoc.texture);
             if (!dt || !st || !dt->valid || !st->valid)
@@ -2047,7 +2162,7 @@ namespace plume {
         // framebuffer to bind again, or rebind false, the GPU has only this view bound, and the next setFramebuffer of the
         // last bound framebuffer skipped its bind: draws with no targets); the image known decompressed
         // (preciseDepthResolve).
-        markUsed(t);
+        markUsed(t, listSerial);
         if (g_deko3dTrace)
             Deko3DTraceToken("Z");
         dkCmdBufBindRenderTargets(cmd, nullptr, 0, &t->depthPendingView);
@@ -2076,7 +2191,7 @@ namespace plume {
             return;
         depthDirty = false;
         if (framebuffer && framebuffer->hasDepth)  // sasrt-nx (2026-11-08)
-            markUsed(framebuffer->depthTexture);
+            markUsed(framebuffer->depthTexture, listSerial);
         if (!Deko3DGetOptions().depthResolve)
             return;
         // sasrt-nx (2026-11-08, Deko3DOptions::decompressMerge): the pending barrier after the decompression, with the
@@ -2119,7 +2234,7 @@ namespace plume {
 
     void Deko3DCommandList::resolveUnboundDepth(const Deko3DTexture *t) {
         flushBarriers();
-        markUsed(t);  // sasrt-nx (2026-11-08)
+        markUsed(t, listSerial);  // sasrt-nx (2026-11-08)
         const DkImageView v = t->defaultView();
         dkCmdBufBindRenderTargets(cmd, nullptr, 0, &v);
         boundTargetsSerial = 0;  // sasrt-nx (2026-11-08, sameTargetsKept): set again below
@@ -2158,8 +2273,8 @@ namespace plume {
     void Deko3DCommandList::copyTexture(const RenderTexture *dst, const RenderTexture *src) {
         const Deko3DTexture *dt = static_cast<const Deko3DTexture *>(dst);
         const Deko3DTexture *st = static_cast<const Deko3DTexture *>(src);
-        markUsed(dst);  // sasrt-nx (2026-11-08)
-        markUsed(src);
+        markUsed(dst, listSerial);  // sasrt-nx (2026-11-08)
+        markUsed(src, listSerial);
         if (!dt || !st || !dt->valid || !st->valid)
             return;
         const uint32_t levels = std::min(std::max<uint32_t>(dt->desc.mipLevels, 1), std::max<uint32_t>(st->desc.mipLevels, 1));
@@ -2184,8 +2299,8 @@ namespace plume {
     void Deko3DCommandList::resolveTexture(const RenderTexture *dst, const RenderTexture *src) {
         const Deko3DTexture *dt = static_cast<const Deko3DTexture *>(dst);
         const Deko3DTexture *st = static_cast<const Deko3DTexture *>(src);
-        markUsed(dst);  // sasrt-nx (2026-11-08)
-        markUsed(src);
+        markUsed(dst, listSerial);  // sasrt-nx (2026-11-08)
+        markUsed(src, listSerial);
         if (!dt || !st || !dt->valid || !st->valid)
             return;
         DkImageView dv = dt->defaultView();
@@ -2200,8 +2315,8 @@ namespace plume {
     void Deko3DCommandList::resolveTextureRegion(const RenderTexture *dst, uint32_t dstX, uint32_t dstY, const RenderTexture *src, const RenderRect *srcRect, RenderResolveMode) {
         const Deko3DTexture *dt = static_cast<const Deko3DTexture *>(dst);
         const Deko3DTexture *st = static_cast<const Deko3DTexture *>(src);
-        markUsed(dst);  // sasrt-nx (2026-11-08)
-        markUsed(src);
+        markUsed(dst, listSerial);  // sasrt-nx (2026-11-08)
+        markUsed(src, listSerial);
         if (!dt || !st || !dt->valid || !st->valid)
             return;
         const bool whole = dstX == 0 && dstY == 0 && dt->desc.width == st->desc.width && dt->desc.height == st->desc.height &&
@@ -2580,6 +2695,10 @@ namespace plume {
         checkQueue(device, "before a submission");  // port 167
         for (uint32_t i = 0; i < count; i++) {
             const Deko3DCommandList *cl = static_cast<const Deko3DCommandList *>(commandLists[i]);
+            if (cl && cl->uploadList) {
+                dkQueueSubmitCommands(device->queue, cl->uploadList);
+                checkQueue(device, "after an upload preamble list was submitted");
+            }
             if (cl && cl->list) {
                 dkQueueSubmitCommands(device->queue, cl->list);
                 checkQueue(device, "after a command list was submitted");  // port 167

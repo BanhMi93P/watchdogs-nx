@@ -82,6 +82,8 @@ namespace plume {
         // banjo-nx (2026-10-19): copy-engine and 2D-engine work, by kind (each fenced by Full barriers in Renut):
         // buffer copies, buffer-to-image (texture uploads), image-to-buffer (readbacks), image copies, resolves, blits.
         std::atomic<uint64_t> copyBuffer{0}, copyUpload{0}, copyReadback{0}, copyImage{0}, copyResolve{0}, copyBlit{0};
+        // watchdogs-nx Wave 12 (watchdogs_deko3d_preamble_uploads): texture uploads batched into list preamble.
+        std::atomic<uint64_t> preambleUploads{0};
         // sasrt-nx (2026-10-30): pipelines made for a multisampled target, those of them with alpha to coverage, and
         // the multisampled ones given the standard sample positions (Deko3DOptions::msaaPositions).
         std::atomic<uint64_t> msaaPipelines{0}, msaaAlphaToCoverage{0}, msaaPositioned{0};
@@ -183,6 +185,10 @@ namespace plume {
         mutable uint64_t usedWaitEpoch = 0;
         // watchdogs-nx Wave 11: last g_deko3dFullEpoch when sampled/written/copied (0: fresh).
         mutable uint64_t usedFullEpoch = 0;
+        // watchdogs-nx Wave 12 (watchdogs_deko3d_preamble_uploads): last command-list serial in which this
+        // texture was referenced in the main stream (usedInList) or queued into the upload preamble (preambleList).
+        mutable uint64_t usedInList = 0;
+        mutable uint64_t preambleList = 0;
         // sasrt-nx (2026-11-08, Deko3DOptions::trackedReadWait): the fragment-wait epoch of its last write (bound as a target,
         // cleared, copied or resolved into, decompressed); 0: never.
         mutable uint64_t writtenWaitEpoch = 0;
@@ -513,6 +519,14 @@ namespace plume {
         Deko3DDevice *device = nullptr;
         DkCmdBuf cmd = nullptr;
         DkCmdList list = 0;
+        // watchdogs-nx Wave 12 (watchdogs_deko3d_preamble_uploads): preamble upload command buffer submitted right before list.
+        DkCmdBuf uploadCmd = nullptr;
+        DkCmdList uploadList = 0;
+        std::vector<std::pair<DkMemBlock, uint32_t>> uploadMemory;
+        size_t uploadMemoryUsed = 0;
+        bool preambleHasCopies = false;
+        uint64_t listSerial = 0;
+        uint64_t statPreambleUploads = 0;
         bool open = false;
         // Command memory: blocks reused from the start at each begin() (the application waits for the list's last
         // submission before it begins it again, as Vulkan requires).
@@ -659,6 +673,8 @@ namespace plume {
 
         // internal
         void addMemory(size_t minimum);
+        void addUploadMemory(size_t minimum);
+        void ensureUploadCmd();
         bool transientAlloc(uint32_t size, uint32_t alignment, void **cpu, DkGpuAddr *gpu);
         void flushDescriptorInvalidate();
         // banjo-nx (2026-10-19, Deko3DOptions::mergeBarriers): the barrier recorded but not yet emitted.
@@ -1025,6 +1041,9 @@ namespace plume {
                                     Deko3DVariantRequest *pending = nullptr, bool noCompile = false);
         bool isVariantCached(const Deko3DShader *shader, const RenderSpecConstant *specConstants,
                              uint32_t specConstantsCount);
+        bool pipelineVariantsCached(const Deko3DShader *vs, const Deko3DShader *ps, const Deko3DShader *gs,
+                                    const RenderSpecConstant *specConstants, uint32_t specConstantsCount,
+                                    bool *vsCachedOut, bool *psCachedOut);
         // Queues the request once (false: a background thread's, and their cap reached). compileMutex not held.
         bool queueAsync(const Deko3DVariantRequest &request, bool background, bool cached = false);
         bool compile(DkStage stage, const std::string &source, std::vector<uint8_t> &dksh, std::string &log);
@@ -1231,6 +1250,11 @@ namespace plume {
     // watchdogs-nx Wave 9 (A/B 410): true when the requested variant is already resident in memory or g_cache.
     bool Deko3DVariantIsCached(RenderDevice *device, const RenderShader *shader,
                                const RenderSpecConstant *specConstants, uint32_t specConstantsCount);
+    // watchdogs-nx Wave 12: pipeline-aware variant cache check injecting 905 (VS) and 906 (PS) identically to createGraphicsPipeline.
+    bool Deko3DPipelineVariantsCached(RenderDevice *device, const RenderShader *vertexShader,
+                                      const RenderShader *pixelShader, const RenderShader *geometryShader,
+                                      const RenderSpecConstant *specConstants, uint32_t specConstantsCount,
+                                      bool *vsCachedOut = nullptr, bool *psCachedOut = nullptr);
     // banjo-nx (2026-11-23): a pixel shader's twin register + 1 (Deko3DShaderUsage::twinRegPlusOne); 0 for none or null.
     uint32_t Deko3DShaderTwinRegPlusOne(const RenderShader *shader);
     // banjo-nx (2026-11-23): whether a pixel shader may read gl_FragCoord (Deko3DShaderUsage::readsFragCoord); true for null.
@@ -1604,6 +1628,9 @@ namespace plume {
         // watchdogs-nx Wave 11 (watchdogs_deko3d_upload_no_full_barrier): elide leading DkBarrier_Full before
         // COPY_DEST on non-target textures that are fresh or already drained since last usedFullEpoch.
         bool uploadNoFullBarrier = false;
+        // watchdogs-nx Wave 12 (watchdogs_deko3d_preamble_uploads): batch non-target texture uploads into a
+        // per-list preamble command buffer with one leading and one trailing Full barrier instead of mid-frame stalls.
+        bool preambleUploads = false;
     };
     // sasrt-nx (2026-11-08, Deko3DOptions::dataOnlyInvalidate): plume's own invalidate bit, above deko3d's flags.
     constexpr uint32_t Deko3DDataInvalidate = 1u << 30;

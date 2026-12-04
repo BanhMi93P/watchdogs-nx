@@ -391,8 +391,6 @@ static uint32_t BuildSpecConstants(const PipelineKey &key, const PipelineInputs 
     spec[spec_count++] = plume::RenderSpecConstant(904, 1);
   else if (key.tess_kind)
     spec[spec_count++] = plume::RenderSpecConstant(904, key.tess_kind);
-  if (key.pixel_shader && key.fetch_pad)
-    spec[spec_count++] = plume::RenderSpecConstant(926, key.fetch_pad);
   for (uint32_t k = 0; k < 4; ++k) {
     if (key.fetch_types[k])
       spec[spec_count++] = plume::RenderSpecConstant(920 + k, key.fetch_types[k]);
@@ -523,21 +521,38 @@ static uint32_t BuildSpecConstants(const PipelineKey &key, const PipelineInputs 
   return spec_count;
 }
 
-static bool PipelineVariantsCached(const PipelineKey &key, const PipelineInputs &inputs) {
+static plume::RenderShader *GeometryShaderForKey(const PipelineKey &key) {
+  auto &s = State();
+  const bool gs_no_clip = VertexShaderWritesNoClip(key);
+  if (key.rectangle_list)
+    return gs_no_clip && s.rectangle_list_noclip_gs ? s.rectangle_list_noclip_gs.get() : s.rectangle_list_gs.get();
+  if (key.point_sprite)
+    return gs_no_clip && s.point_sprite_noclip_gs ? s.point_sprite_noclip_gs.get() : s.point_sprite_gs.get();
+  return nullptr;
+}
+
+static bool PipelineVariantsCached(const PipelineKey &key, const PipelineInputs &inputs,
+                                   bool *vs_cached_out = nullptr, bool *ps_cached_out = nullptr) {
 #if defined(PLUME_DEKO3D)
-  if (!inputs.vertex_shader)
+  if (!inputs.vertex_shader) {
+    if (vs_cached_out)
+      *vs_cached_out = false;
+    if (ps_cached_out)
+      *ps_cached_out = false;
     return false;
+  }
   plume::RenderSpecConstant spec[400];
   const uint32_t spec_count = BuildSpecConstants(key, inputs, spec, false);
   plume::RenderDevice *dev = State().device.get();
-  if (!plume::Deko3DVariantIsCached(dev, inputs.vertex_shader, spec, spec_count))
-    return false;
-  if (inputs.pixel_shader && !plume::Deko3DVariantIsCached(dev, inputs.pixel_shader, spec, spec_count))
-    return false;
-  return true;
+  return plume::Deko3DPipelineVariantsCached(dev, inputs.vertex_shader, inputs.pixel_shader, GeometryShaderForKey(key),
+                                             spec, spec_count, vs_cached_out, ps_cached_out);
 #else
   (void)key;
   (void)inputs;
+  if (vs_cached_out)
+    *vs_cached_out = false;
+  if (ps_cached_out)
+    *ps_cached_out = false;
   return false;
 #endif
 }
@@ -1711,8 +1726,16 @@ inline bool SpecCachedSyncOn() {
 }
 
 static std::unique_ptr<plume::RenderPipeline> TryBuildCachedSpecNow(const PipelineKey &key, uint64_t hash,
-                                                                    const PipelineInputs &inputs) {
-  if (!SpecCachedSyncOn() || g_spec_failed.contains(hash) || !PipelineVariantsCached(key, inputs))
+                                                                    const PipelineInputs &inputs,
+                                                                    bool &vs_cached_out, bool &ps_cached_out,
+                                                                    bool &checked_out) {
+  vs_cached_out = false;
+  ps_cached_out = false;
+  checked_out = false;
+  if (!SpecCachedSyncOn() || g_spec_failed.contains(hash))
+    return nullptr;
+  checked_out = true;
+  if (!PipelineVariantsCached(key, inputs, &vs_cached_out, &ps_cached_out))
     return nullptr;
   {
     std::lock_guard lock(g_prebuild.mutex);
@@ -1740,6 +1763,31 @@ static std::unique_ptr<plume::RenderPipeline> TryBuildCachedSpecNow(const Pipeli
   return built;
 }
 
+static void ClearVsSpecFields(PipelineKey &partial) {
+  std::memset(partial.fetch_types, 0, sizeof(partial.fetch_types));
+  std::memset(partial.fetch_types_hi, 0, sizeof(partial.fetch_types_hi));
+  partial.tess_kind = 0;
+  std::memset(partial.bound_fetch_words, 0, sizeof(partial.bound_fetch_words));
+  partial.sasrt_words[4] = partial.sasrt_words[5] = partial.sasrt_words[6] = 0;
+  partial.sasrt_words[8] = partial.sasrt_words[9] = partial.sasrt_words[10] = partial.sasrt_words[11] = 0;
+  partial.sasrt_words[7] &= ~0xFCu;
+}
+
+static void ClearPsFetchSpecFieldsKeepAlpha(PipelineKey &partial) {
+  // Drop only PS texture fetch/conv/scale/step specializations while keeping alpha_func (903), early-Z (909),
+  // vivaKill (977), origin0 (1378), fltNeg (1403), preshader (1406/1408) so PS never falls back to 2x early-alpha.
+  partial.fetch_pad = 0;
+  partial.sasrt_words[1] = partial.sasrt_words[2] = partial.sasrt_words[3] = 0;
+  for (uint32_t i = 12; i < 34; ++i)
+    partial.sasrt_words[i] = 0;
+  partial.sasrt_words[34] &= 4u;  // keep bit 2 (1378 pixel origin 0)
+  // Keep VS bits (0xFC), viva/round bits (0x700), and clamp/bias bits (AsuraGenericKeptWord7); drop 1402 (bits 11..26).
+  partial.sasrt_words[7] &= (0x7FCu | AsuraGenericKeptWord7());
+  // Keep 1377 (bit 0), 1403 (bit 1), 1406 (bit 4), 1407 (bit 5), 1408 (bit 6), 1409 (bit 7), Wave9 (bits 8..12);
+  // drop 1404 (bit 2), 1405 (bit 3), 1401 (bits 16..31).
+  partial.sasrt_words[35] &= 0x00001FF3u;
+}
+
 static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const PipelineInputs &inputs, uint8_t &kind,
                                               uint64_t &memo_epoch) {
   const uint64_t hash = HashKey(key);
@@ -1756,16 +1804,7 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
   // banjo-nx (banjo_gpu_bool_spec): a specialised pipeline not built yet is built by a prebuild worker while the draws
   // take the generic one (every bool read at run time: the same result), from the first draw after it is done.
   if (Specialised(key)) {
-    // watchdogs-nx Wave 9 (A/B 410, batch 450): build immediately when VS & PS variants are cached (0 generic frames).
-    if (auto sync_ready = TryBuildCachedSpecNow(key, hash, inputs)) {
-      g_spec_pending.erase(hash);
-      g_list.Append(key, hash, *inputs.layout);
-      bucket.push_back({key, std::move(sync_ready)});
-      g_last_key = key;
-      g_last_pipeline = bucket.back().pipeline.get();
-      banjo::renut_gpu::CountBoolSpec(banjo::renut_gpu::BoolSpecEvent::kBuilt);
-      return g_last_pipeline;
-    }
+    // watchdogs-nx Wave 12: check g_spec_pending BEFORE TryBuildCachedSpecNow so unchanged epochs never re-probe cache.
     const uint64_t epoch = g_prebuild_epoch.load(std::memory_order_acquire);
     if (auto pend = g_spec_pending.find(hash); pend != g_spec_pending.end() && pend->second.epoch == epoch &&
                                                pend->second.generic &&
@@ -1774,6 +1813,17 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
       kind = 1;
       memo_epoch = epoch;
       return pend->second.generic;
+    }
+    // watchdogs-nx Wave 9/12 (A/B 410, batch 450): build immediately when VS & PS variants are cached (0 generic frames).
+    bool vs_cached = false, ps_cached = false, cache_checked = false;
+    if (auto sync_ready = TryBuildCachedSpecNow(key, hash, inputs, vs_cached, ps_cached, cache_checked)) {
+      g_spec_pending.erase(hash);
+      g_list.Append(key, hash, *inputs.layout);
+      bucket.push_back({key, std::move(sync_ready)});
+      g_last_key = key;
+      g_last_pipeline = bucket.back().pipeline.get();
+      banjo::renut_gpu::CountBoolSpec(banjo::renut_gpu::BoolSpecEvent::kBuilt);
+      return g_last_pipeline;
     }
     std::unique_ptr<plume::RenderPipeline> ready;
     const SpecState state = g_spec_failed.contains(hash) ? SpecState::Failed
@@ -1819,27 +1869,26 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
     banjo::renut_gpu::CountBoolSpec(banjo::renut_gpu::BoolSpecEvent::kGeneric);
     plume::RenderPipeline *pipeline = nullptr;
 #if defined(PLUME_DEKO3D)
-    // Keep one stage's cached specialization if only the other stage missed DKSH cache.
-    if (inputs.vertex_shader && inputs.pixel_shader) {
-      plume::RenderSpecConstant full_spec[400];
-      const uint32_t full_count = BuildSpecConstants(key, inputs, full_spec, false);
-      plume::RenderDevice *dev = State().device.get();
-      const bool vs_cached = plume::Deko3DVariantIsCached(dev, inputs.vertex_shader, full_spec, full_count);
-      const bool ps_cached = plume::Deko3DVariantIsCached(dev, inputs.pixel_shader, full_spec, full_count);
+    // watchdogs-nx Wave 12: reuse the single pipeline-aware cache probe; try keeping full PS spec,
+    // or mid-tier PS alpha/early-Z spec (dropping only 926/950/1350/1401/1402), before falling back to generic.
+    if (SpecCachedSyncOn() && inputs.vertex_shader && inputs.pixel_shader) {
+      if (!cache_checked)
+        PipelineVariantsCached(key, inputs, &vs_cached, &ps_cached);
       if (ps_cached && !vs_cached) {
         PipelineKey partial = key;
-        std::memset(partial.fetch_types, 0, sizeof(partial.fetch_types));
-        std::memset(partial.fetch_types_hi, 0, sizeof(partial.fetch_types_hi));
-        partial.tess_kind = 0;
-        std::memset(partial.bound_fetch_words, 0, sizeof(partial.bound_fetch_words));
-        partial.sasrt_words[0] = 0;
-        partial.sasrt_words[4] = partial.sasrt_words[5] = partial.sasrt_words[6] = 0;
-        partial.sasrt_words[8] = partial.sasrt_words[9] = partial.sasrt_words[10] = partial.sasrt_words[11] = 0;
-        partial.sasrt_words[7] &= ~0xFCu;
-        partial.sasrt_words[35] &= ~1u;
+        ClearVsSpecFields(partial);
         if (std::memcmp(&partial, &key, sizeof(key)) != 0 && PipelineVariantsCached(partial, inputs))
           pipeline = GetPipelineLocked(partial, inputs);
-      } else if (vs_cached && !ps_cached) {
+      }
+      if (!pipeline && !ps_cached) {
+        PipelineKey mid = key;
+        if (!vs_cached)
+          ClearVsSpecFields(mid);
+        ClearPsFetchSpecFieldsKeepAlpha(mid);
+        if (std::memcmp(&mid, &key, sizeof(key)) != 0 && PipelineVariantsCached(mid, inputs))
+          pipeline = GetPipelineLocked(mid, inputs);
+      }
+      if (!pipeline && vs_cached && !ps_cached) {
         PipelineKey partial = key;
         partial.alpha_func = 0;
         partial.fetch_pad = 0;

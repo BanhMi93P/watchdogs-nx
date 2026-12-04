@@ -301,6 +301,12 @@ def stage_spec(prefix, spec, vs_text, ps_text, ps_present=True):
     the vertex shader's 905, the locations its pixel shader reads of the ones it writes, when that is not all of them
     (none without a pixel shader; left out with a geometry shader, which reads them all)."""
     out = {k: v for k, v in spec.items() if k >= 0}
+    # watchdogs-nx Wave 12: mirror plume_deko3d.cpp stageSpecValue() masking of 926 by stage.
+    if 926 in out:
+        if prefix == 'ps':
+            out[926] &= 0x8000FFFF
+        elif prefix == 'vs':
+            out[926] &= 0xFFFF0000
     if not spec.get(FLAG_TESS, 0):
         out[904] = 1
     if (prefix == 'vs' and not spec.get(FLAG_GS, 0) and vs_text is not None and
@@ -1093,7 +1099,13 @@ def main():
                     if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) <= last:
                         break
                     last = int(parts[0])
-                    defines += f'#define SPIRV_CROSS_CONSTANT_ID_{parts[0]} {parts[1]}\n'
+                    cid = int(parts[0])
+                    val = int(parts[1].rstrip('uU')) & 0xFFFFFFFF
+                    if cid == 926:
+                        val &= 0x8000FFFF if stage == 4 else (0xFFFF0000 if stage == 0 else 0xFFFFFFFF)
+                        if val == 0:
+                            continue
+                    defines += f'#define SPIRV_CROSS_CONSTANT_ID_{cid} {val}u\n'
                 prefix = match[:2]
                 if (prefix, match[3:19], defines) in seen:
                     rt_known += 1  # the lists made this variant already

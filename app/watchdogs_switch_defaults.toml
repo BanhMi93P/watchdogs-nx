@@ -101,8 +101,8 @@ banjo_xma_frame_cache_mb = 8
 switch_guest_stack_mb = 2
 switch_thread_stack_pool = 1
 heap_used_bitmap = true
-# Kept false until next Switch log reports sasrt_deko3d_diag_barriers breakdown
-sasrt_gpu_tiled_cache = false
+# Wave 12: Maxwell hardware tiled caching (safe with preamble uploads + list-end Flush)
+sasrt_gpu_tiled_cache = true
 
 # Loading-screen / EDRAM overlap flicker fixes
 blur_renut_wipe_overwritten = true
@@ -120,12 +120,13 @@ dmc_renut_view_sync_write_seq = true
 watchdogs_renut_fmt8_alias = true
 banjo_renut_all_surface_headers = true
 
-# Wave 9/10 pixel-identical GPU & shader optimizations (UAM_BANJO_FLAGS = 1471)
+# Wave 9/10/12 pixel-identical GPU & shader optimizations (UAM_BANJO_FLAGS = 1471)
 watchdogs_renut_spec_cached_sync = true
 watchdogs_deko3d_direct_cache_read = true
 watchdogs_deko3d_upload_no_full_barrier = true
+watchdogs_deko3d_preamble_uploads = true
 asura_deko3d_vtx_state_dedupe = true
-asura_renut_clear_binds_cleared_only = false
+asura_renut_clear_binds_cleared_only = true
 ssasr_handover_pingpong = false
 sasrt_gpu_lazy_depth_resolve = false
 watchdogs_gpu_wave9_shaders = true

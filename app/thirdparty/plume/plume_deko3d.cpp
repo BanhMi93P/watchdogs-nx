@@ -274,14 +274,17 @@ namespace plume {
     }
 
     // FNV-1a 64: the variant cache key (tools/deko3d_shaders.py computes the same over the same text).
-    static uint64_t fnv1a64(const void *data, size_t size) {
+    static inline uint64_t fnv1a64Update(uint64_t h, const void *data, size_t size) {
         const uint8_t *p = static_cast<const uint8_t *>(data);
-        uint64_t h = 0xcbf29ce484222325ull;
         for (size_t i = 0; i < size; i++) {
             h ^= p[i];
             h *= 0x100000001b3ull;
         }
         return h;
+    }
+
+    static uint64_t fnv1a64(const void *data, size_t size) {
+        return fnv1a64Update(0xcbf29ce484222325ull, data, size);
     }
 
     static uint64_t mixHash(uint64_t h, const void *data, size_t size) {
@@ -2604,6 +2607,8 @@ namespace plume {
         // Variants already looked up (spec values -> variant), so a pipeline does not hash the text again.
         std::mutex mutex;
         std::unordered_map<uint64_t, const DkShader *> known;
+        // watchdogs-nx Wave 12: specKey -> full GLSL variant hash, avoiding repeated Zstd decompress + 185 KB FNV-1a.
+        std::unordered_map<uint64_t, uint64_t> variantKeys;
     };
 
     std::unique_ptr<RenderShader> Deko3DDevice::createShader(const void *data, uint64_t size, const char *, RenderShaderFormat format) {
@@ -3129,6 +3134,24 @@ namespace plume {
         return d->isVariantCached(static_cast<const Deko3DShader *>(shader), specConstants, specConstantsCount);
     }
 
+    bool Deko3DPipelineVariantsCached(RenderDevice *device, const RenderShader *vertexShader,
+                                      const RenderShader *pixelShader, const RenderShader *geometryShader,
+                                      const RenderSpecConstant *specConstants, uint32_t specConstantsCount,
+                                      bool *vsCachedOut, bool *psCachedOut) {
+        auto *d = static_cast<Deko3DDevice *>(device);
+        if (!d || !vertexShader) {
+            if (vsCachedOut)
+                *vsCachedOut = false;
+            if (psCachedOut)
+                *psCachedOut = false;
+            return false;
+        }
+        return d->pipelineVariantsCached(static_cast<const Deko3DShader *>(vertexShader),
+                                         static_cast<const Deko3DShader *>(pixelShader),
+                                         static_cast<const Deko3DShader *>(geometryShader),
+                                         specConstants, specConstantsCount, vsCachedOut, psCachedOut);
+    }
+
     bool Deko3DShaderReadsFragCoord(const RenderShader *shader) {
         return shader == nullptr || static_cast<const Deko3DShader *>(shader)->usage.readsFragCoord;
     }
@@ -3377,19 +3400,35 @@ namespace plume {
              stage, sourceSize, glsl.size(), fnv1a64(glsl.data(), glsl.size()), list.c_str());
     }
 
+    // watchdogs-nx Wave 12: constant 926 packs PS plain-fetch bits (0..15), VS plain-fetch bits (16..30),
+    // and shared 1x bit (31). Masking by stage eliminates cross-stage variant pollution (0/9170 PS read
+    // bits 16..30; 0/2390 VS read bits 0..15) so skinned VSes never miss PS cache entries or vice versa.
+    static inline uint32_t stageSpecValue(DkStage stage, uint32_t id, uint32_t value) {
+        if (id == 926u) {
+            if (stage == DkStage_Fragment)
+                return value & 0x8000FFFFu;
+            if (stage == DkStage_Vertex)
+                return value & 0xFFFF0000u;
+        }
+        return value;
+    }
+
     static uint64_t computeSpecKeyAndDefines(const Deko3DShaderImpl *shader, const RenderSpecConstant *specConstants,
                                              uint32_t specConstantsCount, std::string *definesOut) {
         uint64_t specKey = 0xcbf29ce484222325ull;
         for (const SpecDefault &d : shader->specDefaults) {
             for (uint32_t i = 0; i < specConstantsCount; i++) {
-                if (specConstants[i].index == d.id && specConstants[i].value != d.value) {
-                    if (definesOut) {
-                        char line[64];
-                        snprintf(line, sizeof(line), "#define SPIRV_CROSS_CONSTANT_ID_%u %uu\n", d.id, specConstants[i].value);
-                        *definesOut += line;
+                if (specConstants[i].index == d.id) {
+                    const uint32_t val = stageSpecValue(shader->stage, d.id, specConstants[i].value);
+                    if (val != d.value) {
+                        if (definesOut) {
+                            char line[64];
+                            snprintf(line, sizeof(line), "#define SPIRV_CROSS_CONSTANT_ID_%u %uu\n", d.id, val);
+                            *definesOut += line;
+                        }
+                        specKey = mixHash(specKey, &d.id, sizeof(d.id));
+                        specKey = mixHash(specKey, &val, sizeof(uint32_t));
                     }
-                    specKey = mixHash(specKey, &d.id, sizeof(d.id));
-                    specKey = mixHash(specKey, &specConstants[i].value, sizeof(uint32_t));
                     break;
                 }
             }
@@ -3397,42 +3436,89 @@ namespace plume {
         return specKey;
     }
 
+    static inline uint64_t hashGlslWithDefines(const std::string &glsl, const std::string &defines) {
+        const size_t nl = glsl.find('\n');
+        if (defines.empty() || nl == std::string::npos)
+            return fnv1a64(glsl.data(), glsl.size());
+        uint64_t h = 0xcbf29ce484222325ull;
+        h = fnv1a64Update(h, glsl.data(), nl + 1);
+        h = fnv1a64Update(h, defines.data(), defines.size());
+        h = fnv1a64Update(h, glsl.data() + nl + 1, glsl.size() - (nl + 1));
+        return h;
+    }
+
     bool Deko3DDevice::isVariantCached(const Deko3DShader *base, const RenderSpecConstant *specConstants,
                                        uint32_t specConstantsCount) {
         auto *shader = const_cast<Deko3DShaderImpl *>(static_cast<const Deko3DShaderImpl *>(base));
         if (!shader)
             return false;
-        std::string defines;
-        const uint64_t specKey = computeSpecKeyAndDefines(shader, specConstants, specConstantsCount, &defines);
+        const uint64_t specKey = computeSpecKeyAndDefines(shader, specConstants, specConstantsCount, nullptr);
+        uint64_t key = 0;
+        bool haveKey = false;
         {
             std::lock_guard<std::mutex> lock(shader->mutex);
             auto it = shader->known.find(specKey);
             if (it != shader->known.end())
                 return it->second != nullptr;
+            auto vit = shader->variantKeys.find(specKey);
+            if (vit != shader->variantKeys.end()) {
+                key = vit->second;
+                haveKey = true;
+            }
         }
-        const std::shared_ptr<const std::string> glslText = shader->glsl->text();
-        if (!glslText)
-            return false;
-        const std::string &glsl = *glslText;
-        const size_t nl = glsl.find('\n');
-        uint64_t key = 0;
-        if (defines.empty() || nl == std::string::npos) {
-            key = fnv1a64(glsl.data(), glsl.size());
-        }
-        else {
-            std::string source;
-            source.reserve(glsl.size() + defines.size());
-            source.append(glsl, 0, nl + 1);
-            source += defines;
-            source.append(glsl, nl + 1, std::string::npos);
-            key = fnv1a64(source.data(), source.size());
+        if (!haveKey) {
+            std::string defines;
+            computeSpecKeyAndDefines(shader, specConstants, specConstantsCount, &defines);
+            const std::shared_ptr<const std::string> glslText = shader->glsl->text();
+            if (!glslText)
+                return false;
+            key = hashGlslWithDefines(*glslText, defines);
+            std::lock_guard<std::mutex> lock(shader->mutex);
+            shader->variantKeys[specKey] = key;
         }
         {
             std::lock_guard<std::mutex> lock(variantMutex);
-            if (variants.find(key) != variants.end())
-                return true;
+            auto it = variants.find(key);
+            if (it != variants.end())
+                return it->second && it->second->valid;
         }
         return g_cacheContains && g_cacheContains(key);
+    }
+
+    bool Deko3DDevice::pipelineVariantsCached(const Deko3DShader *vs, const Deko3DShader *ps, const Deko3DShader *gs,
+                                              const RenderSpecConstant *specConstants, uint32_t specConstantsCount,
+                                              bool *vsCachedOut, bool *psCachedOut) {
+        std::vector<RenderSpecConstant> vsSpec;
+        if (g_deko3dOptions.vsOutputs && vs && !gs &&
+            std::find(vs->specIds.begin(), vs->specIds.end(), 905u) != vs->specIds.end()) {
+            const uint32_t outs = vs->usage.outputMask;
+            const uint32_t mask = (ps ? ps->usage.inputMask : 0u) & outs;
+            if (mask != outs) {
+                vsSpec.assign(specConstants, specConstants + specConstantsCount);
+                vsSpec.push_back(RenderSpecConstant(905, mask));
+            }
+        }
+        std::vector<RenderSpecConstant> psSpec;
+        if (g_deko3dOptions.vsOutputs && vs && ps && !gs &&
+            std::find(ps->specIds.begin(), ps->specIds.end(), 906u) != ps->specIds.end()) {
+            const uint32_t zero = vs->usage.zeroOutputMask & ps->usage.inputMask;
+            if (zero) {
+                psSpec.assign(specConstants, specConstants + specConstantsCount);
+                psSpec.push_back(RenderSpecConstant(906, zero));
+            }
+        }
+        const bool vsCached = vs ? isVariantCached(vs, vsSpec.empty() ? specConstants : vsSpec.data(),
+                                                   vsSpec.empty() ? specConstantsCount : uint32_t(vsSpec.size()))
+                                 : false;
+        const bool psCached = ps ? isVariantCached(ps, psSpec.empty() ? specConstants : psSpec.data(),
+                                                   psSpec.empty() ? specConstantsCount : uint32_t(psSpec.size()))
+                                 : true;
+        const bool gsCached = gs ? isVariantCached(gs, specConstants, specConstantsCount) : true;
+        if (vsCachedOut)
+            *vsCachedOut = vsCached;
+        if (psCachedOut)
+            *psCachedOut = psCached;
+        return vsCached && psCached && gsCached;
     }
 
     const DkShader *Deko3DDevice::loadVariant(const Deko3DShader *base, const RenderSpecConstant *specConstants, uint32_t specConstantsCount,
@@ -3449,8 +3535,13 @@ namespace plume {
         bool droppable = false;
         if (pendingKey) {
             for (const SpecDefault &d : shader->specDefaults) {
-                for (uint32_t i = 0; i < specConstantsCount && !droppable; i++)
-                    droppable = specConstants[i].index == d.id && specConstants[i].value != d.value && genericDrops(d.id);
+                for (uint32_t i = 0; i < specConstantsCount && !droppable; i++) {
+                    if (specConstants[i].index == d.id) {
+                        const uint32_t val = stageSpecValue(shader->stage, d.id, specConstants[i].value);
+                        droppable = val != d.value && genericDrops(d.id);
+                        break;
+                    }
+                }
             }
         }
         auto generic = [&]() -> const DkShader * {
@@ -3463,6 +3554,8 @@ namespace plume {
             return loadVariant(base, kept.data(), uint32_t(kept.size()), nullptr);
         };
         bool failed = false;
+        uint64_t key = 0;
+        bool haveKey = false;
         {
             std::lock_guard<std::mutex> lock(shader->mutex);
             auto it = shader->known.find(specKey);
@@ -3471,31 +3564,36 @@ namespace plume {
                     return it->second;
                 failed = true;  // failed (in the background): the generic variant from now on
             }
+            auto vit = shader->variantKeys.find(specKey);
+            if (vit != shader->variantKeys.end()) {
+                key = vit->second;
+                haveKey = true;
+            }
         }
         if (failed)
             return generic();
-        // The variant's text: the GLSL with the constants defined after its first line (#version).
-        std::string source;
-        // banjo-nx (2026-11-01): unpacked if need be (Deko3DGlslSource), held until the key and any compile are made.
-        const std::shared_ptr<const std::string> glslText = shader->glsl->text();
-        if (!glslText) {
-            static std::atomic<uint32_t> logged{0};
-            if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
-                logf("loadVariant: the GLSL of %s could not be unpacked: no variant", shader->name.c_str());
+        // The variant's text: unpacked lazily only when variantKeys missed or uam compile/logging needs it.
+        std::shared_ptr<const std::string> glslText;
+        auto ensureGlslAndKey = [&]() -> bool {
+            if (!glslText) {
+                glslText = shader->glsl->text();
+                if (!glslText) {
+                    static std::atomic<uint32_t> logged{0};
+                    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+                        logf("loadVariant: the GLSL of %s could not be unpacked: no variant", shader->name.c_str());
+                    return false;
+                }
+            }
+            if (!haveKey) {
+                key = hashGlslWithDefines(*glslText, defines);
+                haveKey = true;
+                std::lock_guard<std::mutex> lock(shader->mutex);
+                shader->variantKeys[specKey] = key;
+            }
+            return true;
+        };
+        if (!haveKey && !ensureGlslAndKey())
             return nullptr;
-        }
-        const std::string &glsl = *glslText;
-        const size_t nl = glsl.find('\n');
-        if (defines.empty() || nl == std::string::npos) {
-            source = glsl;
-        }
-        else {
-            source.reserve(glsl.size() + defines.size());
-            source.append(glsl, 0, nl + 1);
-            source += defines;
-            source.append(glsl, nl + 1, std::string::npos);
-        }
-        const uint64_t key = fnv1a64(source.data(), source.size());
         Deko3DShaderVariant *variant = nullptr;
         {
             std::lock_guard<std::mutex> lock(variantMutex);
@@ -3546,13 +3644,27 @@ namespace plume {
                 pending->stage = shader->stage;
                 pending->name = shader->name;
                 queueAsync(*pending, t_backgroundThread && !t_drawVariants);  // no room: the draw that needs it queues it (refresh)
-                if (g_deko3dOptions.logMisses)  // banjo-nx (2026-11-20)
-                    logMissedVariant(key, uint32_t(shader->stage), glsl, defines, source.size());
+                if (g_deko3dOptions.logMisses && ensureGlslAndKey())  // banjo-nx (2026-11-20)
+                    logMissedVariant(key, uint32_t(shader->stage), *glslText, defines, glslText->size() + defines.size());
                 return generic();
             }
             if (!have && noCompile)
                 return nullptr;  // banjo-nx (2026-10-23): the caller does without it
             if (!have) {
+                if (!ensureGlslAndKey())
+                    return nullptr;
+                const std::string &glsl = *glslText;
+                const size_t nl = glsl.find('\n');
+                std::string source;
+                if (defines.empty() || nl == std::string::npos) {
+                    source = glsl;
+                }
+                else {
+                    source.reserve(glsl.size() + defines.size());
+                    source.append(glsl, 0, nl + 1);
+                    source += defines;
+                    source.append(glsl, nl + 1, std::string::npos);
+                }
                 std::string log;
                 if (!compile(shader->stage, source, dksh, log)) {
                     g_deko3dStats.shaderCompileFailures++;
