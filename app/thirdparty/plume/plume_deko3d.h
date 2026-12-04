@@ -1297,6 +1297,7 @@ namespace plume {
     void Deko3DSetDedicatedTargets(bool on);
     // fable2-nx (2026-11-17): retired images reused by new textures of the same layout, up to this many MB kept (0: off).
     void Deko3DSetImagePoolMb(uint32_t mb);
+    void Deko3DSetImageChunkMb(uint32_t mb);
     uint64_t Deko3DReleaseEmptyImageChunks();
     // sasrt-nx (2026-11-11, the stutter hunt: a dynamic-resolution step made ~33 dedicated blocks in one frame, ~2.5 ms
     // each, and destroyed the old ones two frames later): an emptied dedicated target's block stays, up to this many

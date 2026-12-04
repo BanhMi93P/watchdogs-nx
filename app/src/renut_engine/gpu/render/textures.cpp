@@ -1804,6 +1804,7 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
   fetch = TextureFetch::FromHeader(*header_format);
   if (!fetch.IsTexture())
     return nullptr;
+  DrainPhysicalMemoryFreesLocked();
   u32 desc[6];
   MaskedDesc(fetch, desc);
 
@@ -2443,6 +2444,7 @@ uint64_t g_depth_epoch = 1;    // banjo-nx (2026-10-19, render-thread proposal 3
 void AdvanceTextureFrameLocked() {
   ++g_frame;
   g_texture_frame = g_frame;
+  DrainPhysicalMemoryFreesLocked();
   ApplyUnlocksLocked();
   if (g_frame % kEvictCheckFrames == 0)
     EvictIdleTexturesLocked();
@@ -2465,6 +2467,7 @@ void AdvanceTextureFrameLocked() {
 // whatever the budget says, then deko3d's empty image chunks and the region's free top given back, so the next try finds
 // room.
 void ReclaimUploadMemoryLocked() {
+  DrainPhysicalMemoryFreesLocked();
   static uint32_t logged = 0;
   if (logged < 8 || (logged & (logged - 1)) == 0)
     RGPU_WARN("Upload ring: an upload chunk could not be made: textures released and GPU memory given back "
@@ -2475,6 +2478,33 @@ void ReclaimUploadMemoryLocked() {
   plume::Deko3DReleaseEmptyImageChunks();
   plume::Deko3DRegionGiveBack();
 #endif
+}
+
+namespace {
+std::mutex g_pending_phys_free_mutex;
+std::vector<std::pair<u32, u32>> g_pending_phys_free;
+std::atomic<bool> g_has_pending_phys_free{false};
+}  // namespace
+
+void QueuePhysicalMemoryFree(u32 physical, u32 size) {
+  if (!size)
+    return;
+  std::lock_guard<std::mutex> lock(g_pending_phys_free_mutex);
+  g_pending_phys_free.emplace_back(physical, size);
+  g_has_pending_phys_free.store(true, std::memory_order_release);
+}
+
+void DrainPhysicalMemoryFreesLocked() {
+  if (!g_has_pending_phys_free.load(std::memory_order_acquire))
+    return;
+  std::vector<std::pair<u32, u32>> batch;
+  {
+    std::lock_guard<std::mutex> lock(g_pending_phys_free_mutex);
+    g_pending_phys_free.swap(batch);
+    g_has_pending_phys_free.store(false, std::memory_order_release);
+  }
+  for (const auto &[physical, size] : batch)
+    ReleaseHostTexturesInMemoryLocked(physical, size);
 }
 
 void ReleaseHostTexturesInMemoryLocked(u32 physical, u32 size) {
@@ -2824,6 +2854,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   // 2^adjust). Counted, so a log shows whether the game uses it (the "[renut] exponent adjust" line).
   if (const int adjust = fetch.ExpAdjust())
     banjo::renut_gpu::CountExpAdjust(adjust);
+  DrainPhysicalMemoryFreesLocked();
   if (HostTexture *resolved = ResolvedAlias(texture_va, fetch, desc)) {
     resolved->used_frame = g_frame;
     if (resolved->words) {

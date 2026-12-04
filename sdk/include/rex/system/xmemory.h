@@ -691,4 +691,8 @@ class Memory {
       physical_memory_invalidation_callbacks_;
 };
 
+using PhysicalFreeCallback = void (*)(uint32_t physical_address, uint32_t size);
+void SetPhysicalFreeCallback(PhysicalFreeCallback cb);
+PhysicalFreeCallback GetPhysicalFreeCallback();
+
 }  // namespace rex::memory

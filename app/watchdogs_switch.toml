@@ -4,17 +4,12 @@
 # Profile: "default" (normal) or "safe" (disables aggressive optimizations, caches, SMAA, profiler overlay)
 profile = "default"
 
-# Display & Resolution (deko3d native: 720p crisp HUD + dynamic 3D resolution 450p-648p handheld / 540p-720p docked)
+# Display & Resolution (deko3d native: fixed 720p)
 renut_resolution = "720p"
 banjo_renut_dynamic_resolution = false
-banjo_renut_dynamic_resolution_handheld = true
-banjo_renut_dynamic_handheld_low = 450
-banjo_renut_dynamic_handheld_high = 648
-sasrt_dynamic_lines_handheld = 18
-banjo_renut_render_height_handheld = 540
-banjo_renut_dynamic_resolution_docked = true
-banjo_renut_dynamic_docked_low = 540
-banjo_renut_dynamic_docked_high = 720
+banjo_renut_dynamic_resolution_handheld = false
+banjo_renut_render_height_handheld = 720
+banjo_renut_dynamic_resolution_docked = false
 banjo_renut_render_height_docked = 720
 renut_vsync = false
 
@@ -27,7 +22,7 @@ frame_cap = "Game"
 
 # Controls (Hold PLUS + MINUS or A+B+X+Y+L+R for the in-game Settings menu)
 # Face buttons by position, as on an Xbox pad (bottom = A). false = Switch letters.
-input_xbox_layout = true
+input_xbox_layout = false
 input_rumble = true
 
 # Active porting/profiling diagnostics (FPS + background logs ON; toggle overlay with PLUS+MINUS; L3+R3 = frame capture)
@@ -39,14 +34,15 @@ log_file_writer = true
 # Set > 0 (e.g. 120) to auto-capture 1 full GPU diag frame N seconds after boot
 s4ep2_capture_auto_s = 0
 
-# Switch stability & memory reserve tuning (below Chicago steady-state free heap: avoids RT refusals & texture thrashing)
+# Switch stability & memory reserve tuning
 rr6_frames_ahead = 0
-sasrt_region_cpu_reserve_mb = 80
-banjo_renut_textures_reserve_mb = 112
-sasrt_memory_low_mb = 144
-sasrt_memory_critical_mb = 80
-sasrt_memory_cpu_low_mb = 128
-sasrt_memory_cpu_critical_mb = 64
+banjo_code_blocks = false
+sasrt_region_cpu_reserve_mb = 160
+banjo_renut_textures_reserve_mb = 128
+sasrt_memory_low_mb = 200
+sasrt_memory_critical_mb = 112
+sasrt_memory_cpu_low_mb = 160
+sasrt_memory_cpu_critical_mb = 96
 
 [input_p1]
 a = ""

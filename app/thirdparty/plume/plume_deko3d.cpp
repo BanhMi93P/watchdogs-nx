@@ -155,6 +155,7 @@ namespace plume {
     static Deko3DDevice *g_imageDevice = nullptr;
     static std::atomic<bool> g_dedicatedTargets{true};
     static std::atomic<uint32_t> g_imagePoolMb{64};  // fable2-nx (2026-11-17): Deko3DSetImagePoolMb
+    static std::atomic<uint32_t> g_imageChunkMb{32};  // Shared image heap chunk size in MiB (Deko3DSetImageChunkMb)
     // banjo-nx (2026-11-20, Deko3DHurryCompiles): threads waiting for a pipeline a background thread builds; while any
     // does, the blocking compiles skip the compile rest (banjo_deko3d_background_compile_share).
     static std::atomic<int> g_compileHurry{0};
@@ -1482,6 +1483,9 @@ namespace plume {
 
     void Deko3DSetDedicatedTargets(bool on) { g_dedicatedTargets.store(on, std::memory_order_relaxed); }
     void Deko3DSetImagePoolMb(uint32_t mb) { g_imagePoolMb.store(mb, std::memory_order_relaxed); }
+    void Deko3DSetImageChunkMb(uint32_t mb) {
+        g_imageChunkMb.store(std::clamp<uint32_t>(mb, 4u, 64u), std::memory_order_relaxed);
+    }
 
     // sasrt-nx (2026-11-11, Deko3DSetTargetBlockCacheMb)
     static std::atomic<uint64_t> g_targetCacheCap{0};
@@ -1974,10 +1978,10 @@ namespace plume {
         return true;
     }
 
-    // Image heap: 32 MB chunks (bigger for a bigger image), first fit. sasrt-nx (2026-11-09; port 58): 64 MB before; a
-    // chunk goes back to the GPU region only when empty, and a few textures left in a 64 MB one held it all (render and
-    // depth targets have chunks of their own: Deko3DSetDedicatedTargets).
-    static constexpr uint32_t ImageChunkSize = 32u << 20;
+    // Image heap: configurable MiB chunks (default 32 MiB; smaller e.g. 8 MiB reduces GPU region pinning when
+    // textures are evicted), first fit. sasrt-nx (2026-11-09; port 58): render and depth targets of >=1 MB have
+    // chunks of their own: Deko3DSetDedicatedTargets.
+    static uint32_t ImageChunkBytes() { return g_imageChunkMb.load(std::memory_order_relaxed) << 20; }
 
     // banjo-nx (2026-10-28, the console's OOM): what the heap's room is short of: the image heap's empty chunks go back
     // below it (the application's rule for its own spares, f7b), and kept above it (a chunk given back is made again by
@@ -2084,9 +2088,10 @@ namespace plume {
             lock.unlock();
             DkMemBlock block = nullptr;
             const uint64_t t0 = armGetSystemTick();
+            const uint32_t spareBytes = ImageChunkBytes();
             if (!heapRoomShort() && g_imageSpare.load(std::memory_order_relaxed)) {
                 t_inImageAlloc = true;  // no empty chunks given back to make a spare one
-                block = makeBlock(ImageChunkSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "image heap chunk (ahead)");
+                block = makeBlock(spareBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "image heap chunk (ahead)");
                 t_inImageAlloc = false;
             }
             const double ms = double(armTicksToNs(armGetSystemTick() - t0)) / 1e6;
@@ -2096,13 +2101,13 @@ namespace plume {
                     std::lock_guard<std::mutex> heap(heapMutex);
                     Chunk c;
                     c.block = block;
-                    c.size = ImageChunkSize;
-                    c.freeList.push_back({0, ImageChunkSize});
+                    c.size = spareBytes;
+                    c.freeList.push_back({0, spareBytes});
                     chunks.push_back(std::move(c));
                     n = chunks.size();
                 }
                 logf("image heap: chunk %zu of %u MiB made ahead in %.1f ms (Deko3DSetImageSpareChunk)", n,
-                     ImageChunkSize >> 20, ms);
+                     spareBytes >> 20, ms);
             }
             lock.lock();
             spareMaking = false;
@@ -2215,7 +2220,7 @@ namespace plume {
                 }
             }
             if (pass == 0) {
-                uint32_t chunkSize = std::max(ImageChunkSize, alignUp(size + alignment, DK_MEMBLOCK_ALIGNMENT));
+                uint32_t chunkSize = std::max(ImageChunkBytes(), alignUp(size + alignment, DK_MEMBLOCK_ALIGNMENT));
                 Chunk c;
                 const uint64_t made_at = armGetSystemTick();  // blur-nx (2026-11-18): how long this thread waited
                 t_inImageAlloc = true;  // banjo-nx (2026-10-28): makeBlock leaves the image heap to this thread

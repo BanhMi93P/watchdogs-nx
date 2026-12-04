@@ -28,8 +28,10 @@ bool SsasrPresentComputeOn();
 #include <share.h>
 #endif
 
+#include <mutex>
 #include <plume_render_interface.h>
 #include <plume_render_interface_builders.h>
+#include <rex/system/xmemory.h>
 
 #include "renut_engine/perf/frame_stats.h"
 #include "renut_engine/gpu/backend/backend.h"
@@ -1633,6 +1635,7 @@ bool Video::CreateHostDevice() {
       CreateHostShader(s.device.get(), RENUT_HOST_SHADER(texture_mip_ps), "texture_mip_ps");
   StartPipelinePrebuild();
 
+  rex::memory::SetPhysicalFreeCallback(&QueuePhysicalMemoryFree);
   s.host_ready = true;
   return true;
 }

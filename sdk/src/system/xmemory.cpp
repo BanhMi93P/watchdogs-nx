@@ -43,6 +43,20 @@
 #include <rex/system/xtypes.h>
 #include <rex/sys_counters.h>
 
+namespace rex::memory {
+namespace {
+std::atomic<PhysicalFreeCallback> g_physical_free_callback{nullptr};
+}  // namespace
+
+void SetPhysicalFreeCallback(PhysicalFreeCallback cb) {
+  g_physical_free_callback.store(cb, std::memory_order_release);
+}
+
+PhysicalFreeCallback GetPhysicalFreeCallback() {
+  return g_physical_free_callback.load(std::memory_order_acquire);
+}
+}  // namespace rex::memory
+
 REXCVAR_DEFINE_BOOL(protect_zero, true, "Memory", "Protect the zero page from reads and writes")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
@@ -2508,12 +2522,18 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
   // state of the allocator as of February 24th, 2020). If memory is invalidated
   // in Alloc instead, Alloc won't be aware of callbacks enabled in other heaps,
   // thus callback handlers will keep considering this range valid forever.
-  uint32_t region_size;
+  uint32_t region_size = 0;
   if (QuerySize(base_address, &region_size)) {
     TriggerCallbacks(std::move(global_lock), base_address, region_size, true, true);
   }
 
-  return BaseHeap::Release(base_address, out_region_size);
+  const bool released = BaseHeap::Release(base_address, out_region_size);
+  if (released && region_size) {
+    if (auto cb = GetPhysicalFreeCallback()) {
+      cb(parent_base_address, region_size);
+    }
+  }
+  return released;
 }
 
 bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,

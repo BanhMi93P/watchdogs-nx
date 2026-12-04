@@ -353,6 +353,9 @@ REXCVAR_DEFINE_BOOL(banjo_renut_fetch_cache, true, "Banjo/Enhancements",
                     "the store cards (or the exact hash), as the whole-buffer copies are; a draw whose fetch buffers "
                     "are all kept binds the pool. Exact. In-run A/B target 47")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_renut_fetch_containment, true, "Banjo/Enhancements",
+                    "Match vertex-fetch sub-slices against containing pooled/canonical stream VBs and ring spans")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_renut_geometry_objects, true, "Banjo/Enhancements",
                     "Renut's renderer (2026-10-27, geometry like Unleashed's): the recording threads resolve each draw's "
                     "stream sources and index buffer to objects (by the words the hardware takes at the draw); the "
@@ -1261,6 +1264,20 @@ FetchCopy &FetchCopyFor(const u8 *src, u32 size) {
   return g_fetch_copies[(key * 0x9E3779B97F4A7C15ull) >> (64 - kFetchCopyBits)];
 }
 
+constexpr u32 kFetchChunkSpans = 128;
+FetchCopy g_fetch_chunk_spans[kFetchChunkSpans];
+u32 g_fetch_chunk_span_head = 0;
+
+void RecordFetchChunkSpan(const FetchCopy &entry) {
+  for (FetchCopy &s : g_fetch_chunk_spans) {
+    if (s.buffer == entry.buffer && s.src == entry.src && s.size == entry.size) {
+      s = entry;
+      return;
+    }
+  }
+  g_fetch_chunk_spans[g_fetch_chunk_span_head++ & (kFetchChunkSpans - 1)] = entry;
+}
+
 // Streams queued in g_stream_fills since the last flush. The fills all read
 // guest memory at the flush, so a later draw that reads the same guest
 // vertices through the same host layout draws from the upload already queued.
@@ -2157,6 +2174,21 @@ bool FetchCopyHeld(FetchCopy &known, const u8 *src, u32 size, const plume::Rende
     banjo::renut_gpu::CountKickReuse(0, size);
   }
   return true;
+}
+
+bool FindContainingFetchCopy(const u8 *src, u32 size, const plume::RenderBuffer *chunk, u32 &out_offset) {
+  if (!src || !size || !chunk)
+    return false;
+  for (FetchCopy &s : g_fetch_chunk_spans) {
+    if (s.buffer == chunk && s.src && src >= s.src && uint64_t(src - s.src) + size <= s.size) {
+      if (FetchCopyHeld(s, s.src, s.size, chunk)) {
+        out_offset = s.offset + u32(src - s.src);
+        return true;
+      }
+      s.src = nullptr;
+    }
+  }
+  return false;
 }
 
 bool QueuedStillHeld(QueuedStream &q) {
@@ -7516,16 +7548,24 @@ struct FetchPoolEntry {
   uint64_t hash = 0;                   // the guest bytes copied
   uint64_t exact_frame = UINT64_MAX;
   uint64_t last_used = 0;  // g_stream_cache_frame
+  int32_t live_index = -1;
 };
 constexpr u32 kFetchPoolBits = 12;
 FetchPoolEntry g_fetch_pool[1u << kFetchPoolBits];
+std::vector<FetchPoolEntry *> g_fetch_pool_live;
 uint64_t g_fetch_pool_draws = 0, g_fetch_pool_bytes_used = 0, g_fetch_pool_made = 0, g_fetch_pool_dropped = 0;
 uint64_t g_fetch_pool_differ = 0, g_fetch_pool_held_bytes = 0;  // (held: the pool bytes now, the 10 s line's)
+uint64_t g_fetch_contain_pool_hits = 0, g_fetch_contain_ring_hits = 0, g_fetch_contain_bytes_saved = 0;
 bool g_fetch_from_pool = false;  // the last UploadVertexFetchData bound the pool (its caller keeps the draw's fetch data)
 
 bool FetchCacheOn(int ab) {
   static const bool on = REXCVAR_GET(banjo_renut_fetch_cache);
   return on && ab != 47;
+}
+
+bool FetchContainmentOn() {
+  static const bool on = REXCVAR_GET(banjo_renut_fetch_containment);
+  return on;
 }
 
 FetchPoolEntry &FetchPoolFor(const u8 *src, u32 size) {
@@ -7534,6 +7574,16 @@ FetchPoolEntry &FetchPoolFor(const u8 *src, u32 size) {
 }
 
 void DropFetchCopy(FetchPoolEntry &e) {
+  if (e.live_index >= 0) {
+    const size_t idx = size_t(e.live_index);
+    if (idx < g_fetch_pool_live.size() && g_fetch_pool_live[idx] == &e) {
+      FetchPoolEntry *back = g_fetch_pool_live.back();
+      g_fetch_pool_live[idx] = back;
+      back->live_index = int32_t(idx);
+      g_fetch_pool_live.pop_back();
+    }
+    e.live_index = -1;
+  }
   if (!e.copy)
     return;
   g_stream_cache_bytes -= e.copy.size;
@@ -7590,6 +7640,10 @@ const FetchPoolEntry *FetchPoolCopy(const u8 *src, u32 size) {
     return nullptr;
   std::memcpy(copy.cpu, src, size);
   e.copy = copy;
+  if (e.size >= 4096) {
+    e.live_index = int32_t(g_fetch_pool_live.size());
+    g_fetch_pool_live.push_back(&e);
+  }
   e.base = copy.buffer->getDeviceAddress();
   e.chunk_bytes = g_copy_pool.ChunkBytes(copy.chunk);
   e.hash = banjo::renut_gpu::ContentHash64(src, size);
@@ -7598,6 +7652,96 @@ const FetchPoolEntry *FetchPoolCopy(const u8 *src, u32 size) {
   g_fetch_pool_held_bytes += copy.size;
   g_fetch_pool_made += size;
   return &e;
+}
+
+const FetchPoolEntry *ProveFetchPoolEntry(FetchPoolEntry &e) {
+  if (!e.copy)
+    return nullptr;
+  if (e.last_used != g_stream_cache_frame)
+    e.last_used = g_stream_cache_frame;
+  if (e.proven_flush == g_flush_serial)
+    return &e;
+  if (CardsProve(e.src, e.size, e.proven_flush, e.hash)) {
+    e.proven_flush = g_flush_serial;
+    return &e;
+  }
+  const bool same = SameAsProven(e.src, e.size, e.proven_flush, e.hash);
+  banjo::renut_gpu::CountExactCheck(e.size, !same, e.exact_frame == g_stream_cache_frame);
+  e.exact_frame = g_stream_cache_frame;
+  if (same) {
+    e.proven_flush = g_flush_serial;
+    return &e;
+  }
+  DropFetchCopy(e);
+  e.seen = UINT64_MAX;
+  e.dynamic = ++e.drops >= kMaxCacheDrops;
+  return nullptr;
+}
+
+const FetchPoolEntry *FindContainingFetchPool(const u8 *src, u32 size, u32 preferred_chunk, u32 &out_sub_offset) {
+  if (!src || !size)
+    return nullptr;
+  for (int pass = (preferred_chunk != UINT32_MAX) ? 0 : 1; pass < 2; ++pass) {
+    for (size_t i = 0; i < g_fetch_pool_live.size();) {
+      FetchPoolEntry *e = g_fetch_pool_live[i];
+      if (!e || !e->copy) {
+        ++i;
+        continue;
+      }
+      if (pass == 0 && e->copy.chunk != preferred_chunk) {
+        ++i;
+        continue;
+      }
+      if (src >= e->src && uint64_t(src - e->src) + size <= e->size) {
+        const FetchPoolEntry *proven = ProveFetchPoolEntry(*e);
+        if (proven) {
+          out_sub_offset = u32(src - proven->src);
+          return proven;
+        }
+        // Dropped via swap-and-pop; retry current index i.
+        continue;
+      }
+      ++i;
+    }
+  }
+  return nullptr;
+}
+
+bool BoundStreamHostRange(const GuestDevice &device, u32 fetch_index, const u8 *src, u32 size, bool fetch_lead,
+                          const u8 *&out_src, u32 &out_size) {
+  if (fetch_index < d3d::kFirstVertexFetchIndex + 2 || fetch_index > d3d::kFirstVertexFetchIndex + 17)
+    return false;
+  const u32 stream = d3d::kFirstVertexFetchIndex + d3d::kVertexFetchConstants - 1 - fetch_index;
+  u32 vb_words[2] = {};
+  bool have_vb = false;
+  if (const DrawResources *res = g_draw_resources; res && stream < 16 && ((res->vb_mask >> stream) & 1)) {
+    vb_words[0] = res->vb[stream][0];
+    vb_words[1] = res->vb[stream][1];
+    have_vb = true;
+  } else if (const auto *vb = GuestPtr<const d3d::VertexBuffer>(
+                 device.U32(d3d::kDeviceOffsetStreamSources + stream * 4))) {
+    vb_words[0] = u32(vb->Format.dword[0]);
+    vb_words[1] = u32(vb->Format.dword[1]);
+    have_vb = true;
+  }
+  if (!have_vb)
+    return false;
+  const u32 cpu_base = vb_words[0] & ~3u;
+  const u32 vb_size = vb_words[1] & 0x3FFFFFCu;
+  if (cpu_base < 0x20000000u || !vb_size || vb_size > (8u << 20))
+    return false;
+  const u32 gpu_base = d3d::CpuToGpuAddress(cpu_base);
+  const u32 vb_lead = (fetch_lead && gpu_base >= 256 && vb_size + 256u <= kMaxFetchCopyBytes) ? 256u : 0u;
+  const u8 *vb_raw = GuestPhysicalPtr<const u8>(gpu_base);
+  if (!vb_raw)
+    return false;
+  const u8 *vb_src = vb_raw - vb_lead;
+  const u32 vb_len = vb_size + vb_lead;
+  if (src < vb_src || uint64_t(src - vb_src) + size > vb_len)
+    return false;
+  out_src = vb_src;
+  out_size = vb_len;
+  return true;
 }
 
 // The idle pass's share (StreamCacheFrameLocked): entries no draw used for 'idle_frames' go.
@@ -9151,6 +9295,7 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   // banjo-nx (2026-10-27, banjo_renut_fetch_cache / A/B 47): every buffer kept in the fetch cache, in one pool chunk:
   // the chunk is the draw's fetch data and the slots count from its start. Not for a draw with Draw*UP data in a fetch
   // or a fetch of no bytes (the ring's slot for it points at the draw's other copies; the pool's would not).
+  const bool contain = FetchContainmentOn();
   g_fetch_from_pool = false;
   if (shared && copy_count && FetchCacheOn(banjo::renut_gpu::g_ab_off_plain)) {
     u32 offsets[32];
@@ -9159,18 +9304,46 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
     const plume::RenderBuffer *chunk_buffer = nullptr;
     u32 chunk = UINT32_MAX;
     bool all = true;
+    u32 pool_contain_hits = 0;
+    uint64_t pool_contain_bytes = 0;
     for (u32 i = 0; i < copy_count && all; ++i) {
       const Copy &c = copies[i];
       if (!c.size || (c.index == up_fetch_index && call.up_vertices)) {
         all = false;
         break;
       }
-      const FetchPoolEntry *e = FetchPoolCopy(c.src, c.size);
+      u32 sub_offset = 0;
+      const FetchPoolEntry *e = nullptr;
+      if (contain) {
+        const u8 *vb_src = nullptr;
+        u32 vb_len = 0;
+        if (BoundStreamHostRange(device, c.index, c.src, c.size, fetch_lead, vb_src, vb_len) &&
+            (vb_src != c.src || vb_len != c.size)) {
+          e = FetchPoolCopy(vb_src, vb_len);
+          if (e)
+            sub_offset = u32(c.src - vb_src);
+        }
+      }
+      if (!e) {
+        FetchPoolEntry &exact = FetchPoolFor(c.src, c.size);
+        if (exact.copy && exact.src == c.src && exact.size == c.size)
+          e = ProveFetchPoolEntry(exact);
+      }
+      if (!e && contain && !g_fetch_pool_live.empty())
+        e = FindContainingFetchPool(c.src, c.size, chunk, sub_offset);
+      if (!e) {
+        sub_offset = 0;
+        e = FetchPoolCopy(c.src, c.size);
+      }
+      if (contain && e && (sub_offset != 0 || e->size != c.size)) {
+        ++pool_contain_hits;
+        pool_contain_bytes += c.size;
+      }
       all = e && (chunk == UINT32_MAX || e->copy.chunk == chunk);
       if (all) {
         // (values now: a later buffer of this draw may take the same entry)
         chunk = e->copy.chunk;
-        offsets[i] = u32(e->copy.offset);
+        offsets[i] = u32(e->copy.offset) + sub_offset;
         base = e->base;
         chunk_bytes = e->chunk_bytes;
         chunk_cpu = e->copy.cpu - e->copy.offset;
@@ -9178,6 +9351,8 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
       }
     }
     if (all && chunk_cpu) {
+      g_fetch_contain_pool_hits += pool_contain_hits;
+      g_fetch_contain_bytes_saved += pool_contain_bytes;
       static const bool verify = REXCVAR_GET(banjo_renut_fetch_cache_verify);
       u32 bytes = 0;
       for (u32 i = 0; i < copy_count; ++i) {
@@ -9209,6 +9384,7 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   // chunk the allocation goes to are read there (before, their room was taken anyway, and cleaned at the submit). If
   // the allocation lands in another chunk, none is (that chunk has none of them): then room for all.
   bool reused[32] = {};
+  bool reused_contain[32] = {};
   // mk9-nx (2026-10-21; port 56): the queued copy's offset, taken when it is found. g_fetch_copies is direct-mapped: a
   // copy this draw makes below for another buffer whose key lands on the same entry overwrites it, and reading the entry
   // again then gave the reused stream the other buffer's offset (two streams of a draw with one slot, the other's bytes
@@ -9223,8 +9399,13 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
       if (c.size && !c.exported && !(c.index == up_fetch_index && call.up_vertices)) {
         // banjo-nx (2026-10-23, batch 6): or kept from an earlier flush of the frame (FetchCopyHeld).
         FetchCopy &known = FetchCopyFor(c.src, c.size);
-        reused[i] = FetchCopyHeld(known, c.src, c.size, chunk);
-        reused_offset[i] = known.offset;
+        if (FetchCopyHeld(known, c.src, c.size, chunk)) {
+          reused[i] = true;
+          reused_offset[i] = known.offset;
+        } else if (contain && FindContainingFetchCopy(c.src, c.size, chunk, reused_offset[i])) {
+          reused[i] = true;
+          reused_contain[i] = true;
+        }
       }
       if (!reused[i])
         needed += (c.size + 15u) & ~15u;
@@ -9233,6 +9414,7 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   UploadAllocation alloc = Video::UploadsLocked().Allocate(needed, 256);
   if (alloc && shared && chunk && alloc.ref.ref != chunk) {
     std::fill(std::begin(reused), std::end(reused), false);
+    std::fill(std::begin(reused_contain), std::end(reused_contain), false);
     if (needed < total)
       alloc = Video::UploadsLocked().Allocate(total, 256);
   }
@@ -9246,6 +9428,10 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
     u32 at = u32(chunk_offset) + offset;
     if (reused[i]) {
       // Queued in this chunk by an earlier draw: read there, no room here.
+      if (reused_contain[i]) {
+        ++g_fetch_contain_ring_hits;
+        g_fetch_contain_bytes_saved += c.size;
+      }
       sc.vertex_fetch_slots[c.index] = (reused_offset[i] + c.lead) | c.endian;  // port 56: as found; 406: the lead
       continue;
     }
@@ -9254,12 +9440,19 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
         std::memcpy(dst, c.src, c.size);
       } else if (shared) {
         FetchCopy &known = FetchCopyFor(c.src, c.size);
+        u32 span_offset = 0;
         if (FetchCopyHeld(known, c.src, c.size, alloc.ref.ref)) {
           at = known.offset;
+        } else if (contain && FindContainingFetchCopy(c.src, c.size, alloc.ref.ref, span_offset)) {
+          at = span_offset;
+          ++g_fetch_contain_ring_hits;
+          g_fetch_contain_bytes_saved += c.size;
         } else {
           g_copy_fills.push_back({c.src, dst, c.size});
           known = {c.src, c.size, g_fetch_copy_generation, alloc.ref.ref, at, g_flush_serial + 1, UploadRing::Resets(),
                    0, dst};
+          if (contain && c.size >= 4096)
+            RecordFetchChunkSpan(known);
         }
       } else {
         g_copy_fills.push_back({c.src, dst, c.size});
@@ -19809,11 +20002,13 @@ std::string WholeBuffersReport() {
   g_ib_recorded = g_ib_verify_differ = 0;
   // banjo-nx (2026-10-27, banjo_renut_fetch_cache): the fetch cache's answers.
   const std::string fetch_cache = fmt::format(
-      "fetch cache (banjo_renut_fetch_cache, A/B 47): {} draws bound kept fetch data ({:.1f} MB not copied), {:.1f} MB "
+      "fetch cache (banjo_renut_fetch_cache, A/B 47): {} draws bound kept fetch data ({:.1f} MB not copied; contain: {} pool, {} ring, {:.1f} MB saved), {:.1f} MB "
       "copied into it, {} copies dropped, {:.1f} MB held; verify: {} differ",
-      g_fetch_pool_draws, double(g_fetch_pool_bytes_used) / 1048576.0, double(g_fetch_pool_made) / 1048576.0,
+      g_fetch_pool_draws, double(g_fetch_pool_bytes_used) / 1048576.0, g_fetch_contain_pool_hits,
+      g_fetch_contain_ring_hits, double(g_fetch_contain_bytes_saved) / 1048576.0, double(g_fetch_pool_made) / 1048576.0,
       g_fetch_pool_dropped, double(g_fetch_pool_held_bytes) / 1048576.0, g_fetch_pool_differ);
   g_fetch_pool_draws = g_fetch_pool_bytes_used = g_fetch_pool_made = g_fetch_pool_dropped = g_fetch_pool_differ = 0;
+  g_fetch_contain_pool_hits = g_fetch_contain_ring_hits = g_fetch_contain_bytes_saved = 0;
   // banjo-nx (2026-10-27, geometry objects): their answers.
   const std::string geometry = fmt::format(
       "geometry objects (banjo_renut_geometry_objects, A/B 48): {} draws answered by their buffers' objects, {} not "

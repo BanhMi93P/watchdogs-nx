@@ -382,6 +382,8 @@ void ReclaimUploadMemoryLocked();
 // 10 s line (banjo_renut_tuning.cpp), atomics only.
 std::string ResolveRemakeReport();
 void ReleaseHostTexturesInMemoryLocked(u32 physical, u32 size);
+void QueuePhysicalMemoryFree(u32 physical, u32 size);
+void DrainPhysicalMemoryFreesLocked();
 
 void TransitionTextureLocked(HostTexture *texture, plume::RenderTextureLayout layout);
 // banjo-nx (2026-10-19): a layout a texture is only read in (banjo_deko3d_barrier_lean).

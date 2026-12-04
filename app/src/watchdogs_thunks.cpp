@@ -10,6 +10,7 @@ REX_EXTERN(__imp__sub_833A4428);
 REX_EXTERN(__imp__sub_8377B708);
 REX_EXTERN(__imp__sub_83A92088);
 REX_EXTERN(__imp__sub_83EB23D0);
+REX_EXTERN(__imp__sub_83715F88);
 
 namespace watchdogs {
 
@@ -80,6 +81,35 @@ void wd_thunk_83EB2430(PPCContext& ctx, uint8_t* base) {
 // 4-byte `blr` (0x4E800020) stubs inside unclaimed true gaps
 void wd_thunk_blr(PPCContext& /*ctx*/, uint8_t* /*base*/) {}
 
+void wd_wrap_83715F88(PPCContext& ctx, uint8_t* base) {
+  const uint32_t obj = ctx.r3.u32;
+  if (obj != 0 && base[obj + 116] != 0) {
+    uint32_t be_cur = 0;
+    uint32_t be_tgt = 0;
+    std::memcpy(&be_cur, base + obj + 104, 4);
+    std::memcpy(&be_tgt, base + obj + 108, 4);
+    const uint32_t cur = __builtin_bswap32(be_cur);
+    const uint32_t tgt = __builtin_bswap32(be_tgt);
+    if (tgt > cur && (tgt - cur) > 2u) {
+      const uint32_t clamped = cur + 2u;
+      const uint32_t be_clamped = __builtin_bswap32(clamped);
+      std::memcpy(base + obj + 108, &be_clamped, 4);
+      static uint32_t logged = 0;
+      if (logged++ < 8) {
+        REXLOG_INFO("[watchdogs] sub_83715F88 external-sync catch-up clamped: cur={} tgt={} -> {}", cur, tgt, clamped);
+      }
+      __imp__sub_83715F88(ctx, base);
+      uint32_t be_after = 0;
+      std::memcpy(&be_after, base + obj + 108, 4);
+      if (__builtin_bswap32(be_after) == clamped) {
+        std::memcpy(base + obj + 108, &be_tgt, 4);
+      }
+      return;
+    }
+  }
+  __imp__sub_83715F88(ctx, base);
+}
+
 }  // namespace
 
 void RegisterExtraThunks(rex::runtime::FunctionDispatcher* fd) {
@@ -98,6 +128,7 @@ void RegisterExtraThunks(rex::runtime::FunctionDispatcher* fd) {
       {0x8377B6F8u, &wd_thunk_8377B6F8},
       {0x83A92C98u, &wd_thunk_83A92C98},
       {0x83EB2430u, &wd_thunk_83EB2430},
+      {0x83715F88u, &wd_wrap_83715F88},
       {0x82A61358u, &wd_thunk_blr},
       {0x82AAB994u, &wd_thunk_blr},
       {0x82AB634Cu, &wd_thunk_blr},
