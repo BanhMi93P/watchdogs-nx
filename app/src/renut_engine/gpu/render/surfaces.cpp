@@ -926,7 +926,7 @@ void LatchResolutionScaleLocked() {
         RGPU_INFO("[renut] {} MB free: the I/O range cache's {} MB dropped (sasrt_memory_governor)", mb,
                   dropped >> 20);
       // the image heap's empty chunks back to the GPU region (for buffers too)
-      const uint64_t freed = plume::Deko3DReleaseEmptyImageChunks();
+      const uint64_t freed = plume::Deko3DReleaseEmptyImageChunks(critical || emergency);
       static uint32_t freed_logged = 0;
       if (freed && freed_logged++ < 32)
         RGPU_INFO("[renut] {} MB free: {} MB of empty image chunks given back (sasrt_memory_governor)", mb,

@@ -1010,7 +1010,7 @@ namespace plume {
         std::vector<GuardedBlock> guarded;
         // banjo-nx (2026-10-28, the console's OOM).
         // Frees the image heap's empty chunks (heapMutex held); the bytes given back.
-        uint64_t releaseEmptyChunksLocked();
+        uint64_t releaseEmptyChunksLocked(bool includeTargetCache = true);
         bool imageAlloc(uint32_t size, uint32_t alignment, Deko3DImageAlloc &out, bool dedicated = false);
         void retire(const Deko3DImageAlloc &image, DkMemBlock block);
         void collectRetired();
@@ -1299,7 +1299,7 @@ namespace plume {
     void Deko3DSetImagePoolMb(uint32_t mb);
     void Deko3DSetImageChunkMb(uint32_t mb);
     void Deko3DSetHeapShortMb(uint32_t mb);
-    uint64_t Deko3DReleaseEmptyImageChunks();
+    uint64_t Deko3DReleaseEmptyImageChunks(bool includeTargetCache = true);
     // sasrt-nx (2026-11-11, the stutter hunt: a dynamic-resolution step made ~33 dedicated blocks in one frame, ~2.5 ms
     // each, and destroyed the old ones two frames later): an emptied dedicated target's block stays, up to this many
     // MB in all, for the next target of its size or up to an eighth smaller; given back with the empty image chunks

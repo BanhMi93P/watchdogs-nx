@@ -2392,7 +2392,7 @@ bool g_memory_pressure = false;  // the last check found less than the reserve l
 void EvictColdTexturesLocked(uint64_t reserve, bool force = false) {
   const bool slots = Video::TextureSlotsInUseLocked() >= kEvictPressureSlots;
   uint64_t left = 0, used = 0, budget = 0;
-  bool low = false;
+  bool low = false, urgent_pressure = false;
   if (!slots) {
     const GpuMemoryUsage memory = QueryGpuMemory(State().device.get());
     if (memory.valid) {
@@ -2412,18 +2412,17 @@ void EvictColdTexturesLocked(uint64_t reserve, bool force = false) {
     g_memory_pressure = force || left < reserve || low;
     if (!force && left >= reserve && !low)
       return;
+    urgent_pressure = force || left < reserve / 2 || (low && banjo::renut_gpu::MemoryCritical());
     DropParkedTexturesLocked();  // port 168: the parked textures first
     // renut-ultimate (2026-11-17, port 148): blur_renut_texture_pool's kept images first (Video::DropTexturePoolLocked).
-    if (const size_t pooled = Video::DropTexturePoolLocked()) {
+    if (const size_t pooled = Video::DropTexturePoolLocked(urgent_pressure ? 0ull : (16ull << 20))) {
       static uint32_t pool_logged = 0;
       if (pool_logged++ < 8)
         RGPU_WARN("Textures: memory short (banjo_renut_memory_policy): {} pooled render-target images released "
                   "(blur_renut_texture_pool)", pooled);
     }
   }
-  const uint64_t cold_frames =
-      !slots && (force || left < reserve / 2 || (low && banjo::renut_gpu::MemoryCritical())) ? kColdFramesUrgent
-                                                                                              : kColdFrames;
+  const uint64_t cold_frames = urgent_pressure ? kColdFramesUrgent : kColdFrames;
   const bool keep_gpu_written = banjo::renut_gpu::KeepGpuWritten();
   std::vector<u32> cold;
   for (const auto &[va, t] : g_textures) {

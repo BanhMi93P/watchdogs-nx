@@ -1575,12 +1575,12 @@ namespace plume {
 
     Deko3DDevice::Deko3DDevice() { g_imageDevice = this; }
 
-    uint64_t Deko3DReleaseEmptyImageChunks() {  // sasrt-nx (2026-11-09; port 58): plume_deko3d.h
+    uint64_t Deko3DReleaseEmptyImageChunks(bool includeTargetCache) {  // sasrt-nx (2026-11-09; port 58): plume_deko3d.h
         Deko3DDevice *d = g_imageDevice;
         if (!d)
             return 0;
         std::lock_guard<std::mutex> heap(d->heapMutex);
-        return d->releaseEmptyChunksLocked();
+        return d->releaseEmptyChunksLocked(includeTargetCache);
     }
 
     static void *compileThreadEntry(void *arg) {
@@ -1996,8 +1996,8 @@ namespace plume {
         return room < (uint64_t(g_heapShortMb.load(std::memory_order_relaxed)) << 20);
     }
 
-    uint64_t Deko3DDevice::releaseEmptyChunksLocked() {
-        uint64_t freed = releaseTargetCacheLocked();  // sasrt-nx (2026-11-11, Deko3DSetTargetBlockCacheMb)
+    uint64_t Deko3DDevice::releaseEmptyChunksLocked(bool includeTargetCache) {
+        uint64_t freed = includeTargetCache ? releaseTargetCacheLocked() : 0;  // sasrt-nx (2026-11-11, Deko3DSetTargetBlockCacheMb)
         for (Chunk &c : chunks) {
             if (c.block && c.freeList.size() == 1 && c.freeList[0].first == 0 && c.freeList[0].second == c.size) {
                 destroyBlock(c.block);
@@ -2371,7 +2371,8 @@ namespace plume {
             poolReadyCount.store(poolReady.size(), std::memory_order_release);  // port 451
         }
         if (!poolReady.empty()) {
-            const uint64_t cap = heapRoomShort() ? 0 : uint64_t(g_imagePoolMb.load(std::memory_order_relaxed)) << 20;
+            const uint64_t configured = uint64_t(g_imagePoolMb.load(std::memory_order_relaxed)) << 20;
+            const uint64_t cap = heapRoomShort() ? std::min<uint64_t>(configured, 16ull << 20) : configured;
             trimPoolLocked(cap);
         }
         size_t kept = 0;
@@ -2406,7 +2407,7 @@ namespace plume {
         // banjo-nx (2026-10-28, the console's OOM): chunks emptied by those, back to the heap while its room is short.
         if (freed_images && heapRoomShort()) {
             std::lock_guard<std::mutex> heap(heapMutex);
-            releaseEmptyChunksLocked();
+            releaseEmptyChunksLocked(false);
         }
     }
 

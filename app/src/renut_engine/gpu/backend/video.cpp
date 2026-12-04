@@ -1945,20 +1945,34 @@ std::unique_ptr<plume::RenderTexture> Video::TakePooledLocked(const plume::Rende
   return nullptr;
 }
 
-size_t Video::DropTexturePoolLocked() {
+size_t Video::DropTexturePoolLocked(uint64_t keep_bytes) {
   // renut-ultimate (2026-11-17, port 148): the pool holds up to 96 MB of images that Retire would have destroyed; with
   // the heap or the GPU budget short they go before any cold texture does. The images of retired_pool, still in a frame
   // in flight, join the pool at their DrainSlot and go at the next check.
   auto &s = State();
-  const size_t n = s.texture_pool.size();
-  if (!n)
+  if (keep_bytes == 0) {
+    const size_t n = s.texture_pool.size();
+    if (!n)
+      return 0;
+    s.texture_pool.clear();
+    s.texture_pool_bytes = 0;
+    s.texture_pool_dropped.fetch_add(n, std::memory_order_relaxed);
+    s.texture_pool_kept.store(0, std::memory_order_relaxed);
+    s.texture_pool_kept_bytes.store(0, std::memory_order_relaxed);
+    return n;
+  }
+  size_t drop = 0;
+  while (drop < s.texture_pool.size() && s.texture_pool_bytes > keep_bytes) {
+    s.texture_pool_bytes -= s.texture_pool[drop].bytes;
+    ++drop;
+  }
+  if (!drop)
     return 0;
-  s.texture_pool.clear();
-  s.texture_pool_bytes = 0;
-  s.texture_pool_dropped.fetch_add(n, std::memory_order_relaxed);
-  s.texture_pool_kept.store(0, std::memory_order_relaxed);
-  s.texture_pool_kept_bytes.store(0, std::memory_order_relaxed);
-  return n;
+  s.texture_pool.erase(s.texture_pool.begin(), s.texture_pool.begin() + ptrdiff_t(drop));
+  s.texture_pool_dropped.fetch_add(drop, std::memory_order_relaxed);
+  s.texture_pool_kept.store(s.texture_pool.size(), std::memory_order_relaxed);
+  s.texture_pool_kept_bytes.store(s.texture_pool_bytes, std::memory_order_relaxed);
+  return drop;
 }
 
 std::string Video::TexturePoolReportLocked() {
