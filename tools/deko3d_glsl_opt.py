@@ -3852,6 +3852,70 @@ def pass_rcpzero(text):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# pass: pwl_exact - watchdogs-nx Wave 11 (0-ULP IEEE-754 FMA bit-exact Xenos PWL gamma decode & encode).
+# Convex-max (decode) and concave-min (encode) equivalents eliminate nested dk_sel/mix predicate chains:
+# verified 0/256 (8-bit), 0/65536 (16-bit), and 0/205 boundary (+-20 ULP) diffs vs original GLSL.
+_PWL_DEC_EXACT_FN = (
+    'float dk_pwl_dec_exact(float v)\n'
+    '{\n'
+    '    float x = clamp(v, 0.0, 1.0);\n'
+    '    float x255 = x * 255.0;\n'
+    '    float t = max(max(x255, fma(x255, 2.0, -64.0)), max(fma(x255, 4.0, -256.0), fma(x255, 8.0, -1024.0)));\n'
+    '    float tr = dk_sel(t >= 512.0, trunc(t * 0.0078125), dk_sel(t >= 256.0, 1.0, 0.0));\n'
+    '    return (t + tr) * 0.000977517105638980865478515625;\n'
+    '}\n\n'
+)
+_PWL_ENC_EXACT_FN = (
+    'vec3 dk_pwl_enc_exact(vec3 v)\n'
+    '{\n'
+    '    vec3 t = clamp(v, vec3(0.0), vec3(1.0)) * 1024.0;\n'
+    '    vec3 r = min(min(t, fma(t, vec3(0.5), vec3(32.0))), min(fma(t, vec3(0.25), vec3(64.0)), fma(t, vec3(0.125), vec3(128.0))));\n'
+    '    return r * vec3(0.0039215688593685626983642578125);\n'
+    '}\n\n'
+)
+_PWL_ENC_RE = re.compile(
+    r'vec3 (_\d+) = clamp\(([^;]+), vec3\(0\.0\), vec3\(1\.0\)\) \* 1024\.0;\s*'
+    r'vec3 (_\d+) = mix\(mix\(mix\(\1, \(\1 \+ vec3\(64\.0\)\) \* vec3\(0\.5\), greaterThanEqual\(\1, vec3\(64\.0\)\)\), '
+    r'\(\1 \+ vec3\(256\.0\)\) \* vec3\(0\.25\), greaterThanEqual\(\1, vec3\(128\.0\)\)\), '
+    r'\(\1 \+ vec3\(1024\.0\)\) \* vec3\(0\.125\), greaterThanEqual\(\1, vec3\(512\.0\)\)\) \* '
+    r'vec3\(0\.0039215688593685626983642578125\);'
+)
+
+
+def pass_pwl_exact(text):
+    """Bit-exact 0-ULP convex-max PWL decode and concave-min PWL encode for Maxwell GPU."""
+    dec_done = enc_done = False
+    original = text
+    if '261120.0' in text and 'dk_pwl_dec_exact' not in text:
+        for m in list(_PWL_BLOCK_RE.finditer(text)):
+            v_in, v_s, v_t = m.group(2), m.group(6), m.group(7)
+            use_pat = f'(({v_t} + trunc({v_t} * {v_s})) * 0.000977517105638980865478515625)'
+            if use_pat not in text:
+                continue
+            if len(re.findall(r'\b' + re.escape(v_s) + r'\b', text)) != 3:
+                continue
+            if len(re.findall(r'\b' + re.escape(v_t) + r'\b', text)) != 3:
+                continue
+            text = text.replace(m.group(0), f'float {v_t} = dk_pwl_dec_exact({v_in});', 1)
+            text = text.replace(use_pat, v_t, 1)
+            dec_done = True
+    if 'greaterThanEqual(' in text and '0.0039215688593685626983642578125' in text and 'dk_pwl_enc_exact' not in text:
+        def _enc_sub(m):
+            nonlocal enc_done
+            v_tmp, v_in, v_out = m.group(1), m.group(2), m.group(3)
+            if len(re.findall(r'\b' + re.escape(v_tmp) + r'\b', text)) != 8:
+                return m.group(0)
+            enc_done = True
+            return f'vec3 {v_out} = dk_pwl_enc_exact({v_in});'
+        text = _PWL_ENC_RE.sub(_enc_sub, text)
+    if not dec_done and not enc_done:
+        return original
+    helpers = (_PWL_DEC_EXACT_FN if dec_done else '') + (_PWL_ENC_EXACT_FN if enc_done else '')
+    with_fn = insert_before_main(text, helpers)
+    return with_fn if with_fn != text else original
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # pass: dmc_pwl_fast - dmc_devil-nx (e3cbf45e, its "Wave 2": "Replace Xbox 360 17-op branchy PWL sRGB decode blocks with a
 # branchless 4-segment convex fit"). shader_common.h's renutPWLGammaToLinear (a texture fetch's gamma sign: three compares,
 # two nested selects for the scale and the offset, a trunc) as the largest of four lines. NOT exact: at most 0.0019 from
@@ -4878,6 +4942,7 @@ PASSES = [
     ('clampcensus', pass_clampcensus),  # ssasr-nx (2026-12-01): constant 1409, a test (off); before fltneg
     ('fltneg', pass_fltneg),  # ssasr-nx (2026-12-01): constant 1403 (A/B 331), both stages
     ('clamp7e3', pass_clamp7e3),  # dishonored-nx (2026-10-31; port 106): constant 990, the last pixel pass
+    ('pwl_exact', pass_pwl_exact),  # watchdogs-nx Wave 11: 0-ULP IEEE-754 FMA bit-exact PWL decode/encode
     ('dmc_pwl_fast', pass_dmc_pwl_fast),  # dmc_devil-nx: DMC_GLSL_PWL_FAST=1 only (NOT exact), no constant
     ('invariant', pass_invariant),  # dishonored-nx (2026-10-30; port 100): vertex shaders, no constant
 ]
@@ -4894,6 +4959,7 @@ STAGE_OF['invariant'] = 'vert'  # dishonored-nx (port 100)
 STAGE_OF['clamp7e3'] = 'frag'  # dishonored-nx (port 106)
 STAGE_OF['twinsel'] = 'frag'  # banjo-nx (2026-11-23)
 STAGE_OF['rcpzero'] = 'frag'  # S4ep2-XBLA-nx
+STAGE_OF['pwl_exact'] = 'frag'  # watchdogs-nx Wave 11
 STAGE_OF['dmc_pwl_fast'] = 'frag'  # dmc_devil-nx
 STAGE_OF['scalespec'] = 'frag'  # ssasr-nx (2026-11-30): the words are the pixel shader's fetches'
 STAGE_OF['vfetch'] = 'vert'  # ssasr-nx (2026-11-30): bound fetches are the vertex shader's

@@ -499,6 +499,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--log', default=r'G:\!Project\!port\Watch Dogs\output\watchdogs-nx\log\deko3d.log')
     ap.add_argument('--hash-maps', nargs='+', default=[
+        os.path.join(ROOT, 'out', 'deko3d_shaders', 'wave10_glsl_opt_hashes.json'),
         os.path.join(ROOT, 'out', 'deko3d_shaders', 'wave9_glsl_opt_hashes.json'),
         os.path.join(ROOT, 'out', 'deko3d_shaders', 'wave8_glsl_opt_hashes.json'),
     ])
@@ -524,6 +525,37 @@ def main() -> int:
                     add_variant(lines, seen, vs_h, ps_h, s2)
                     k9_added += 1
 
+    # Emit PS 924/925/927 base fallback and VS generic fallback variants to eliminate blocking render-thread waits.
+    glsl_dir = os.path.join(ROOT, 'out', 'deko3d_shaders', 'glsl_opt')
+    fallback_added = 0
+    vs_seen: set[str] = set()
+    ps_fallbacks: set[tuple[str, tuple[tuple[int, int], ...]]] = set()
+    for vs_h, ps_h, spec in logged_items:
+        if vs_h != Z and os.path.isfile(os.path.join(glsl_dir, f'vs_{vs_h}.glsl')):
+            vs_seen.add(vs_h)
+        if ps_h != Z and (924 in spec or 925 in spec) and os.path.isfile(os.path.join(glsl_dir, f'ps_{ps_h}.glsl')):
+            base = tuple(sorted((k, spec[k]) for k in (924, 925, 927) if k in spec))
+            ps_fallbacks.add((ps_h, base))
+    for sh_h, specs in cap_specs_by_sh.items():
+        if sh_h == Z:
+            continue
+        if os.path.isfile(os.path.join(glsl_dir, f'vs_{sh_h}.glsl')):
+            vs_seen.add(sh_h)
+        if os.path.isfile(os.path.join(glsl_dir, f'ps_{sh_h}.glsl')):
+            for sp in specs:
+                if 924 in sp or 925 in sp:
+                    base = tuple(sorted((k, sp[k]) for k in (924, 925, 927) if k in sp))
+                    ps_fallbacks.add((sh_h, base))
+    for vs_h in sorted(vs_seen):
+        add_variant(lines, seen, vs_h, Z, {904: 1, 929: 0, 932: 5, 1403: 1, -2: 1})
+        add_variant(lines, seen, vs_h, Z, {904: 1, 929: 0, -2: 1})
+        fallback_added += 2
+    for ps_h, base in sorted(ps_fallbacks):
+        d = dict(base)
+        d[-2] = 1
+        add_variant(lines, seen, Z, ps_h, d)
+        fallback_added += 1
+
     n_list = load_pipeline_list(a.list, lines, seen)
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
@@ -531,7 +563,7 @@ def main() -> int:
         for line in lines:
             f.write(line + '\n')
     print(f'watchdogs_spec_predict: log={m_log}/{t_log}, k9_siblings={k9_added}, '
-          f'capture_draws={n_cap}, list_records={n_list} -> {len(lines)} unique lines -> {a.out}')
+          f'fallbacks={fallback_added}, capture_draws={n_cap}, list_records={n_list} -> {len(lines)} unique lines -> {a.out}')
     return 0
 
 

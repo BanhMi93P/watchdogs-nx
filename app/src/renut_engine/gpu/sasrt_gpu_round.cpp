@@ -10,6 +10,7 @@
 
 #if defined(PLUME_DEKO3D)
 REXCVAR_DECLARE(bool, watchdogs_deko3d_direct_cache_read);
+REXCVAR_DECLARE(bool, watchdogs_deko3d_upload_no_full_barrier);
 REXCVAR_DECLARE(bool, asura_deko3d_vtx_state_dedupe);
 #endif
 
@@ -747,6 +748,8 @@ void ApplyPlume() {
   plume::g_deko3dCounts = banjo::renut_gpu::Latch().counts;  // banjo-nx (2026-11-20): plume's stats bumps
   plume::g_deko3dOptions.directCacheRead =
       REXCVAR_GET(watchdogs_deko3d_direct_cache_read) && ab != 411 && ab != 450;  // watchdogs-nx Wave 9/10
+  plume::g_deko3dOptions.uploadNoFullBarrier =
+      REXCVAR_GET(watchdogs_deko3d_upload_no_full_barrier) && ab != 422 && ab != 450;  // watchdogs-nx Wave 11
   plume::g_deko3dOptions.vtxStateChecked =
       REXCVAR_GET(asura_deko3d_vtx_state_dedupe) && ab != 412;  // asura-nx (off in Wave 10)
   plume::g_deko3dOptions.preciseDepthResolve = On(kPreciseDepth);
@@ -836,7 +839,8 @@ const char *AbName(int target) {
   case 419: return "depth-restore skip clears fast state without generation wipe (watchdogs_renut_fast_skip_no_invalidate)";
   case 420: return "clears bind only cleared attachments (asura_renut_clear_binds_cleared_only)";
   case 421: return "fullscreen resolve hand-over ping-pong (ssasr_handover_pingpong)";
-  case 450: return "Wave 9 pixel-identical GPU & shader batch (410-421, 104)";
+  case 422: return "elide leading full barrier on fresh/drained non-target uploads (watchdogs_deko3d_upload_no_full_barrier)";
+  case 450: return "Wave 9/11 pixel-identical GPU & shader batch (410-422, 104)";
   default: return nullptr;
   }
 }

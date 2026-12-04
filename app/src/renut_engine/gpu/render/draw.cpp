@@ -21468,7 +21468,7 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
         cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(dest->depth_backup->texture.get()),
                                plume::RenderTextureCopyLocation::Subresource(surface->texture.get()),
                                dest->scale.Size(uint32_t(dest_x)), dest->scale.Size(uint32_t(dest_y)), 0, &box);
-        TransitionTextureLocked(dest->depth_backup.get(), plume::RenderTextureLayout::COPY_SOURCE);
+        // CopyDepthBackupLocked already transitions depth_backup to COPY_SOURCE before restoring.
         static uint64_t g_depth_backup_seq = 0;
         if (full_rect) {
           dest->depth_backup_valid_w = dest->width;

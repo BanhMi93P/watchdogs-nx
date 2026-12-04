@@ -1285,7 +1285,8 @@ void PrebuildWorker() {
     // banjo-nx (2026-11-01): a pipeline with the draw's own vertex fetch or patch kind (banjo_gpu_fetch_spec: here the terrain) is
     // built with its own variants, compiled now on this thread (plume::Deko3DSetUrgentVariants); the draws use the generic
     // pipeline meanwhile. Queued in the background, a console run might never get to it (banjo-nx: one variant every 30-40 s).
-    const bool fetch_urgent = FetchSpecialised(job.key);
+    // Now requires job.for_draw: unused list entries must not starve real draw builds.
+    const bool fetch_urgent = job.for_draw && FetchSpecialised(job.key);
     static const bool round_urgent_on = REXCVAR_GET(ssasr_gpu_round_urgent);  // ssasr-nx (2026-11-25)
     const bool round_urgent = !fetch_urgent && round_urgent_on && job.for_draw && RoundSpecialised(job.key);
     const bool urgent = fetch_urgent || round_urgent;
@@ -1816,19 +1817,57 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
       }
     }
     banjo::renut_gpu::CountBoolSpec(banjo::renut_gpu::BoolSpecEvent::kGeneric);
-    PipelineKey generic = key;
-    std::memset(generic.bool_mask, 0, sizeof(generic.bool_mask));
-    std::memset(generic.bool_values, 0, sizeof(generic.bool_values));
-    generic.alpha_func = 0;  // banjo-nx (banjo_deko3d_alpha_spec): the function read at run time
-    std::memset(generic.fetch_types, 0, sizeof(generic.fetch_types));  // banjo-nx (banjo_gpu_fetch_spec)
-    std::memset(generic.fetch_types_hi, 0, sizeof(generic.fetch_types_hi));  // port 419
-    generic.tess_kind = 0;
-    generic.fetch_pad = 0;  // port 44 (sasrt_gpu_plain_fetches)
-    std::memset(generic.sasrt_words, 0, sizeof(generic.sasrt_words));  // sasrt-nx (2026-11-08, the third round)
-    if (const uint32_t kept7 = AsuraGenericKeptWord7())  // asura-nx: keep 990 clamp7e3 & 927 fixed16
-      generic.sasrt_words[7] = key.sasrt_words[7] & kept7;
-    std::memset(generic.bound_fetch_words, 0, sizeof(generic.bound_fetch_words));  // ssasr-nx (2026-11-30)
-    plume::RenderPipeline *pipeline = GetPipelineLocked(generic, inputs);
+    plume::RenderPipeline *pipeline = nullptr;
+#if defined(PLUME_DEKO3D)
+    // Keep one stage's cached specialization if only the other stage missed DKSH cache.
+    if (inputs.vertex_shader && inputs.pixel_shader) {
+      plume::RenderSpecConstant full_spec[400];
+      const uint32_t full_count = BuildSpecConstants(key, inputs, full_spec, false);
+      plume::RenderDevice *dev = State().device.get();
+      const bool vs_cached = plume::Deko3DVariantIsCached(dev, inputs.vertex_shader, full_spec, full_count);
+      const bool ps_cached = plume::Deko3DVariantIsCached(dev, inputs.pixel_shader, full_spec, full_count);
+      if (ps_cached && !vs_cached) {
+        PipelineKey partial = key;
+        std::memset(partial.fetch_types, 0, sizeof(partial.fetch_types));
+        std::memset(partial.fetch_types_hi, 0, sizeof(partial.fetch_types_hi));
+        partial.tess_kind = 0;
+        std::memset(partial.bound_fetch_words, 0, sizeof(partial.bound_fetch_words));
+        partial.sasrt_words[0] = 0;
+        partial.sasrt_words[4] = partial.sasrt_words[5] = partial.sasrt_words[6] = 0;
+        partial.sasrt_words[8] = partial.sasrt_words[9] = partial.sasrt_words[10] = partial.sasrt_words[11] = 0;
+        partial.sasrt_words[7] &= ~0xFCu;
+        partial.sasrt_words[35] &= ~1u;
+        if (std::memcmp(&partial, &key, sizeof(key)) != 0 && PipelineVariantsCached(partial, inputs))
+          pipeline = GetPipelineLocked(partial, inputs);
+      } else if (vs_cached && !ps_cached) {
+        PipelineKey partial = key;
+        partial.alpha_func = 0;
+        partial.fetch_pad = 0;
+        partial.sasrt_words[1] = partial.sasrt_words[2] = partial.sasrt_words[3] = 0;
+        for (uint32_t i = 12; i < 35; ++i)
+          partial.sasrt_words[i] = 0;
+        partial.sasrt_words[7] &= (0xFCu | AsuraGenericKeptWord7());
+        partial.sasrt_words[35] &= 3u;
+        if (std::memcmp(&partial, &key, sizeof(key)) != 0 && PipelineVariantsCached(partial, inputs))
+          pipeline = GetPipelineLocked(partial, inputs);
+      }
+    }
+#endif
+    if (!pipeline) {
+      PipelineKey generic = key;
+      std::memset(generic.bool_mask, 0, sizeof(generic.bool_mask));
+      std::memset(generic.bool_values, 0, sizeof(generic.bool_values));
+      generic.alpha_func = 0;  // banjo-nx (banjo_deko3d_alpha_spec): the function read at run time
+      std::memset(generic.fetch_types, 0, sizeof(generic.fetch_types));  // banjo-nx (banjo_gpu_fetch_spec)
+      std::memset(generic.fetch_types_hi, 0, sizeof(generic.fetch_types_hi));  // port 419
+      generic.tess_kind = 0;
+      generic.fetch_pad = 0;  // port 44 (sasrt_gpu_plain_fetches)
+      std::memset(generic.sasrt_words, 0, sizeof(generic.sasrt_words));  // sasrt-nx (2026-11-08, the third round)
+      if (const uint32_t kept7 = AsuraGenericKeptWord7())  // asura-nx: keep 990 clamp7e3 & 927 fixed16
+        generic.sasrt_words[7] = key.sasrt_words[7] & kept7;
+      std::memset(generic.bound_fetch_words, 0, sizeof(generic.bound_fetch_words));  // ssasr-nx (2026-11-30)
+      pipeline = GetPipelineLocked(generic, inputs);
+    }
     if (state == SpecState::Pending) {
       SpecPending &p = g_spec_pending[hash];
       p.key = key;

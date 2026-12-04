@@ -181,6 +181,8 @@ namespace plume {
         // sasrt-nx (2026-11-08, Deko3DOptions::trackedTargetWait): the fragment-wait epoch (g_deko3dWaitEpoch) of its last
         // sampling bind, copy, resolve or decompression; 0: never.
         mutable uint64_t usedWaitEpoch = 0;
+        // watchdogs-nx Wave 11: last g_deko3dFullEpoch when sampled/written/copied (0: fresh).
+        mutable uint64_t usedFullEpoch = 0;
         // sasrt-nx (2026-11-08, Deko3DOptions::trackedReadWait): the fragment-wait epoch of its last write (bound as a target,
         // cleared, copied or resolved into, decompressed); 0: never.
         mutable uint64_t writtenWaitEpoch = 0;
@@ -713,6 +715,7 @@ namespace plume {
         // somewhere; why is not known (blur-nx's guess: copies that depend on one another, or on GPU writes since the
         // last Full barrier, are not ordered without the barrier).
         bool copyRunFenced = false;
+        uint64_t listStartFullEpoch = 0;  // watchdogs-nx Wave 11: g_deko3dFullEpoch at begin()
         uint32_t sampleMaskSet = 0xFFFFFFFFu;  // port 166: the mask last recorded (none yet in this list)
         uint8_t srgbSet = 0xFFu;  // dmc_devil-nx (Deko3DOptions::srgbRegisterKept): 0x56E as last written; 0xFF: unknown
         void flushBarriers() {
@@ -1146,6 +1149,7 @@ namespace plume {
     // sasrt-nx (2026-11-08, Deko3DOptions::trackedImageInvalidate): the texture-cache drop epoch (plume_deko3d_commands.cpp).
     extern std::atomic<uint64_t> g_deko3dTexDropEpoch;
     extern std::atomic<uint64_t> g_deko3dWaitEpoch;  // sasrt-nx (2026-11-08, Deko3DOptions::trackedTargetWait)
+    extern std::atomic<uint64_t> g_deko3dFullEpoch;  // watchdogs-nx Wave 11: DkBarrier_Full epochs + 1
     // sasrt-nx (2026-11-08, the second GPU round): a wait for the 3D engine (merged with the pending barrier like any
     // other) that drops only the caches its reader reads through: DkInvalidateFlags_Image (the texture cache, which the
     // vertex fetch is given), Deko3DGlobalDataInvalidate (storage-buffer loads). countsAsBufferWait: it drops the global-
@@ -1597,6 +1601,9 @@ namespace plume {
         // which deko3d never writes) written at a framebuffer bind only when the list's last value differs (unknown at
         // the list's begin). The same register. Off: at every bind, as before.
         bool srgbRegisterKept = false;
+        // watchdogs-nx Wave 11 (watchdogs_deko3d_upload_no_full_barrier): elide leading DkBarrier_Full before
+        // COPY_DEST on non-target textures that are fresh or already drained since last usedFullEpoch.
+        bool uploadNoFullBarrier = false;
     };
     // sasrt-nx (2026-11-08, Deko3DOptions::dataOnlyInvalidate): plume's own invalidate bit, above deko3d's flags.
     constexpr uint32_t Deko3DDataInvalidate = 1u << 30;

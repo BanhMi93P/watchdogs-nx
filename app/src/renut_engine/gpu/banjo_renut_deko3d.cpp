@@ -102,6 +102,11 @@ REXCVAR_DEFINE_BOOL(watchdogs_deko3d_direct_cache_read, true, "WatchDogs/GPU",
                     "deko3d: read cached shader variants synchronously via g_cacheLookup instead of queueing behind "
                     "background uam compiles (A/B 411, batch 450). false: queue cached reads asynchronously")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// watchdogs-nx Wave 11 (A/B 422): skip leading DkBarrier_Full before COPY_DEST on fresh or already-drained non-target textures.
+REXCVAR_DEFINE_BOOL(watchdogs_deko3d_upload_no_full_barrier, true, "WatchDogs/GPU",
+                    "deko3d: elide leading DkBarrier_Full before COPY_DEST on fresh or already-drained non-target "
+                    "textures (Wave 11, A/B 422). false: always emit full barrier before upload")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 161 (from fnxf_xiii, its note of 2026-11-05): see DiagLogWriter.
 REXCVAR_DEFINE_BOOL(banjo_deko3d_log_writer, true, "Banjo/Enhancements",
                     "deko3d.log's progress lines (memory blocks, compile threads, swapchain) written and flushed by a "
@@ -433,7 +438,8 @@ bool RecordMagicOk(uint32_t magic, uint32_t size) {
 }
 
 struct DkshCache {
-  std::mutex mutex;
+  std::mutex mutex;     // Protects in-memory index, end, read_only, counters, unsynced
+  std::mutex io_mutex;  // Serializes SD file seek/read/write/flush/fsync without blocking index lookups
   FILE *file = nullptr;
   std::unordered_map<uint64_t, std::pair<long, uint32_t>> index;  // key -> offset of the DKSH (or its frame), size
   long end = 0;  // the end of the last whole record: where the next one is written
@@ -441,9 +447,11 @@ struct DkshCache {
   bool read_only = false;  // a write failed: no more records
   uint64_t added = 0, hits = 0, misses = 0;
   uint64_t unpacked = 0, unpacked_bytes = 0, unpack_ns = 0;  // version 2: frames unpacked, their DKSH bytes, the time
+  uint32_t unsynced = 0;
+  std::chrono::steady_clock::time_point last_sync{};
   ZSTD_DDict *dict = nullptr;
   ZSTD_DCtx *dctx = nullptr;
-  std::vector<uint8_t> frame;  // a frame read from the card (the lookup's, under the lock)
+  std::vector<uint8_t> frame;  // a frame read from the card (under io_mutex)
   std::string path;
 };
 DkshCache g_cache;
@@ -993,6 +1001,7 @@ void InstallShaderCache() {
   options.fastFirstCompile = Deko3DFastFirstCompileOn();  // port 56 (mk9-nx)
   options.asyncCacheReads = Deko3DAsyncCacheReadsOn();     // 2026-10-23
   options.directCacheRead = REXCVAR_GET(watchdogs_deko3d_direct_cache_read);  // watchdogs-nx Wave 9 (A/B 411)
+  options.uploadNoFullBarrier = REXCVAR_GET(watchdogs_deko3d_upload_no_full_barrier);  // watchdogs-nx Wave 11 (A/B 422)
   options.vtxSlotBound = REXCVAR_GET(asura_deko3d_vtx_slot_bound);  // asura-nx
   options.userClipEnable = Deko3DUserClipEnable();  // renut-ultimate, from rr6-nx (2026-11-05)
   options.depthResolve = Deko3DDepthResolveOn();  // sasrt-nx (2026-10-21)
@@ -1025,20 +1034,20 @@ void InstallShaderCache() {
   plume::SetDeko3DShaderCache(
       [](uint64_t key, std::vector<uint8_t> &dksh) {
         DkshCache &c = g_cache;
-        if (DkshUnlockedReadsOn()) {  // port 473: the lock only to find the record
-          long offset = 0;
-          const ZSTD_DDict *dict = nullptr;
-          {
-            std::lock_guard<std::mutex> lock(c.mutex);
-            auto it = c.index.find(key);
-            if (it == c.index.end() || !c.file) {
-              c.misses++;
-              return false;
-            }
-            offset = it->second.first;
-            dksh.resize(it->second.second);
-            dict = c.dict;
+        long offset = 0;
+        const ZSTD_DDict *dict = nullptr;
+        {
+          std::lock_guard<std::mutex> lock(c.mutex);
+          auto it = c.index.find(key);
+          if (it == c.index.end() || !c.file) {
+            c.misses++;
+            return false;
           }
+          offset = it->second.first;
+          dksh.resize(it->second.second);
+          dict = c.dict;
+        }
+        if (DkshUnlockedReadsOn()) {  // port 473: the lock only to find the record
           uint64_t unpacked_bytes = 0, unpack_ns = 0;
           if (ReadDkshUnlocked(c.path, offset, dict, dksh, &unpacked_bytes, &unpack_ns)) {
             const uint64_t n = g_dksh_unlocked_reads.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1057,66 +1066,89 @@ void InstallShaderCache() {
           g_dksh_locked_reads.fetch_add(1, std::memory_order_relaxed);
           // As before, below: a handle refused, or the record's bytes wrong (it is dropped there).
         }
-        std::lock_guard<std::mutex> lock(c.mutex);
-        auto it = c.index.find(key);
-        if (it == c.index.end() || !c.file) {
-          c.misses++;
-          return false;
-        }
-        dksh.resize(it->second.second);
-        uint32_t magic = 0;
-        if (std::fseek(c.file, it->second.first, SEEK_SET) != 0 ||
-            std::fread(dksh.data(), 1, dksh.size(), c.file) != dksh.size() ||
-            (std::memcpy(&magic, dksh.data(), sizeof(magic)), magic != kDkshMagic && magic != kZstdMagic)) {
-          c.misses++;
-          c.index.erase(it);
-          return false;
-        }
-        if (magic == kZstdMagic) {  // ssasr-nx (2026-12-02): a version 2 record's frame, unpacked with the dictionary
-          const auto t0 = std::chrono::steady_clock::now();
-          uint64_t unpacked_bytes = 0;
-          if (!DecompressZstdDksh(c.dctx, c.dict, c.frame, dksh, unpacked_bytes)) {
-            REXLOG_WARN("[deko3d] DKSH cache {}: record {:016X} did not unpack; compiled again", c.path, key);
-            c.misses++;
-            c.index.erase(it);
-            return false;
+        uint64_t unpacked_bytes = 0, unpack_ns = 0;
+        bool bad_read = false, bad_unpack = false;
+        {
+          std::lock_guard<std::mutex> io_lock(c.io_mutex);
+          uint32_t magic = 0;
+          if (!c.file || std::fseek(c.file, offset, SEEK_SET) != 0 ||
+              std::fread(dksh.data(), 1, dksh.size(), c.file) != dksh.size() ||
+              (std::memcpy(&magic, dksh.data(), sizeof(magic)), magic != kDkshMagic && magic != kZstdMagic)) {
+            bad_read = true;
+          } else if (magic == kZstdMagic) {  // ssasr-nx (2026-12-02): a version 2 record's frame
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!DecompressZstdDksh(c.dctx, c.dict, c.frame, dksh, unpacked_bytes)) {
+              bad_unpack = true;
+            } else {
+              unpack_ns = uint64_t(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            }
           }
+        }
+        std::lock_guard<std::mutex> lock(c.mutex);
+        if (bad_read || bad_unpack) {
+          if (bad_unpack)
+            REXLOG_WARN("[deko3d] DKSH cache {}: record {:016X} did not unpack; compiled again", c.path, key);
+          c.misses++;
+          c.index.erase(key);
+          return false;
+        }
+        if (unpacked_bytes) {
           c.unpacked++;
           c.unpacked_bytes += unpacked_bytes;
-          c.unpack_ns += uint64_t(
-              std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+          c.unpack_ns += unpack_ns;
         }
         c.hits++;
         return true;
       },
       [](uint64_t key, const std::vector<uint8_t> &dksh) {
         DkshCache &c = g_cache;
-        std::lock_guard<std::mutex> lock(c.mutex);
-        if (!c.file || c.read_only || c.index.count(key) || dksh.size() < 64)
+        if (dksh.size() < 64)
           return;
-        // One write of the whole record at the end of the last whole one, then flushed: a record cut short (the game
-        // closed while writing) is the last one, and the next start drops it (LoadCache).
+        {
+          std::lock_guard<std::mutex> lock(c.mutex);
+          if (!c.file || c.read_only || c.index.count(key))
+            return;
+        }
         const uint32_t size = uint32_t(dksh.size());
         std::vector<uint8_t> record(12 + dksh.size());
         std::memcpy(record.data(), &key, sizeof(key));
         std::memcpy(record.data() + 8, &size, sizeof(size));
         std::memcpy(record.data() + 12, dksh.data(), dksh.size());
-        if (std::fseek(c.file, c.end, SEEK_SET) == 0 &&
-            std::fwrite(record.data(), 1, record.size(), c.file) == record.size() && std::fflush(c.file) == 0) {
-          c.index[key] = {c.end + 12, size};
-          c.end += long(record.size());
-          c.added++;
-          // banjo-nx (2026-10-20, Peggle 2's report): fflush only hands the record to the file system service, which
-          // may keep it buffered; a process closed with HOME (or stopped in the emulator) lost the last records and
-          // compiled them again at every start. fsync writes it to the card (libnx: fsFileFlush), once per compile.
+        std::lock_guard<std::mutex> io_lock(c.io_mutex);
+        long write_at = 0;
+        {
+          std::lock_guard<std::mutex> lock(c.mutex);
+          if (!c.file || c.read_only || c.index.count(key))
+            return;
+          write_at = c.end;
+        }
+        const bool wrote = std::fseek(c.file, write_at, SEEK_SET) == 0 &&
+                           std::fwrite(record.data(), 1, record.size(), c.file) == record.size() &&
+                           std::fflush(c.file) == 0;
+        bool do_sync = false;
+        {
+          std::lock_guard<std::mutex> lock(c.mutex);
+          if (wrote) {
+            c.index[key] = {write_at + 12, size};
+            c.end = write_at + long(record.size());
+            c.added++;
+            c.unsynced++;
+            const auto now = std::chrono::steady_clock::now();
+            if (c.last_sync.time_since_epoch().count() == 0)
+              c.last_sync = now;
+            if (c.unsynced >= 16 || (now - c.last_sync) >= std::chrono::seconds(3)) {
+              c.unsynced = 0;
+              c.last_sync = now;
+              do_sync = true;
+            }
+          } else {
+            REXLOG_WARN("[deko3d] DKSH cache {}: a record could not be written; no more are", c.path);
+            c.read_only = true;
+          }
+        }
+        if (do_sync)
           fsync(fileno(c.file));
-        }
-        else {
-          // The SD card full or failing: the records so far keep being read; no more are written (a part of this
-          // one may be in the file, after c.end, and the next start drops it).
-          REXLOG_WARN("[deko3d] DKSH cache {}: a record could not be written; no more are", c.path);
-          c.read_only = true;
-        }
       });
 }
 
@@ -1335,10 +1367,13 @@ bool BoolSpecMask(uint64_t hash, uint32_t mask[8]) {
 }
 
 void SaveShaderCache() {
+  std::lock_guard<std::mutex> io_lock(g_cache.io_mutex);
   std::lock_guard<std::mutex> lock(g_cache.mutex);
   if (g_cache.file) {
     std::fflush(g_cache.file);
     fsync(fileno(g_cache.file));  // banjo-nx (2026-10-20): to the card, not only to the file system service
+    g_cache.unsynced = 0;
+    g_cache.last_sync = std::chrono::steady_clock::now();
   }
 }
 

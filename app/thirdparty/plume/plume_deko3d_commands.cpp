@@ -230,6 +230,7 @@ namespace plume {
         pendingBarrierMode = DkBarrier_None;
         pendingBarrierInvalidate = 0;
         copyRunFenced = false;  // port 161
+        listStartFullEpoch = g_deko3dFullEpoch.load(std::memory_order_relaxed);  // watchdogs-nx Wave 11
         sampleMaskSet = 0xFFFFFFFFu;  // port 166
         srgbSet = 0xFFu;  // dmc_devil-nx (Deko3DOptions::srgbRegisterKept): unknown in a new list
         memoryUsed = 0;
@@ -460,14 +461,36 @@ namespace plume {
         }
         if (bufferBarriersCount)
             ++bufferWaits;  // sasrt-nx (2026-11-08, Deko3DBufferWaits)
+        // watchdogs-nx Wave 11: non-target textures fresh or already drained since last usedFullEpoch need no
+        // leading DkBarrier_Full before COPY_DEST (SHADER_READ after the copy still barriers + invalidates).
+        if (Deko3DGetOptions().uploadNoFullBarrier &&
+            bufferBarriersCount == 0 && textureBarriersCount > 0 &&
+            !(stages & RenderBarrierStage::COMPUTE)) {
+            const uint64_t fullNow = g_deko3dFullEpoch.load(std::memory_order_relaxed);
+            const bool listHasFull = fullNow > listStartFullEpoch;
+            bool allSafeUpload = true;
+            for (uint32_t i = 0; i < textureBarriersCount && allSafeUpload; i++) {
+                const Deko3DTexture *t = static_cast<const Deko3DTexture *>(textureBarriers[i].texture);
+                const bool isTarget = t && (t->desc.flags & (RenderTextureFlag::RENDER_TARGET | RenderTextureFlag::DEPTH_TARGET));
+                const bool freshOrDrained = t && (t->usedFullEpoch == 0 || (listHasFull && t->usedFullEpoch != fullNow));
+                allSafeUpload = (textureBarriers[i].layout == RenderTextureLayout::COPY_DEST) &&
+                                t && !isTarget && freshOrDrained;
+            }
+            if (allSafeUpload)
+                return;
+        }
         // sasrt-nx (2026-11-08, Deko3DOptions::trackedTargetWait): copies, resolves and decompressions use their textures:
         // marked for the wait epoch (the next move into a target layout waits for them).
         {  // sasrt-nx (2026-11-08): kept whatever the options
             const uint64_t now = g_deko3dWaitEpoch.load(std::memory_order_relaxed);
+            const uint64_t fullNow = g_deko3dFullEpoch.load(std::memory_order_relaxed);
             for (uint32_t i = 0; i < textureBarriersCount; i++) {
                 const RenderTextureLayout l = textureBarriers[i].layout;
-                if (l != RenderTextureLayout::COLOR_WRITE && l != RenderTextureLayout::DEPTH_WRITE && textureBarriers[i].texture)
-                    static_cast<const Deko3DTexture *>(textureBarriers[i].texture)->usedWaitEpoch = now;
+                if (l != RenderTextureLayout::COLOR_WRITE && l != RenderTextureLayout::DEPTH_WRITE && textureBarriers[i].texture) {
+                    const Deko3DTexture *t = static_cast<const Deko3DTexture *>(textureBarriers[i].texture);
+                    t->usedWaitEpoch = now;
+                    t->usedFullEpoch = fullNow;
+                }
             }
         }
         // sasrt-nx (2026-11-08, Deko3DOptions::trackedTargetWait; the third GPU round): only moves into target layouts, and
@@ -654,6 +677,8 @@ namespace plume {
                 g_deko3dTexDropEpoch.store(g_deko3dTexDropEpoch.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             if (wait)
                 g_deko3dWaitEpoch.store(g_deko3dWaitEpoch.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            if (mode == DkBarrier_Full)
+                g_deko3dFullEpoch.store(g_deko3dFullEpoch.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             if (drop || wait)
                 markBoundSampled();
             // sasrt-nx (2026-11-08, Deko3DOptions::trackedReadWait): the bound targets are written in the new epoch too.
@@ -778,6 +803,7 @@ namespace plume {
     std::atomic<uint64_t> g_deko3dTexDropEpoch{1};
     // sasrt-nx (2026-11-08, Deko3DOptions::trackedTargetWait): the fragment waits (or stronger) recorded so far, + 1.
     std::atomic<uint64_t> g_deko3dWaitEpoch{1};
+    std::atomic<uint64_t> g_deko3dFullEpoch{1};
 
     void Deko3DCommandList::markSampled(uint32_t id) {
         const Deko3DDescriptorSet *set = boundImageSetObj;
@@ -785,9 +811,11 @@ namespace plume {
             if (const Deko3DTexture *t = set->imageTextures[id]) {
                 t->sampledEpoch = g_deko3dTexDropEpoch.load(std::memory_order_relaxed);
                 t->usedWaitEpoch = g_deko3dWaitEpoch.load(std::memory_order_relaxed);
+                t->usedFullEpoch = g_deko3dFullEpoch.load(std::memory_order_relaxed);
                 if (const Deko3DTexture *of = t->aliasOf) {  // ssasr-nx (2026-11-28, Deko3DRowAlias): its memory's own
                     of->sampledEpoch = t->sampledEpoch;
                     of->usedWaitEpoch = t->usedWaitEpoch;
+                    of->usedFullEpoch = t->usedFullEpoch;
                 }
             }
         }
@@ -797,12 +825,17 @@ namespace plume {
         if (!framebuffer)
             return;
         const uint64_t now = g_deko3dWaitEpoch.load(std::memory_order_relaxed);
+        const uint64_t fullNow = g_deko3dFullEpoch.load(std::memory_order_relaxed);
         for (uint32_t i = 0; i < framebuffer->colorCount; i++) {
-            if (const Deko3DTexture *t = framebuffer->colorTextures[i])
+            if (const Deko3DTexture *t = framebuffer->colorTextures[i]) {
                 t->writtenWaitEpoch = now;
+                t->usedFullEpoch = fullNow;
+            }
         }
-        if (framebuffer->hasDepth && framebuffer->depthTexture)
+        if (framebuffer->hasDepth && framebuffer->depthTexture) {
             framebuffer->depthTexture->writtenWaitEpoch = now;
+            framebuffer->depthTexture->usedFullEpoch = fullNow;
+        }
     }
 
     void Deko3DCommandList::markBoundSampled() {
@@ -1817,6 +1850,7 @@ namespace plume {
     static inline void markUsed(const RenderTexture *texture) {
         if (const Deko3DTexture *t = static_cast<const Deko3DTexture *>(texture)) {
             t->usedWaitEpoch = g_deko3dWaitEpoch.load(std::memory_order_relaxed);
+            t->usedFullEpoch = g_deko3dFullEpoch.load(std::memory_order_relaxed);
             t->writtenWaitEpoch = t->usedWaitEpoch;  // sasrt-nx (2026-11-08, trackedReadWait): a write, or so taken
             t->sampledEpoch = g_deko3dTexDropEpoch.load(std::memory_order_relaxed);
         }
