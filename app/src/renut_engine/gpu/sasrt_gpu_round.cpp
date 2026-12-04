@@ -711,7 +711,6 @@ void RefreshEffective() {
     // sasrt-nx (2026-11-22, the base port of the render-thread rounds 2-4): each item's own target (AbTargetOf), and
     // 241-243 for each round's items at once. kAbRtGroup (port 54's round) stays that round's two items alone.
     const bool on = g_latched.on[i] && ab != AbTargetOf(i) &&
-                    !(ab == 450 && i == kLazyDepth) &&
                     !(ab == kAbRtGroup && i >= kRtRestoreCandidates && i < kRt2First) &&
                     !(ab == kAbRt2Group && i >= kRt2First && i < kRt3First) &&
                     !(ab == kAbRt3Group && i >= kRt3First && i < kRt4First) && !(ab == kAbRt4Group && i >= kRt4First);
@@ -747,9 +746,9 @@ void ApplyPlume() {
   }
   plume::g_deko3dCounts = banjo::renut_gpu::Latch().counts;  // banjo-nx (2026-11-20): plume's stats bumps
   plume::g_deko3dOptions.directCacheRead =
-      REXCVAR_GET(watchdogs_deko3d_direct_cache_read) && ab != 411 && ab != 450;  // watchdogs-nx Wave 9
+      REXCVAR_GET(watchdogs_deko3d_direct_cache_read) && ab != 411 && ab != 450;  // watchdogs-nx Wave 9/10
   plume::g_deko3dOptions.vtxStateChecked =
-      REXCVAR_GET(asura_deko3d_vtx_state_dedupe) && ab != 412 && ab != 450;  // watchdogs-nx Wave 9 (asura-nx)
+      REXCVAR_GET(asura_deko3d_vtx_state_dedupe) && ab != 412;  // asura-nx (off in Wave 10)
   plume::g_deko3dOptions.preciseDepthResolve = On(kPreciseDepth);
   plume::g_deko3dOptions.decompressMerge = On(kDecompressMerge);
   plume::g_deko3dOptions.readbackMerge = On(kReadbackMerge);

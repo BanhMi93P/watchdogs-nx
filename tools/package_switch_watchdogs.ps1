@@ -22,8 +22,8 @@ $nro      = Join-Path $bdir 'renut.nro'
 $elf      = Join-Path $bdir 'renut'
 $map      = Join-Path $bdir 'renut.map'
 $glslBin  = Join-Path $root 'app\out\renut_switch_release\sd\deko3d_glsl.bin'
-$dkshBin  = Join-Path $root 'out\deko3d_shaders\deko3d_shaders_f13708735.bin'
-$dkshIdx  = Join-Path $root 'out\deko3d_shaders\deko3d_shaders_f13708735.bin.idx'
+$dkshBin  = Join-Path $root 'out\deko3d_shaders\deko3d_shaders.bin'
+$dkshIdx  = Join-Path $root 'out\deko3d_shaders\deko3d_shaders.bin.idx'
 $tomlSrc  = Join-Path $root 'app\watchdogs_switch.toml'
 
 foreach ($f in @($nro, $elf, $map, $glslBin, $dkshBin, $dkshIdx, $tomlSrc)) {
@@ -40,9 +40,9 @@ Copy-Item $nro     (Join-Path $sdDir 'watchdogs_nx.nro') -Force
 Copy-Item $tomlSrc (Join-Path $sdDir 'watchdogs_nx.toml') -Force
 Copy-Item $tomlSrc (Join-Path $sdDir 'renut_play.toml') -Force
 Copy-Item $glslBin (Join-Path $sdDir 'deko3d_glsl.bin') -Force
-Remove-Item (Join-Path $sdDir 'deko3d_shaders.bin'), (Join-Path $sdDir 'deko3d_shaders.bin.idx') -ErrorAction SilentlyContinue
-Copy-Item $dkshBin (Join-Path $sdDir 'deko3d_shaders_f13708735.bin') -Force
-Copy-Item $dkshIdx (Join-Path $sdDir 'deko3d_shaders_f13708735.bin.idx') -Force
+Remove-Item (Join-Path $sdDir 'deko3d_shaders_f13708735.bin'), (Join-Path $sdDir 'deko3d_shaders_f13708735.bin.idx') -ErrorAction SilentlyContinue
+Copy-Item $dkshBin (Join-Path $sdDir 'deko3d_shaders.bin') -Force
+Copy-Item $dkshIdx (Join-Path $sdDir 'deko3d_shaders.bin.idx') -Force
 Copy-Item $elf     (Join-Path $symDir 'watchdogs_nx.elf') -Force
 Copy-Item $map     (Join-Path $symDir 'watchdogs_nx.map') -Force
 
@@ -72,8 +72,8 @@ Watch Dogs (Title Update 1, 555308B7) - Nintendo Switch (`deko3d`) SD Card Guide
 2. Cac file da co san trong `watchdogs-nx/` (khong chua du lieu game co ban quyen Xbox 360):
    - `watchdogs_nx.nro`        (Switch homebrew NRO, TU1, backend native `deko3d`, Author: Banh Mi)
    - `deko3d_glsl.bin`         (Goi GLSL shader da dich tu Xbox 360 Xenos)
-   - `deko3d_shaders_f13708735.bin`      (Bo nho dem DKSH Maxwell UAM_BANJO_FLAGS=13708735 cho deko3d)
-   - `deko3d_shaders_f13708735.bin.idx`  (Chi muc `BDKI` khop voi `deko3d_shaders_f13708735.bin` giup load nhanh)
+   - `deko3d_shaders.bin`      (Bo nho dem DKSH Maxwell UAM_BANJO_FLAGS=1471 cho deko3d)
+   - `deko3d_shaders.bin.idx`  (Chi muc `BDKI` khop voi `deko3d_shaders.bin` giup load nhanh)
    - `watchdogs_nx.toml`       (Cau hinh mac dinh: 720p, VSync OFF, SMAA OFF, logging OFF)
    - `renut_play.toml`         (Ban sao cau hinh choi game sach giong `watchdogs_nx.toml`)
    - `renut_ab.toml`           (Cau hinh chan doan: bat log, FPS, Profiler - chi chep de len `watchdogs_nx.toml` khi can debug)
@@ -113,8 +113,8 @@ $zipPath = Join-Path $OutRoot 'watchdogs-nx-v1.0.0.zip'
 $artifacts = @(
     (Join-Path $sdDir 'watchdogs_nx.nro'),
     (Join-Path $sdDir 'deko3d_glsl.bin'),
-    (Join-Path $sdDir 'deko3d_shaders_f13708735.bin'),
-    (Join-Path $sdDir 'deko3d_shaders_f13708735.bin.idx')
+    (Join-Path $sdDir 'deko3d_shaders.bin'),
+    (Join-Path $sdDir 'deko3d_shaders.bin.idx')
 )
 if ($Zip) {
     Write-Host "Creating SD release zip: $zipPath (excluding symbols/, log/, logs/)..."

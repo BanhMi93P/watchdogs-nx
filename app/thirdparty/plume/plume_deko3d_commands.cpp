@@ -432,7 +432,7 @@ namespace plume {
                 const Deko3DTexture *t = static_cast<const Deko3DTexture *>(textureBarriers[i].texture);
                 if (!t || &t->image != framebuffer->depth.pImage)
                     continue;
-                if (depthDirty &&
+                if ((depthDirty || t->depthUnresolved) &&
                     (l == RenderTextureLayout::SHADER_READ || l == RenderTextureLayout::DEPTH_READ ||
                      l == RenderTextureLayout::GENERAL || l == RenderTextureLayout::COPY_SOURCE ||
                      l == RenderTextureLayout::RESOLVE_SOURCE))
