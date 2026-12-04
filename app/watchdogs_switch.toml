@@ -30,7 +30,7 @@ asura_input_menu_combo_whole_hidden = true
 # Active porting/profiling diagnostics (FPS + background logs ON; toggle overlay with PLUS+MINUS; L3+R3 = frame capture)
 banjo_show_fps = true
 banjo_show_profiler = false
-banjo_renut_diag_gpu_shaders = true
+banjo_renut_diag_gpu_shaders = false
 sasrt_deko3d_diag_barriers = false
 log_level = "info"
 log_file_writer = true
@@ -48,7 +48,12 @@ banjo_system_core = 1
 banjo_system_core_xma = true
 system_core_duty_cap_pct = 0
 sasrt_compile_threads_core = 2
-banjo_deko3d_background_compile_share = 15
+banjo_prewarm_threads = 2
+banjo_deko3d_background_compile_share = 50
+banjo_deko3d_uam_pressure = true
+dmc_deko3d_uam_shared_barrier = true
+dmc_deko3d_uam_uniform_phi = true
+dmc_deko3d_uam_rescue_40 = true
 switch_thread_priorities = "Main XThread=0x38"
 audio_xma_kick_wake_idle_only = true
 audio_xma_kick_without_lock = true
@@ -76,6 +81,13 @@ sasrt_gpu_tiled_cache = false
 watchdogs_renut_depth_backup_copy = true
 gears_fused_fp10_resolve = true
 banjo_renut_all_surface_headers = true
+watchdogs_renut_spec_cached_sync = true
+watchdogs_deko3d_direct_cache_read = true
+asura_deko3d_vtx_state_dedupe = true
+asura_renut_clear_binds_cleared_only = true
+ssasr_handover_pingpong = true
+sasrt_gpu_lazy_depth_resolve = true
+watchdogs_gpu_wave9_shaders = true
 
 [input_p1]
 a = ""

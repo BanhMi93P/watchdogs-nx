@@ -34,10 +34,15 @@ asura_input_menu_combo_whole_hidden = true
 
 # Threading, XMA audio, kernel locks & background shader compile tuning
 sasrt_compile_threads_core = 2
+banjo_prewarm_threads = 2
 ssasr_gpu_round_urgent = true
 banjo_deko3d_async_variants = true
 banjo_deko3d_fast_first_compile = true
-banjo_deko3d_background_compile_share = 15
+banjo_deko3d_background_compile_share = 50
+banjo_deko3d_uam_pressure = true
+dmc_deko3d_uam_shared_barrier = true
+dmc_deko3d_uam_uniform_phi = true
+dmc_deko3d_uam_rescue_40 = true
 banjo_system_core = 1
 banjo_system_core_xma = true
 system_core_duty_cap_pct = 0
@@ -114,3 +119,12 @@ gears_fused_fp10_resolve = true
 dmc_renut_view_sync_write_seq = true
 watchdogs_renut_fmt8_alias = true
 banjo_renut_all_surface_headers = true
+
+# Wave 9 pixel-identical GPU & shader optimizations (UAM_BANJO_FLAGS = 13708735, A/B 450)
+watchdogs_renut_spec_cached_sync = true
+watchdogs_deko3d_direct_cache_read = true
+asura_deko3d_vtx_state_dedupe = true
+asura_renut_clear_binds_cleared_only = true
+ssasr_handover_pingpong = true
+sasrt_gpu_lazy_depth_resolve = true
+watchdogs_gpu_wave9_shaders = true

@@ -3121,6 +3121,14 @@ namespace plume {
         return ok;
     }
 
+    bool Deko3DVariantIsCached(RenderDevice *device, const RenderShader *shader,
+                               const RenderSpecConstant *specConstants, uint32_t specConstantsCount) {
+        auto *d = static_cast<Deko3DDevice *>(device);
+        if (!d || !shader)
+            return false;
+        return d->isVariantCached(static_cast<const Deko3DShader *>(shader), specConstants, specConstantsCount);
+    }
+
     bool Deko3DShaderReadsFragCoord(const RenderShader *shader) {
         return shader == nullptr || static_cast<const Deko3DShader *>(shader)->usage.readsFragCoord;
     }
@@ -3369,6 +3377,64 @@ namespace plume {
              stage, sourceSize, glsl.size(), fnv1a64(glsl.data(), glsl.size()), list.c_str());
     }
 
+    static uint64_t computeSpecKeyAndDefines(const Deko3DShaderImpl *shader, const RenderSpecConstant *specConstants,
+                                             uint32_t specConstantsCount, std::string *definesOut) {
+        uint64_t specKey = 0xcbf29ce484222325ull;
+        for (const SpecDefault &d : shader->specDefaults) {
+            for (uint32_t i = 0; i < specConstantsCount; i++) {
+                if (specConstants[i].index == d.id && specConstants[i].value != d.value) {
+                    if (definesOut) {
+                        char line[64];
+                        snprintf(line, sizeof(line), "#define SPIRV_CROSS_CONSTANT_ID_%u %uu\n", d.id, specConstants[i].value);
+                        *definesOut += line;
+                    }
+                    specKey = mixHash(specKey, &d.id, sizeof(d.id));
+                    specKey = mixHash(specKey, &specConstants[i].value, sizeof(uint32_t));
+                    break;
+                }
+            }
+        }
+        return specKey;
+    }
+
+    bool Deko3DDevice::isVariantCached(const Deko3DShader *base, const RenderSpecConstant *specConstants,
+                                       uint32_t specConstantsCount) {
+        auto *shader = const_cast<Deko3DShaderImpl *>(static_cast<const Deko3DShaderImpl *>(base));
+        if (!shader)
+            return false;
+        std::string defines;
+        const uint64_t specKey = computeSpecKeyAndDefines(shader, specConstants, specConstantsCount, &defines);
+        {
+            std::lock_guard<std::mutex> lock(shader->mutex);
+            auto it = shader->known.find(specKey);
+            if (it != shader->known.end())
+                return it->second != nullptr;
+        }
+        const std::shared_ptr<const std::string> glslText = shader->glsl->text();
+        if (!glslText)
+            return false;
+        const std::string &glsl = *glslText;
+        const size_t nl = glsl.find('\n');
+        uint64_t key = 0;
+        if (defines.empty() || nl == std::string::npos) {
+            key = fnv1a64(glsl.data(), glsl.size());
+        }
+        else {
+            std::string source;
+            source.reserve(glsl.size() + defines.size());
+            source.append(glsl, 0, nl + 1);
+            source += defines;
+            source.append(glsl, nl + 1, std::string::npos);
+            key = fnv1a64(source.data(), source.size());
+        }
+        {
+            std::lock_guard<std::mutex> lock(variantMutex);
+            if (variants.find(key) != variants.end())
+                return true;
+        }
+        return g_cacheContains && g_cacheContains(key);
+    }
+
     const DkShader *Deko3DDevice::loadVariant(const Deko3DShader *base, const RenderSpecConstant *specConstants, uint32_t specConstantsCount,
                                               Deko3DVariantRequest *pending, bool noCompile) {
         if (pending)
@@ -3377,19 +3443,7 @@ namespace plume {
         Deko3DShaderImpl *shader = const_cast<Deko3DShaderImpl *>(static_cast<const Deko3DShaderImpl *>(base));
         // The constants this shader has whose value differs from its default, by id.
         std::string defines;
-        uint64_t specKey = 0xcbf29ce484222325ull;
-        for (const SpecDefault &d : shader->specDefaults) {
-            for (uint32_t i = 0; i < specConstantsCount; i++) {
-                if (specConstants[i].index == d.id && specConstants[i].value != d.value) {
-                    char line[64];
-                    snprintf(line, sizeof(line), "#define SPIRV_CROSS_CONSTANT_ID_%u %uu\n", d.id, specConstants[i].value);
-                    defines += line;
-                    specKey = mixHash(specKey, &d.id, sizeof(d.id));
-                    specKey = mixHash(specKey, &specConstants[i].value, sizeof(uint32_t));
-                    break;
-                }
-            }
-        }
+        const uint64_t specKey = computeSpecKeyAndDefines(shader, specConstants, specConstantsCount, &defines);
         // banjo-nx (2026-10-21): with pendingKey, the generic variant instead (the constants genericDrops drops left
         // out), when it is another one: for a variant that is compiling in the background, or that failed.
         bool droppable = false;
@@ -3460,8 +3514,8 @@ namespace plume {
             // until then, but only when that one is at hand (loaded, or in the cache file itself): one that had to
             // compile here would stop the draw for the compile, where reading this variant now costs one card read
             // (the first batch-5 emulator run: a missing generic variant compiled on the render thread for minutes).
-            if (!have && droppable && !t_urgentVariants && g_deko3dOptions.asyncVariants && g_deko3dOptions.asyncCacheReads && g_cacheContains &&
-                g_cacheContains(key)) {
+            if (!have && droppable && !t_urgentVariants && !g_deko3dOptions.directCacheRead && g_deko3dOptions.asyncVariants &&
+                g_deko3dOptions.asyncCacheReads && g_cacheContains && g_cacheContains(key)) {
                 std::vector<RenderSpecConstant> kept;
                 for (uint32_t i = 0; i < specConstantsCount; i++) {
                     if (!genericDrops(specConstants[i].index))

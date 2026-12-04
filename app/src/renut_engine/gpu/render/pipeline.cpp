@@ -328,6 +328,220 @@ inline bool VertexShaderWritesNoClip(const PipelineKey &key) {
   return key.vertex_shader && !(key.reserved & 8u);
 }
 
+// Extracted helper shared by Build() and PipelineVariantsCached() so specialization keys stay identical.
+static uint32_t BuildSpecConstants(const PipelineKey &key, const PipelineInputs &inputs,
+                                   plume::RenderSpecConstant *spec, bool count_stats) {
+  uint32_t spec_count = 0;
+  for (uint32_t w = 0; w < 8; ++w) {
+    for (uint32_t m = key.bool_mask[w]; m; m &= m - 1) {
+      const uint32_t b = uint32_t(std::countr_zero(m));
+      spec[spec_count++] = plume::RenderSpecConstant(1000 + w * 32 + b, (key.bool_values[w] >> b) & 1u);
+    }
+  }
+  // banjo-nx (banjo_gpu_blend_skip): the pixel shader's discard of pixels the blend would not change.
+  if (key.blend_skip)
+    spec[spec_count++] = plume::RenderSpecConstant(900, key.blend_skip);
+  // halo3-nx (2026-11-03): the targets the GPU would gamma-encode (draw.cpp, shader_common.h banjoTrim), constant 924, and
+  // their colour exponent biases, 925 (920 / 921 in halo3-nx).
+  if (key.pixel_shader && ((key.reserved >> 4) & 0xFu))
+    spec[spec_count++] = plume::RenderSpecConstant(924, (key.reserved >> 4) & 0xFu);
+  if (key.pixel_shader && (key.reserved >> 8)) {
+    spec[spec_count++] = plume::RenderSpecConstant(925, key.reserved >> 8);
+    // blur-nx (2026-11-17, blur_renut_target_bias_rgb): the colour scaled by the bias too (shader_common.h, constant 927).
+    // One value for the whole run, so not in the key: a variant is keyed by the values of the constants it declares.
+    // dmc_devil-nx (dmc_renut_target_wide_alpha): bits 4-7, the targets whose biased alpha stays unclamped (sasrt_words[7]
+    // bits 24-27), beside bit 0; never with asura-nx's fixed16 value 2 (its GLSL pass compares 927 == 2), whose draw
+    // keeps the clamp. The key off (bits 24-27 never set): the base's value.
+    if (banjo::renut_gpu::TargetBiasRgbOn() && banjo::renut_gpu::DmcWideAlphaOn() && !(key.sasrt_words[7] & 0x10000u) &&
+        (key.sasrt_words[7] & 0x0F000000u))
+      spec[spec_count++] = plume::RenderSpecConstant(927, 1u | (((key.sasrt_words[7] >> 24) & 0xFu) << 4));
+    else if (banjo::renut_gpu::TargetBiasRgbOn())
+      spec[spec_count++] = plume::RenderSpecConstant(927, (key.sasrt_words[7] & 0x10000u) ? 2u : 1u);
+  }
+  // banjo-nx (banjo_gpu_output_trim): the colour channels the pixel shader leaves 0.
+  if (key.output_trim) {
+    spec[spec_count++] = plume::RenderSpecConstant(901, key.output_trim);
+    if (banjo::renut_gpu::DiagTrimPoison())
+      spec[spec_count++] = plume::RenderSpecConstant(902, 1);
+  }
+  // banjo-nx (banjo_deko3d_alpha_spec, 2026-10-18): the alpha test's function (+1), constant 903 of the deko3d GLSL.
+  if (key.alpha_func) {
+    spec[spec_count++] = plume::RenderSpecConstant(903, key.alpha_func);
+    if (count_stats && key.alpha_func == 8u)
+      sasrt::gpu_round::Count(sasrt::gpu_round::kAlphaSpec);
+  }
+  // sasrt-nx (2026-11-08, sasrt_gpu_face_sign): constant 928 is 1 in the GLSL (the sign bit); 0 with the key off.
+  if (key.pixel_shader && !sasrt::gpu_round::On(sasrt::gpu_round::kFaceSign))
+    spec[spec_count++] = plume::RenderSpecConstant(928, 0);
+  // sasrt-nx (2026-11-08, sasrt_smaa_replaces_fxaa): constant 930
+  if (key.pixel_shader && SasrtSmaaReplacesFxaa() &&
+      static_cast<const ShaderCacheEntry *>(key.pixel_shader)->hash == 0x6C215354C35798B8ull)
+    spec[spec_count++] = plume::RenderSpecConstant(930, 1);
+  if (VertexShaderWritesNoClip(key)) {
+    spec[spec_count++] = plume::RenderSpecConstant(929, 0);
+    if (count_stats)
+      sasrt::gpu_round::Count(sasrt::gpu_round::kClipSpec, 1, 1);
+  }
+  if (key.pixel_shader && key.fetch_pad) {
+    spec[spec_count++] = plume::RenderSpecConstant(926, key.fetch_pad);
+    if (count_stats)
+      sasrt::gpu_round::Count(sasrt::gpu_round::kPlainFetches);
+  }
+  if (!key.per_instance_streams && banjo::renut_gpu::TessSpecOn())
+    spec[spec_count++] = plume::RenderSpecConstant(904, 1);
+  else if (key.tess_kind)
+    spec[spec_count++] = plume::RenderSpecConstant(904, key.tess_kind);
+  if (key.pixel_shader && key.fetch_pad)
+    spec[spec_count++] = plume::RenderSpecConstant(926, key.fetch_pad);
+  for (uint32_t k = 0; k < 4; ++k) {
+    if (key.fetch_types[k])
+      spec[spec_count++] = plume::RenderSpecConstant(920 + k, key.fetch_types[k]);
+  }
+  for (uint32_t k = 0; k < 5; ++k) {
+    if (key.fetch_types_hi[k])
+      spec[spec_count++] = plume::RenderSpecConstant(980 + k, key.fetch_types_hi[k]);
+  }
+  if (key.vertex_shader) {
+    if (key.sasrt_words[0])
+      spec[spec_count++] = plume::RenderSpecConstant(932, key.sasrt_words[0]);
+    if (key.sasrt_words[4]) {
+      spec[spec_count++] = plume::RenderSpecConstant(937, key.sasrt_words[4]);
+      spec[spec_count++] = plume::RenderSpecConstant(938, key.sasrt_words[5]);
+      spec[spec_count++] = plume::RenderSpecConstant(939, key.sasrt_words[6]);
+    }
+    if (key.sasrt_words[8]) {
+      for (uint32_t k = 0; k < 4; ++k)
+        spec[spec_count++] = plume::RenderSpecConstant(940 + k, key.sasrt_words[8 + k]);
+    }
+    if (key.sasrt_words[7] & 4u)
+      spec[spec_count++] = plume::RenderSpecConstant(944, 1);
+    if ((key.sasrt_words[7] >> 3) & 31u)
+      spec[spec_count++] = plume::RenderSpecConstant(945, (key.sasrt_words[7] >> 3) & 31u);
+  }
+  if (key.pixel_shader) {
+    for (uint32_t k = 1; k < 4; ++k) {
+      if (key.sasrt_words[k])
+        spec[spec_count++] = plume::RenderSpecConstant(933 + k, key.sasrt_words[k]);
+    }
+    for (uint32_t r = 0; r < 8; ++r) {
+      const uint32_t field = (key.sasrt_words[12 + r / 2] >> (16 * (r & 1))) & 0xFFFFu;
+      if (field & 0x8000u)
+        spec[spec_count++] = plume::RenderSpecConstant(950 + r, field);
+      const uint32_t e3 = (key.sasrt_words[16 + r / 4] >> (8 * (r & 3))) & 0xFFu;
+      const uint32_t ec = (key.sasrt_words[18 + r / 4] >> (8 * (r & 3))) & 0xFFu;
+      if (e3 & 0x80u)
+        spec[spec_count++] = plume::RenderSpecConstant(958 + r, e3);
+      if (ec & 0x80u)
+        spec[spec_count++] = plume::RenderSpecConstant(966 + r, ec);
+    }
+    for (uint32_t r = 8; r < 16; ++r) {
+      const uint32_t k = r - 8;
+      const uint32_t field = (key.sasrt_words[20 + k / 2] >> (16 * (k & 1))) & 0xFFFFu;
+      if (field & 0x8000u)
+        spec[spec_count++] = plume::RenderSpecConstant(1300 + r, field);
+      const uint32_t e3 = (key.sasrt_words[24 + k / 4] >> (8 * (k & 3))) & 0xFFu;
+      const uint32_t ec = (key.sasrt_words[26 + k / 4] >> (8 * (k & 3))) & 0xFFu;
+      if (e3 & 0x80u)
+        spec[spec_count++] = plume::RenderSpecConstant(1316 + r, e3);
+      if (ec & 0x80u)
+        spec[spec_count++] = plume::RenderSpecConstant(1332 + r, ec);
+    }
+    for (uint32_t i = 0; i < 6; ++i) {
+      if (key.sasrt_words[28 + i])
+        spec[spec_count++] = plume::RenderSpecConstant(1350 + i, key.sasrt_words[28 + i]);
+    }
+    if (key.sasrt_words[34] & 1u)
+      spec[spec_count++] = plume::RenderSpecConstant(1360, 1);
+    if (key.sasrt_words[34] & 4u)
+      spec[spec_count++] = plume::RenderSpecConstant(1378, 1);
+    if (key.sasrt_words[34] >> 8)
+      spec[spec_count++] = plume::RenderSpecConstant(1400, key.sasrt_words[34] >> 8);
+    if (key.sasrt_words[35] >> 16)
+      spec[spec_count++] = plume::RenderSpecConstant(1401, key.sasrt_words[35] >> 16);
+    if ((key.sasrt_words[7] >> 11) & 0xFFFFu)
+      spec[spec_count++] = plume::RenderSpecConstant(1402, (key.sasrt_words[7] >> 11) & 0xFFFFu);
+    for (uint32_t b = 0; b < 6; ++b) {
+      if (key.sasrt_words[35] & (4u << b))
+        spec[spec_count++] = plume::RenderSpecConstant(1404 + b, 1);
+    }
+  }
+  if (key.sasrt_words[35] & 2u)
+    spec[spec_count++] = plume::RenderSpecConstant(1403, 1);
+  if (key.vertex_shader) {
+    if (key.sasrt_words[35] & 1u)
+      spec[spec_count++] = plume::RenderSpecConstant(1377, 1);
+    for (uint32_t k = 0; k < 16; ++k) {
+      if (key.bound_fetch_words[k])
+        spec[spec_count++] = plume::RenderSpecConstant(1361 + k, key.bound_fetch_words[k]);
+    }
+    for (uint32_t k = 5; k < 12; ++k) {
+      if (key.fetch_types_hi[k])
+        spec[spec_count++] = plume::RenderSpecConstant(1384 + k, key.fetch_types_hi[k]);
+    }
+  }
+  if (!banjo::renut_gpu::EarlyHoistOn())
+    spec[spec_count++] = plume::RenderSpecConstant(907, 0);
+  if (const uint32_t txq = banjo::renut_gpu::TxqMode(); txq != 1u)
+    spec[spec_count++] = plume::RenderSpecConstant(908, txq);
+  const uint32_t dc = key.depth_control;
+  if (key.pixel_shader && banjo::renut_gpu::EarlyZOn() && !(dc & 4u)) {
+    const bool stencil_ops = ((dc >> 11) & 0x1FF) != 0 || ((dc & 0x80) && ((dc >> 23) & 0x1FF) != 0);
+    const bool stencil_writes = (dc & 1u) && ((key.stencil_ref_mask >> 16) & 0xFF) != 0 && stencil_ops;
+    if (!stencil_writes)
+      spec[spec_count++] = plume::RenderSpecConstant(909, 1);
+  }
+  if (key.pixel_shader && ((banjo::renut_gpu::Gpr32On() && !(key.reserved & 2u)) ||
+                           (key.sasrt_words[7] & 3u)))
+    spec[spec_count++] = plume::RenderSpecConstant(910, 1);
+  if (key.pixel_shader && (key.sasrt_words[7] & 0x100u))
+    spec[spec_count++] = plume::RenderSpecConstant(975, 0);
+  if (key.pixel_shader && (key.sasrt_words[7] & 0x200u))
+    spec[spec_count++] = plume::RenderSpecConstant(976, 0);
+  if (key.pixel_shader && (key.sasrt_words[7] & 0x400u))
+    spec[spec_count++] = plume::RenderSpecConstant(977, 1);
+  if (key.pixel_shader && banjo::renut_gpu::LightBranchOn() && !(key.reserved & 1u))
+    spec[spec_count++] = plume::RenderSpecConstant(911, 1);
+  if (key.pixel_shader && banjo::renut_gpu::NullPsOn())
+    spec[spec_count++] = plume::RenderSpecConstant(912, 1);
+  if (banjo::renut_gpu::SkinOnceOn() && !(key.reserved & 4u))
+    spec[spec_count++] = plume::RenderSpecConstant(913, 1);
+  if (key.pixel_shader && (key.sasrt_words[7] >> 28)) {
+    spec[spec_count++] = plume::RenderSpecConstant(990, key.sasrt_words[7] >> 28);
+    static std::atomic<uint32_t> logged{0};
+    if (count_stats && logged.fetch_add(1, std::memory_order_relaxed) < 4)
+      RGPU_INFO("[7e3] a pipeline with the 7e3 clamp (constant 990 = {}) for its 2_10_10_10_FLOAT targets",
+                key.sasrt_words[7] >> 28);
+  }
+#if defined(PLUME_DEKO3D)
+  if (banjo::renut_gpu::VsKillAndOn() && key.pixel_shader && !key.rectangle_list && !key.point_sprite &&
+      plume::Deko3DShaderWritesVertexKill(inputs.vertex_shader))
+    spec[spec_count++] = plume::RenderSpecConstant(914, 1);
+#endif
+  // watchdogs-nx Wave 9: constant 1410 off-mask in sasrt_words[35] bits 8..12 (default 31u in GLSL).
+  if (const uint32_t w9_off = (key.sasrt_words[35] >> 8) & 0x1Fu)
+    spec[spec_count++] = plume::RenderSpecConstant(1410, 31u ^ w9_off);
+  return spec_count;
+}
+
+static bool PipelineVariantsCached(const PipelineKey &key, const PipelineInputs &inputs) {
+#if defined(PLUME_DEKO3D)
+  if (!inputs.vertex_shader)
+    return false;
+  plume::RenderSpecConstant spec[400];
+  const uint32_t spec_count = BuildSpecConstants(key, inputs, spec, false);
+  plume::RenderDevice *dev = State().device.get();
+  if (!plume::Deko3DVariantIsCached(dev, inputs.vertex_shader, spec, spec_count))
+    return false;
+  if (inputs.pixel_shader && !plume::Deko3DVariantIsCached(dev, inputs.pixel_shader, spec, spec_count))
+    return false;
+  return true;
+#else
+  (void)key;
+  (void)inputs;
+  return false;
+#endif
+}
+
 // Any thread: reads only what device creation set up.
 std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const PipelineInputs &inputs) {
   // banjo-nx (a test, banjo_renut_diag_build_delay_ms): console-slow compiles on the PC.
@@ -439,247 +653,7 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   // 256 bools, 900-914, 920-930, sasrt-nx's 932-945, 950-973, port 419's 980-984 and ssasr-nx's 1308-1347, 1350-1355,
   // 1360-1378 and 1389-1395 (2026-11-30; port 461)
   plume::RenderSpecConstant spec[400];
-  uint32_t spec_count = 0;
-  for (uint32_t w = 0; w < 8; ++w) {
-    for (uint32_t m = key.bool_mask[w]; m; m &= m - 1) {
-      const uint32_t b = uint32_t(std::countr_zero(m));
-      spec[spec_count++] = plume::RenderSpecConstant(1000 + w * 32 + b, (key.bool_values[w] >> b) & 1u);
-    }
-  }
-  // banjo-nx (banjo_gpu_blend_skip): the pixel shader's discard of pixels the blend would not change.
-  if (key.blend_skip)
-    spec[spec_count++] = plume::RenderSpecConstant(900, key.blend_skip);
-  // halo3-nx (2026-11-03): the targets the GPU would gamma-encode (draw.cpp, shader_common.h banjoTrim), constant 924, and
-  // their colour exponent biases, 925 (920 / 921 in halo3-nx).
-  if (key.pixel_shader && ((key.reserved >> 4) & 0xFu))
-    spec[spec_count++] = plume::RenderSpecConstant(924, (key.reserved >> 4) & 0xFu);
-  if (key.pixel_shader && (key.reserved >> 8)) {
-    spec[spec_count++] = plume::RenderSpecConstant(925, key.reserved >> 8);
-    // blur-nx (2026-11-17, blur_renut_target_bias_rgb): the colour scaled by the bias too (shader_common.h, constant 927).
-    // One value for the whole run, so not in the key: a variant is keyed by the values of the constants it declares.
-    // dmc_devil-nx (dmc_renut_target_wide_alpha): bits 4-7, the targets whose biased alpha stays unclamped (sasrt_words[7]
-    // bits 24-27), beside bit 0; never with asura-nx's fixed16 value 2 (its GLSL pass compares 927 == 2), whose draw
-    // keeps the clamp. The key off (bits 24-27 never set): the base's value.
-    if (banjo::renut_gpu::TargetBiasRgbOn() && banjo::renut_gpu::DmcWideAlphaOn() && !(key.sasrt_words[7] & 0x10000u) &&
-        (key.sasrt_words[7] & 0x0F000000u))
-      spec[spec_count++] = plume::RenderSpecConstant(927, 1u | (((key.sasrt_words[7] >> 24) & 0xFu) << 4));
-    else if (banjo::renut_gpu::TargetBiasRgbOn())
-      spec[spec_count++] = plume::RenderSpecConstant(927, (key.sasrt_words[7] & 0x10000u) ? 2u : 1u);  // asura-nx: 2
-                                                    // fixed16 (bit 16 is set only with asura_renut_fixed16_bias)
-  }
-  // banjo-nx (banjo_gpu_output_trim): the colour channels the pixel shader leaves 0.
-  if (key.output_trim) {
-    spec[spec_count++] = plume::RenderSpecConstant(901, key.output_trim);
-    if (banjo::renut_gpu::DiagTrimPoison())
-      spec[spec_count++] = plume::RenderSpecConstant(902, 1);  // the test: trimmed channels 60000
-  }
-  // banjo-nx (banjo_deko3d_alpha_spec, 2026-10-18): the alpha test's function (+1), constant 903 of the deko3d GLSL.
-  if (key.alpha_func) {
-    spec[spec_count++] = plume::RenderSpecConstant(903, key.alpha_func);
-    if (key.alpha_func == 8u)  // sasrt-nx (2026-11-08, sasrt_gpu_alpha_spec): pipelines built without the test
-      sasrt::gpu_round::Count(sasrt::gpu_round::kAlphaSpec);
-  }
-  // sasrt-nx (2026-11-08, sasrt_gpu_face_sign): constant 928 is 1 in the GLSL (the sign bit); 0 with the key off.
-  if (key.pixel_shader && !sasrt::gpu_round::On(sasrt::gpu_round::kFaceSign))
-    spec[spec_count++] = plume::RenderSpecConstant(928, 0);
-  // sasrt-nx (2026-11-08, sasrt_smaa_replaces_fxaa, the user's request): the game's FXAA pass as a copy of its centre
-  // sample (constant 930, tools/deko3d_glsl_opt.py pass nofxaa); banjo-nx's SMAA runs on its target after it
-  // (banjo_renut_smaa with banjo_renut_smaa_after_ps 6C215354C35798B8, sasrt_switch.toml).
-  if (key.pixel_shader && SasrtSmaaReplacesFxaa() &&
-      static_cast<const ShaderCacheEntry *>(key.pixel_shader)->hash == 0x6C215354C35798B8ull)
-    spec[spec_count++] = plume::RenderSpecConstant(930, 1);
-  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec; the second GPU round): a draw without a user clip plane (key bit 3
-  // clear): the vertex shader without its clip distance (constant 929 = 0, pass clipspec); plume_deko3d sets the clip slot
-  // off for the pipeline (Deko3DGraphicsPipeline::noUserClip).
-  if (VertexShaderWritesNoClip(key)) {
-    spec[spec_count++] = plume::RenderSpecConstant(929, 0);
-    sasrt::gpu_round::Count(sasrt::gpu_round::kClipSpec, 1, 1);  // pipelines built without it (the 10 s line, /n)
-  }
-  // sasrt-nx (2026-11-08, sasrt_gpu_plain_fetches): the fetch constants without signs, gamma or exponent adjust.
-  if (key.pixel_shader && key.fetch_pad) {
-    spec[spec_count++] = plume::RenderSpecConstant(926, key.fetch_pad);
-    sasrt::gpu_round::Count(sasrt::gpu_round::kPlainFetches);  // pipelines built with it (the 10 s line)
-  }
-  // banjo-nx (banjo_deko3d_tess_spec, 2026-10-18): not a tessellated draw: the vertex shader's patch kind is 0
-  // (SharedConstants.tessellation[0], constant 904 + 1). Decided by the key: no new pipelines.
-  if (!key.per_instance_streams && banjo::renut_gpu::TessSpecOn())
-    spec[spec_count++] = plume::RenderSpecConstant(904, 1);
-  // vivapinata-nx (2026-11-03, banjo-nx's banjo_gpu_fetch_spec): a tessellated draw's patch kind (+1) and the type words (+1) of its
-  // first four bound fetches, from its key (render/draw.cpp FetchSpecWords): this game's terrain draws up to 580,000 vertices a frame.
-  else if (key.tess_kind)
-    spec[spec_count++] = plume::RenderSpecConstant(904, key.tess_kind);
-  // renut-ultimate (port 44, 2026-11-08; sasrt-nx's sasrt_gpu_plain_fetches): the fetch constants without signs, gamma
-  // or exponent adjust.
-  if (key.pixel_shader && key.fetch_pad)
-    spec[spec_count++] = plume::RenderSpecConstant(926, key.fetch_pad);
-  for (uint32_t k = 0; k < 4; ++k) {
-    if (key.fetch_types[k])
-      spec[spec_count++] = plume::RenderSpecConstant(920 + k, key.fetch_types[k]);
-  }
-  for (uint32_t k = 0; k < 5; ++k) {  // port 419: fetches 4-8 (port 461: also ssasr_gpu_vfetch_types_hi's)
-    if (key.fetch_types_hi[k])
-      spec[spec_count++] = plume::RenderSpecConstant(980 + k, key.fetch_types_hi[k]);
-  }
-  // sasrt-nx (2026-11-08, the third GPU round; render/draw.cpp SasrtSpecWordsOf): the vertex shader's epilogue (932) and
-  // memory fetches' byte order (937-939), the pixel shader's 3D fetches (934-936), as the draw has them.
-  if (key.vertex_shader) {
-    if (key.sasrt_words[0])
-      spec[spec_count++] = plume::RenderSpecConstant(932, key.sasrt_words[0]);
-    if (key.sasrt_words[4]) {
-      spec[spec_count++] = plume::RenderSpecConstant(937, key.sasrt_words[4]);
-      spec[spec_count++] = plume::RenderSpecConstant(938, key.sasrt_words[5]);
-      spec[spec_count++] = plume::RenderSpecConstant(939, key.sasrt_words[6]);
-    }
-    if (key.sasrt_words[8]) {  // sasrt-nx (2026-11-08, sasrt_gpu_export_format_spec)
-      for (uint32_t k = 0; k < 4; ++k)
-        spec[spec_count++] = plume::RenderSpecConstant(940 + k, key.sasrt_words[8 + k]);
-    }
-    if (key.sasrt_words[7] & 4u)  // sasrt-nx (2026-11-08, sasrt_gpu_export_window_ubo; the fourth round)
-      spec[spec_count++] = plume::RenderSpecConstant(944, 1);
-    if ((key.sasrt_words[7] >> 3) & 31u)  // sasrt-nx (2026-11-09, sasrt_gpu_exp_export_parts: an experiment)
-      spec[spec_count++] = plume::RenderSpecConstant(945, (key.sasrt_words[7] >> 3) & 31u);
-  }
-  if (key.pixel_shader) {
-    for (uint32_t k = 1; k < 4; ++k) {
-      if (key.sasrt_words[k])
-        spec[spec_count++] = plume::RenderSpecConstant(933 + k, key.sasrt_words[k]);
-    }
-    // sasrt-nx (2026-11-09, sasrt_gpu_fetch_conversion_spec; the fifth round): fetch constant r's conversion words (16 bits
-    // each, bit 15 set when known) as constant 950 + r.
-    for (uint32_t r = 0; r < 8; ++r) {
-      const uint32_t field = (key.sasrt_words[12 + r / 2] >> (16 * (r & 1))) & 0xFFFFu;
-      if (field & 0x8000u)
-        spec[spec_count++] = plume::RenderSpecConstant(950 + r, field);
-      // sasrt-nx (2026-11-09, sasrt_gpu_fetch_exp_3d_spec): the 3D and cube words' exponent (8 bits each, bit 7 known)
-      const uint32_t e3 = (key.sasrt_words[16 + r / 4] >> (8 * (r & 3))) & 0xFFu;
-      const uint32_t ec = (key.sasrt_words[18 + r / 4] >> (8 * (r & 3))) & 0xFFu;
-      if (e3 & 0x80u)
-        spec[spec_count++] = plume::RenderSpecConstant(958 + r, e3);
-      if (ec & 0x80u)
-        spec[spec_count++] = plume::RenderSpecConstant(966 + r, ec);
-    }
-    // ssasr-nx (2026-11-30, ssasr_gpu_fetch_conversion_hi): fetch constants 8-15 likewise, as 1300 + r (the conversion
-    // word), 1316 + r (the 3D exponent) and 1332 + r (the cube exponent): sasrt_words [20]-[27] (render/draw.cpp).
-    for (uint32_t r = 8; r < 16; ++r) {
-      const uint32_t k = r - 8;
-      const uint32_t field = (key.sasrt_words[20 + k / 2] >> (16 * (k & 1))) & 0xFFFFu;
-      if (field & 0x8000u)
-        spec[spec_count++] = plume::RenderSpecConstant(1300 + r, field);
-      const uint32_t e3 = (key.sasrt_words[24 + k / 4] >> (8 * (k & 3))) & 0xFFu;
-      const uint32_t ec = (key.sasrt_words[26 + k / 4] >> (8 * (k & 3))) & 0xFFu;
-      if (e3 & 0x80u)
-        spec[spec_count++] = plume::RenderSpecConstant(1316 + r, e3);
-      if (ec & 0x80u)
-        spec[spec_count++] = plume::RenderSpecConstant(1332 + r, ec);
-    }
-    // ssasr-nx (2026-11-30, ssasr_gpu_fetch_scale_spec): the scale codes, 4 bits a fetch constant, as 1350-1355
-    // (sasrt_words [28]-[33]: 2D 0-7, 2D 8-15, 3D 0-7, 3D 8-15, cube 0-7, cube 8-15).
-    for (uint32_t i = 0; i < 6; ++i) {
-      if (key.sasrt_words[28 + i])
-        spec[spec_count++] = plume::RenderSpecConstant(1350 + i, key.sasrt_words[28 + i]);
-    }
-    // ssasr-nx (2026-11-30): sasrt_words[34] bit 0 as 1360 (ssasr_gpu_size_roundtrip's off half: the size round trip
-    // kept) and bit 2 as 1378 (ssasr_gpu_pixel_origin_spec: the pixel origin is (0, 0))
-    if (key.sasrt_words[34] & 1u)
-      spec[spec_count++] = plume::RenderSpecConstant(1360, 1);
-    if (key.sasrt_words[34] & 4u)
-      spec[spec_count++] = plume::RenderSpecConstant(1378, 1);
-    // ssasr-nx (2026-12-01, the Sunshine Tour shader work; render/draw.cpp SasrtSpecWordsOf): the stacked layer counts
-    // (1400: [34] bits 8-31), the texel steps' certain sizes (1401: [35] bits 16-31, 2D words; 1402: [7] bits 11-26, 3D
-    // words) and the switches of the size (1404), the GPU's reciprocal (1405) and the preshader (1406): [35] bits 2-4.
-    if (key.sasrt_words[34] >> 8)
-      spec[spec_count++] = plume::RenderSpecConstant(1400, key.sasrt_words[34] >> 8);
-    if (key.sasrt_words[35] >> 16)
-      spec[spec_count++] = plume::RenderSpecConstant(1401, key.sasrt_words[35] >> 16);
-    if ((key.sasrt_words[7] >> 11) & 0xFFFFu)
-      spec[spec_count++] = plume::RenderSpecConstant(1402, (key.sasrt_words[7] >> 11) & 0xFFFFu);
-    for (uint32_t b = 0; b < 6; ++b) {  // 1404-1406, 1407 (ssasr_gpu_sun_verify), 1408 (the preshader's second set),
-                                         // 1409 (ssasr_diag_clamp_census)
-      if (key.sasrt_words[35] & (4u << b))
-        spec[spec_count++] = plume::RenderSpecConstant(1404 + b, 1);
-    }
-  }
-  // ssasr-nx (2026-12-01, ssasr_gpu_flt_max_neg): [35] bit 1 as 1403, for both stages (pass fltneg)
-  if (key.sasrt_words[35] & 2u)
-    spec[spec_count++] = plume::RenderSpecConstant(1403, 1);
-  // ssasr-nx (2026-11-30, the shader census; render/draw.cpp BoundSpecWords): the vertex shader's bound fetches' words
-  // (1361 + k) and the types of bound fetches 9-15 (1380 + k; 4-8 are 980-984, port 461).
-  if (key.vertex_shader) {
-    if (key.sasrt_words[35] & 1u)  // ssasr-nx (2026-11-30, ssasr_gpu_base_index_spec): 1377 (bit 0)
-      spec[spec_count++] = plume::RenderSpecConstant(1377, 1);
-    for (uint32_t k = 0; k < 16; ++k) {
-      if (key.bound_fetch_words[k])
-        spec[spec_count++] = plume::RenderSpecConstant(1361 + k, key.bound_fetch_words[k]);
-    }
-    for (uint32_t k = 5; k < 12; ++k) {  // fetches 9-15 (4-8: port 419's 980-984 above; port 461)
-      if (key.fetch_types_hi[k])
-        spec[spec_count++] = plume::RenderSpecConstant(1384 + k, key.fetch_types_hi[k]);
-    }
-  }
-  // banjo-nx (banjo_deko3d_early_hoist, 2026-10-18): the main body's first texture region ahead of the early alpha test
-  // (constant 907, 1 by default in the GLSL); off: after it, as Renut's shaders have it.
-  if (!banjo::renut_gpu::EarlyHoistOn())
-    spec[spec_count++] = plume::RenderSpecConstant(907, 0);
-  // banjo-nx (2026-10-19, GPU): texture sizes from the size buffer (constant 908, 1 by default in the GLSL).
-  if (const uint32_t txq = banjo::renut_gpu::TxqMode(); txq != 1u)
-    spec[spec_count++] = plume::RenderSpecConstant(908, txq);
-  // banjo-nx (2026-10-19, GPU): depth tested before a discarding pixel shader where the draw writes neither depth nor
-  // stencil (RB_DEPTHCONTROL bit 2 depth writes; as BlendSkipMode): constant 909 (tools/deko3d_glsl_opt.py earlyz;
-  // shaders without a discard do not have it and get no define). 2026-10-20: a stencil test that writes nothing (write
-  // mask 0, or every op of both faces KEEP: bits 11-19 front, 23-31 back with bit 7) counts as no stencil writes; the
-  // early tests only skip the shader for pixels the tests would have dropped after it (no occlusion queries here).
-  if (key.pixel_shader && banjo::renut_gpu::EarlyZOn() && !(dc & 4u)) {
-    const bool stencil_ops = ((dc >> 11) & 0x1FF) != 0 || ((dc & 0x80) && ((dc >> 23) & 0x1FF) != 0);
-    const bool stencil_writes = (dc & 1u) && ((key.stencil_ref_mask >> 16) & 0xFF) != 0 && stencil_ops;
-    if (!stencil_writes)
-      spec[spec_count++] = plume::RenderSpecConstant(909, 1);
-  }
-  // banjo-nx (2026-10-19, GPU, A/B): the listed pixel shaders compiled with 32 GPRs at most (constant 910).
-  // (key.reserved bit 1: the off half of the in-run A/B, banjo_renut_ab_target 16.)
-  if (key.pixel_shader && ((banjo::renut_gpu::Gpr32On() && !(key.reserved & 2u)) ||
-                           (key.sasrt_words[7] & 3u)))  // sasrt-nx (2026-11-08): sasrt_gpu_gpr_cap(_filter)
-    spec[spec_count++] = plume::RenderSpecConstant(910, 1);
-  // vivapinata-nx (2026-11-12, the shader round; A/B 150): the round's passes as before them (constant 975, 1 by default in
-  // the GLSL; render/draw.cpp SasrtSpecWordsOf sets [7] bit 8 when vivapinata_shader_round is off or in its off half).
-  if (key.pixel_shader && (key.sasrt_words[7] & 0x100u))
-    spec[spec_count++] = plume::RenderSpecConstant(975, 0);
-  // vivapinata-nx (2026-11-12, A/B 151): the early alpha test skipped (constant 976, 1 by default in the GLSL; render/draw.cpp
-  // SasrtSpecWordsOf sets [7] bit 9 when vivapinata_shader_noearly is on, but in its off half).
-  if (key.pixel_shader && (key.sasrt_words[7] & 0x200u))
-    spec[spec_count++] = plume::RenderSpecConstant(976, 0);
-  // vivapinata-nx (2026-11-12, A/B 152): the alpha test moved up (constant 977, 0 by default in the GLSL; render/draw.cpp
-  // SasrtSpecWordsOf sets [7] bit 10 when vivapinata_shader_earlykill is on, but in its off half).
-  if (key.pixel_shader && (key.sasrt_words[7] & 0x400u))
-    spec[spec_count++] = plume::RenderSpecConstant(977, 1);
-  // banjo-nx (2026-10-20, GPU A/B): the listed lit shaders' lights in branches (constant 911, pass lightbranch).
-  // (key.reserved bit 0: the off half of the in-run A/B, banjo_renut_ab_target 15.)
-  if (key.pixel_shader && banjo::renut_gpu::LightBranchOn() && !(key.reserved & 1u))
-    spec[spec_count++] = plume::RenderSpecConstant(911, 1);
-  // banjo-nx (2026-10-20, diagnostic): the fur family without its pixel work (constant 912, pass nullps).
-  if (key.pixel_shader && banjo::renut_gpu::NullPsOn())
-    spec[spec_count++] = plume::RenderSpecConstant(912, 1);
-  // banjo-nx (2026-10-20, GPU A/B): the fur's vertex shaders skin once a frame (constant 913, pass skinonce; the draw's
-  // shared word v[84].z picks write or read, render/draw.cpp FurSkinLocked). Only the listed vertex shaders declare it.
-  // (key.reserved bit 2: the off half of the in-run A/B, banjo_renut_ab_target 17.)
-  if (banjo::renut_gpu::SkinOnceOn() && !(key.reserved & 4u))
-    spec[spec_count++] = plume::RenderSpecConstant(913, 1);
-  // dishonored-nx (2026-10-31, dishonored_renut_clamp_7e3; port 106): the colour targets that are 7e3 ones with bias 0
-  // (sasrt_words[7] bits 28-31, render/draw.cpp SasrtSpecWordsOf): their outputs clamped to the 7e3 range (constant 990,
-  // a mask of targets, 0 by default in the GLSL; tools/deko3d_glsl_opt.py clamp7e3).
-  if (key.pixel_shader && (key.sasrt_words[7] >> 28)) {
-    spec[spec_count++] = plume::RenderSpecConstant(990, key.sasrt_words[7] >> 28);
-    static std::atomic<uint32_t> logged{0};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
-      RGPU_INFO("[7e3] a pipeline with the 7e3 clamp (constant 990 = {}) for its 2_10_10_10_FLOAT targets",
-                key.sasrt_words[7] >> 28);
-  }
-#if defined(PLUME_DEKO3D)
-  // vivapinata-nx (2026-11-03, banjo_deko3d_vs_kill_and): the vertex kill as the GPU does it, on both stages (constant 914,
-  // tools/deko3d_glsl_opt.py vskill). Without a pixel shader to discard, or under a geometry shader, the NaN position as before.
-  if (banjo::renut_gpu::VsKillAndOn() && key.pixel_shader && !key.rectangle_list && !key.point_sprite &&
-      plume::Deko3DShaderWritesVertexKill(inputs.vertex_shader))
-    spec[spec_count++] = plume::RenderSpecConstant(914, 1);
-#endif
+  const uint32_t spec_count = BuildSpecConstants(key, inputs, spec, true);
   desc.specConstants = spec_count ? spec : nullptr;
   desc.specConstantsCount = spec_count;
   if (REXCVAR_GET(banjo_deko3d_variant_log)) {
@@ -1278,8 +1252,26 @@ void PrebuildWorker() {
     g_prebuild.work.wait(lock, [] { return g_prebuild.stop || !g_prebuild.queue.empty(); });
     if (g_prebuild.stop)
       break;
-    Job &job = *g_prebuild.queue.front();
-    g_prebuild.queue.pop_front();
+    // watchdogs-nx Wave 9: prioritize cached for_draw jobs ahead of uncached uam compiles.
+    auto pick_it = g_prebuild.queue.begin();
+    const size_t scan_limit = std::min<size_t>(g_prebuild.queue.size(), 16);
+    for (size_t i = 0; i < scan_limit; ++i) {
+      Job *cand = g_prebuild.queue[i];
+      if (!cand->for_draw)
+        break;
+      if (cand->stage == Job::Stage::Pending) {
+        PipelineInputs c_in;
+        c_in.vertex_shader = PrebuildShader(static_cast<const ShaderCacheEntry *>(cand->key.vertex_shader));
+        c_in.pixel_shader = PrebuildShader(static_cast<const ShaderCacheEntry *>(cand->key.pixel_shader));
+        c_in.layout = &cand->layout->layout;
+        if (PipelineVariantsCached(cand->key, c_in)) {
+          pick_it = g_prebuild.queue.begin() + ptrdiff_t(i);
+          break;
+        }
+      }
+    }
+    Job &job = **pick_it;
+    g_prebuild.queue.erase(pick_it);
     if (job.stage != Job::Stage::Pending)
       continue;  // the render thread claimed it (TakePrebuilt)
     job.stage = Job::Stage::Building;
@@ -1455,7 +1447,7 @@ bool Specialised(const PipelineKey &key) {
   if (key.alpha_func || key.tess_kind || key.fetch_pad)  // port 44: fetch_pad, constant 926
     return true;
   const uint32_t kept7 = AsuraGenericKeptWord7();  // asura-nx: 0 with the key off
-  for (uint32_t i = 0; i < 20; ++i) {  // sasrt-nx (2026-11-08, the third round)
+  for (uint32_t i = 0; i < uint32_t(std::size(key.sasrt_words)); ++i) {  // all words including Wave 9 [35] bits 8..12
     // asura-nx: the clamps a generic fallback keeps are not a specialisation.
     const uint32_t w = (i == 7) ? (key.sasrt_words[7] & ~kept7) : key.sasrt_words[i];
     if (w)
@@ -1708,6 +1700,45 @@ plume::RenderPipeline *GetPipelineLocked(const PipelineKey &key, const PipelineI
   return result;
 }
 
+REXCVAR_DEFINE_BOOL(watchdogs_renut_spec_cached_sync, true, "WatchDogs/GPU",
+                    "deko3d renderer: build a specialised pipeline synchronously on its first draw when both its "
+                    "VS and PS variants are already resident or in the DKSH cache (A/B 410, batch 450)")
+    .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
+inline bool SpecCachedSyncOn() {
+  static const bool on = REXCVAR_GET(watchdogs_renut_spec_cached_sync);
+  return on && banjo::renut_gpu::g_ab_off_plain != 410 && banjo::renut_gpu::g_ab_off_plain != 450;
+}
+
+static std::unique_ptr<plume::RenderPipeline> TryBuildCachedSpecNow(const PipelineKey &key, uint64_t hash,
+                                                                    const PipelineInputs &inputs) {
+  if (!SpecCachedSyncOn() || g_spec_failed.contains(hash) || !PipelineVariantsCached(key, inputs))
+    return nullptr;
+  {
+    std::lock_guard lock(g_prebuild.mutex);
+    for (Job *j : g_prebuild.by_hash[hash]) {
+      if (std::memcmp(&j->key, &key, sizeof(key)) != 0)
+        continue;
+      if (j->stage == Job::Stage::Done)
+        return std::move(j->pipeline);
+      if (j->stage == Job::Stage::Building)
+        return nullptr;
+      if (j->stage == Job::Stage::Pending) {
+        std::erase(g_prebuild.queue, j);
+        j->stage = Job::Stage::Done;
+        break;
+      }
+    }
+  }
+#if defined(PLUME_DEKO3D)
+  plume::Deko3DSetUrgentVariants(true);
+#endif
+  auto built = Build(key, inputs);
+#if defined(PLUME_DEKO3D)
+  plume::Deko3DSetUrgentVariants(false);
+#endif
+  return built;
+}
+
 static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const PipelineInputs &inputs, uint8_t &kind,
                                               uint64_t &memo_epoch) {
   const uint64_t hash = HashKey(key);
@@ -1724,6 +1755,16 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
   // banjo-nx (banjo_gpu_bool_spec): a specialised pipeline not built yet is built by a prebuild worker while the draws
   // take the generic one (every bool read at run time: the same result), from the first draw after it is done.
   if (Specialised(key)) {
+    // watchdogs-nx Wave 9 (A/B 410, batch 450): build immediately when VS & PS variants are cached (0 generic frames).
+    if (auto sync_ready = TryBuildCachedSpecNow(key, hash, inputs)) {
+      g_spec_pending.erase(hash);
+      g_list.Append(key, hash, *inputs.layout);
+      bucket.push_back({key, std::move(sync_ready)});
+      g_last_key = key;
+      g_last_pipeline = bucket.back().pipeline.get();
+      banjo::renut_gpu::CountBoolSpec(banjo::renut_gpu::BoolSpecEvent::kBuilt);
+      return g_last_pipeline;
+    }
     const uint64_t epoch = g_prebuild_epoch.load(std::memory_order_acquire);
     if (auto pend = g_spec_pending.find(hash); pend != g_spec_pending.end() && pend->second.epoch == epoch &&
                                                pend->second.generic &&

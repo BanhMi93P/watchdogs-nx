@@ -1020,6 +1020,8 @@ namespace plume {
         // banjo-nx (2026-10-23): 'noCompile': nullptr instead of compiling a variant neither loaded nor in the cache.
         const DkShader *loadVariant(const Deko3DShader *shader, const RenderSpecConstant *specConstants, uint32_t specConstantsCount,
                                     Deko3DVariantRequest *pending = nullptr, bool noCompile = false);
+        bool isVariantCached(const Deko3DShader *shader, const RenderSpecConstant *specConstants,
+                             uint32_t specConstantsCount);
         // Queues the request once (false: a background thread's, and their cap reached). compileMutex not held.
         bool queueAsync(const Deko3DVariantRequest &request, bool background, bool cached = false);
         bool compile(DkStage stage, const std::string &source, std::vector<uint8_t> &dksh, std::string &log);
@@ -1222,6 +1224,9 @@ namespace plume {
     // compiles nor reads the card. Returns whether the variant is valid; 'compiled' is set when uam had to compile it.
     bool Deko3DPrepareVariant(RenderDevice *device, RenderShader *shader, const RenderSpecConstant *specConstants,
                               uint32_t specConstantsCount, bool *compiled);
+    // watchdogs-nx Wave 9 (A/B 410): true when the requested variant is already resident in memory or g_cache.
+    bool Deko3DVariantIsCached(RenderDevice *device, const RenderShader *shader,
+                               const RenderSpecConstant *specConstants, uint32_t specConstantsCount);
     // banjo-nx (2026-11-23): a pixel shader's twin register + 1 (Deko3DShaderUsage::twinRegPlusOne); 0 for none or null.
     uint32_t Deko3DShaderTwinRegPlusOne(const RenderShader *shader);
     // banjo-nx (2026-11-23): whether a pixel shader may read gl_FragCoord (Deko3DShaderUsage::readsFragCoord); true for null.
@@ -1472,6 +1477,8 @@ namespace plume {
         // read on the uam thread (ahead of the compiles, with no rest after it) while the draw uses the generic
         // variant, as for one that compiles. Same pixels.
         bool asyncCacheReads = false;
+        // watchdogs-nx Wave 9 (A/B 411): read cache hits synchronously via g_cacheLookup instead of queuing behind uam.
+        bool directCacheRead = false;
         // rr6-nx (2026-11-05, ported into renut-ultimate): Maxwell's SET_USER_CLIP_ENABLE (method 0x544, register 0x1510),
         // written at the start of every command list. deko3d never writes it (libdeko3d disassembled; no API), so on the
         // console every clip slot acts as enabled and a vertex shader that writes gl_ClipDistance[0] alone has slots 1-7

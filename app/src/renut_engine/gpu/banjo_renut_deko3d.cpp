@@ -97,6 +97,11 @@ REXCVAR_DEFINE_BOOL(renut_dksh_unlocked_reads, true, "Banjo/Enhancements",
                     "record, so the render thread and the pipeline workers stop waiting on each other's SD reads. "
                     "The same bytes. false: read under the lock through the one handle, as before. Read at start")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// watchdogs-nx Wave 9 (A/B 411 + 450): cached DKSH lookups run synchronously instead of stalling behind slow uam compiles.
+REXCVAR_DEFINE_BOOL(watchdogs_deko3d_direct_cache_read, true, "WatchDogs/GPU",
+                    "deko3d: read cached shader variants synchronously via g_cacheLookup instead of queueing behind "
+                    "background uam compiles (A/B 411, batch 450). false: queue cached reads asynchronously")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 161 (from fnxf_xiii, its note of 2026-11-05): see DiagLogWriter.
 REXCVAR_DEFINE_BOOL(banjo_deko3d_log_writer, true, "Banjo/Enhancements",
                     "deko3d.log's progress lines (memory blocks, compile threads, swapchain) written and flushed by a "
@@ -453,8 +458,12 @@ DkshCache g_cache;
 // DKSH, falls back to the read under the lock as before, which also drops a bad record from the index.
 struct DkshReader {
   FILE *file = nullptr;
+  ZSTD_DCtx *dctx = nullptr;
+  std::vector<uint8_t> frame;
   bool refused = false;  // the open failed: this thread reads under the lock
   ~DkshReader() {
+    if (dctx)
+      ZSTD_freeDCtx(dctx);
     if (file)
       std::fclose(file);
   }
@@ -467,8 +476,28 @@ bool DkshUnlockedReadsOn() {
   return ::rex::LatchedFlag(latch, [] { return bool(REXCVAR_GET(renut_dksh_unlocked_reads)); });
 }
 
+// Shared Zstd frame unpacker returning true iff 'dksh' now holds a valid DKSH payload.
+bool DecompressZstdDksh(ZSTD_DCtx *dctx, const ZSTD_DDict *dict, std::vector<uint8_t> &frame,
+                        std::vector<uint8_t> &dksh, uint64_t &unpacked_bytes) {
+  frame.swap(dksh);
+  const unsigned long long n = ZSTD_getFrameContentSize(frame.data(), frame.size());
+  if (!dict || !dctx || n == ZSTD_CONTENTSIZE_UNKNOWN || n == ZSTD_CONTENTSIZE_ERROR || n < 64 || n > (16u << 20))
+    return false;
+  dksh.resize(size_t(n));
+  const size_t got = ZSTD_decompress_usingDDict(dctx, dksh.data(), dksh.size(), frame.data(), frame.size(), dict);
+  uint32_t magic = 0;
+  if (ZSTD_isError(got) || got != n)
+    return false;
+  std::memcpy(&magic, dksh.data(), sizeof(magic));
+  if (magic != kDkshMagic)
+    return false;
+  unpacked_bytes = uint64_t(n);
+  return true;
+}
+
 // The record at 'offset' (dksh holds its size) through this thread's handle; false: read it under the lock instead.
-bool ReadDkshUnlocked(const std::string &path, long offset, std::vector<uint8_t> &dksh) {
+bool ReadDkshUnlocked(const std::string &path, long offset, const ZSTD_DDict *dict, std::vector<uint8_t> &dksh,
+                      uint64_t *unpacked_bytes, uint64_t *unpack_ns) {
   DkshReader &r = t_dksh_reader;
   if (r.refused || path.empty())
     return false;
@@ -489,7 +518,21 @@ bool ReadDkshUnlocked(const std::string &path, long offset, std::vector<uint8_t>
   if (std::fseek(r.file, offset, SEEK_SET) != 0 || std::fread(dksh.data(), 1, dksh.size(), r.file) != dksh.size())
     return false;
   std::memcpy(&magic, dksh.data(), sizeof(magic));
-  return magic == kDkshMagic;
+  if (magic == kDkshMagic)
+    return true;
+  if (magic == kZstdMagic && dict) {
+    if (!r.dctx)
+      r.dctx = ZSTD_createDCtx();
+    const auto t0 = std::chrono::steady_clock::now();
+    uint64_t bytes = 0;
+    if (!DecompressZstdDksh(r.dctx, dict, r.frame, dksh, bytes))
+      return false;
+    *unpacked_bytes = bytes;
+    *unpack_ns = uint64_t(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    return true;
+  }
+  return false;
 }
 
 // renut-nx (2026-11-22, the user: the slow boot): the cache's start was 101-105 s on the console at every start since
@@ -949,6 +992,7 @@ void InstallShaderCache() {
   options.compileWaitBoost = Deko3DCompileWaitBoostOn();  // 2026-10-23
   options.fastFirstCompile = Deko3DFastFirstCompileOn();  // port 56 (mk9-nx)
   options.asyncCacheReads = Deko3DAsyncCacheReadsOn();     // 2026-10-23
+  options.directCacheRead = REXCVAR_GET(watchdogs_deko3d_direct_cache_read);  // watchdogs-nx Wave 9 (A/B 411)
   options.vtxSlotBound = REXCVAR_GET(asura_deko3d_vtx_slot_bound);  // asura-nx
   options.userClipEnable = Deko3DUserClipEnable();  // renut-ultimate, from rr6-nx (2026-11-05)
   options.depthResolve = Deko3DDepthResolveOn();  // sasrt-nx (2026-10-21)
@@ -983,6 +1027,7 @@ void InstallShaderCache() {
         DkshCache &c = g_cache;
         if (DkshUnlockedReadsOn()) {  // port 473: the lock only to find the record
           long offset = 0;
+          const ZSTD_DDict *dict = nullptr;
           {
             std::lock_guard<std::mutex> lock(c.mutex);
             auto it = c.index.find(key);
@@ -992,11 +1037,18 @@ void InstallShaderCache() {
             }
             offset = it->second.first;
             dksh.resize(it->second.second);
+            dict = c.dict;
           }
-          if (ReadDkshUnlocked(c.path, offset, dksh)) {
+          uint64_t unpacked_bytes = 0, unpack_ns = 0;
+          if (ReadDkshUnlocked(c.path, offset, dict, dksh, &unpacked_bytes, &unpack_ns)) {
             const uint64_t n = g_dksh_unlocked_reads.fetch_add(1, std::memory_order_relaxed) + 1;
             std::lock_guard<std::mutex> lock(c.mutex);
             c.hits++;
+            if (unpacked_bytes) {
+              c.unpacked++;
+              c.unpacked_bytes += unpacked_bytes;
+              c.unpack_ns += unpack_ns;
+            }
             if (n == 1 || ((n & (n - 1)) == 0 && n >= 1024))  // the first, then powers of two
               REXLOG_INFO("[deko3d] DKSH cache reads without its lock (renut_dksh_unlocked_reads): {}, {} under it",
                           n, g_dksh_locked_reads.load(std::memory_order_relaxed));
@@ -1022,24 +1074,15 @@ void InstallShaderCache() {
         }
         if (magic == kZstdMagic) {  // ssasr-nx (2026-12-02): a version 2 record's frame, unpacked with the dictionary
           const auto t0 = std::chrono::steady_clock::now();
-          c.frame.swap(dksh);
-          const unsigned long long n = ZSTD_getFrameContentSize(c.frame.data(), c.frame.size());
-          bool ok = c.dict && c.dctx && n != ZSTD_CONTENTSIZE_UNKNOWN && n != ZSTD_CONTENTSIZE_ERROR && n >= 64 &&
-                    n <= (16u << 20);
-          if (ok) {
-            dksh.resize(size_t(n));
-            const size_t got = ZSTD_decompress_usingDDict(c.dctx, dksh.data(), dksh.size(), c.frame.data(),
-                                                          c.frame.size(), c.dict);
-            ok = !ZSTD_isError(got) && got == n && (std::memcpy(&magic, dksh.data(), sizeof(magic)), magic == kDkshMagic);
-          }
-          if (!ok) {
+          uint64_t unpacked_bytes = 0;
+          if (!DecompressZstdDksh(c.dctx, c.dict, c.frame, dksh, unpacked_bytes)) {
             REXLOG_WARN("[deko3d] DKSH cache {}: record {:016X} did not unpack; compiled again", c.path, key);
             c.misses++;
             c.index.erase(it);
             return false;
           }
           c.unpacked++;
-          c.unpacked_bytes += n;
+          c.unpacked_bytes += unpacked_bytes;
           c.unpack_ns += uint64_t(
               std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
         }

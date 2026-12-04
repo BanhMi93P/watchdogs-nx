@@ -3317,6 +3317,20 @@ def pass_fetchendian(text):
 # draw's own words: the same values. Constant 1377 bit 0 (A/B 314): the word the host vertex index lacks of the guest's
 # (SharedConstants.tessellation[3], `uint(gl_VertexID) + v[65].w`) is 0 in this draw, as it is in most.
 _VF_SITE = re.compile(r'uint (_\d+) = 576u \+ \(g_UboShared\.v\[(\d+)u\]\.x \* 4u\);')
+_VF_BLOCK = re.compile(
+    r'uint (_\d+);\s*\n\s*if \((_\d+)\)\s*\{\s*\1 = 64u \+ \(\(DK_FETCH_TYPE(\d+) >> 25u\) & 31u\);\s*\}\s*else\s*\{\s*\1 = g_UboShared\.v\[(\d+)u\]\.(x);\s*\}\s*\n'
+    r'\s*uint (_\d+) = \(576u \+ \(\1 \* 4u\)\) >> 4u;\s*\n'
+    r'\s*uint (_\d+);\s*\n\s*if \(\2\)\s*\{\s*\7 = 64u \+ \(\(DK_FETCH_TYPE\3 >> 25u\) & 31u\);\s*\}\s*else\s*\{\s*\7 = g_UboShared\.v\[\4u\]\.x;\s*\}\s*\n'
+    r'\s*uint (_\d+) = \(\(576u \+ \(\7 \* 4u\)\) >> 2u\) & 3u;'
+)
+WAVE9_DECL = ('#ifndef SPIRV_CROSS_CONSTANT_ID_1410\n#define SPIRV_CROSS_CONSTANT_ID_1410 31u\n#endif\n'
+              'const uint g_wdWave9Opt = SPIRV_CROSS_CONSTANT_ID_1410;\n')
+
+
+def _with_wave9_opt(text):
+    if 'SPIRV_CROSS_CONSTANT_ID_1410' in text:
+        return text
+    return insert_globals(text, WAVE9_DECL)
 
 
 def pass_vfetch(text):
@@ -3324,14 +3338,15 @@ def pass_vfetch(text):
     word (1380 + k) as constants of the draw, and the host vertex index's offset when it is 0 (1377 bit 0); 0 reads them
     at run time as before. Vertex shaders only."""
     if 'g_ssasrBF' in text or 'g_ssasrVsFlags' in text or (
-            '576u + (g_UboShared.v[' not in text and 'uint(gl_VertexID) + g_UboShared.v[65u].w' not in text):
+            '576u + (g_UboShared.v[' not in text and '576u + (_' not in text and
+            'uint(gl_VertexID) + g_UboShared.v[65u].w' not in text):
         return text
     span = main_span(text)
     if not span:
         return text
     a, b = span
     body = text[a:b]
-    used, types = set(), set()
+    used, wd_used, types = set(), set(), set()
     selk = False
     for m in list(_VF_SITE.finditer(body)):
         k = int(m.group(2)) - 66
@@ -3351,7 +3366,25 @@ def pass_vfetch(text):
                 for bv in re.findall(r'bool (_\d+) = ' + mo.group(1) + r' == [123]u;', body):
                     body = body.replace(f'dk_sel({bv}, ', f'dk_selk(((g_ssasrBF{k} & 134217728u) != 0u), {bv}, ')
                     selk = True
-    for k in sorted(used):
+    for m in list(_VF_BLOCK.finditer(body)):
+        k = int(m.group(3))
+        row = int(m.group(4))
+        if not 0 <= k < 16 or row != 66 + k or k in used:
+            continue
+        wd_used.add(k)
+        hi_v, lo_v = m.group(6), m.group(8)
+        pick = f'dk_pick_uvec4(g_UboShared.v[{hi_v}], uint({lo_v})) & 3u'
+        known = f'((g_wdVfetchFix && ((g_ssasrBF{k} & 128u) != 0u)) ? ((g_ssasrBF{k} >> 24u) & 3u) : ({pick}))'
+        body = body.replace(pick, known)
+        mo = re.search(
+            r'uint (_\d+);\s*\n\s*if \(\(\(DK_FETCH_TYPE' + str(k) + r' >> 24u\) & 1u\) != 0u\)[\s\S]*?' +
+            re.escape(known) + r';\s*\}', body)
+        if mo:
+            for bv in re.findall(r'bool (_\d+) = ' + mo.group(1) + r' == [123]u;', body):
+                body = body.replace(f'dk_sel({bv}, ', f'dk_selk((g_wdVfetchFix && ((g_ssasrBF{k} & 134217728u) != 0u)), {bv}, ')
+                selk = True
+    all_used = used | wd_used
+    for k in sorted(all_used):
         row = 66 + k
         body = body.replace(f'g_UboShared.v[{row}u].x', f'DK_BF_IDX{k}')
         body = body.replace(f'g_UboShared.v[{row}u].y', f'DK_BF_OFF{k}')
@@ -3365,7 +3398,7 @@ def pass_vfetch(text):
     vbase = base in body
     if vbase:
         body = body.replace(base, 'uint(gl_VertexID) + (((g_ssasrVsFlags & 1u) != 0u) ? 0u : g_UboShared.v[65u].w)')
-    if not used and not types and not vbase:
+    if not all_used and not types and not vbase:
         return text
     decl = ''
     if vbase:
@@ -3373,15 +3406,18 @@ def pass_vfetch(text):
                  'const uint g_ssasrVsFlags = SPIRV_CROSS_CONSTANT_ID_1377;\n')
     if selk:
         decl += ('uint dk_selk(bool fold, bool c, uint a, uint b) { return fold ? (c ? a : b) : mix(b, a, c); }\n')
-    for k in sorted(used):
+    if wd_used:
+        decl += 'const bool g_wdVfetchFix = (g_wdWave9Opt & 1u) != 0u;\n'
+    for k in sorted(all_used):
         row = 66 + k
+        g = 'g_wdVfetchFix && ' if k in wd_used else ''
         decl += (f'#ifndef SPIRV_CROSS_CONSTANT_ID_{1361 + k}\n#define SPIRV_CROSS_CONSTANT_ID_{1361 + k} 0u\n#endif\n'
                  f'const uint g_ssasrBF{k} = SPIRV_CROSS_CONSTANT_ID_{1361 + k};\n'
-                 f'#define DK_BF_IDX{k} (((g_ssasrBF{k} & 32u) != 0u) ? (64u + (g_ssasrBF{k} & 31u)) : '
+                 f'#define DK_BF_IDX{k} (({g}((g_ssasrBF{k} & 32u) != 0u)) ? (64u + (g_ssasrBF{k} & 31u)) : '
                  f'g_UboShared.v[{row}u].x)\n'
-                 f'#define DK_BF_OFF{k} (((g_ssasrBF{k} & 64u) != 0u) ? ((g_ssasrBF{k} >> 8u) & 255u) : '
+                 f'#define DK_BF_OFF{k} (({g}((g_ssasrBF{k} & 64u) != 0u)) ? ((g_ssasrBF{k} >> 8u) & 255u) : '
                  f'g_UboShared.v[{row}u].y)\n'
-                 f'#define DK_BF_STRIDE{k} (((g_ssasrBF{k} & 64u) != 0u) ? ((g_ssasrBF{k} >> 16u) & 255u) : '
+                 f'#define DK_BF_STRIDE{k} (({g}((g_ssasrBF{k} & 64u) != 0u)) ? ((g_ssasrBF{k} >> 16u) & 255u) : '
                  f'g_UboShared.v[{row}u].z)\n')
     for k in sorted(types):
         # port 461 (the ultimate base): fetches 4-8 take port 419's ids (980-984, pass fetchspec's), 9-15 1389-1395, so
@@ -3391,7 +3427,55 @@ def pass_vfetch(text):
                  f'const uint g_ssasrFetchType{k} = SPIRV_CROSS_CONSTANT_ID_{c};\n'
                  f'#define DK_FETCH_TYPE{k} ((g_ssasrFetchType{k} != 0u) ? (g_ssasrFetchType{k} - 1u) : '
                  f'g_UboShared.v[{66 + k}u].w)\n')
-    return insert_before_main(text[:a] + body + text[b:], decl)
+    out_text = insert_before_main(text[:a] + body + text[b:], decl)
+    return _with_wave9_opt(out_text) if wd_used else out_text
+
+
+_VF_BASE_ADDR = re.compile(r'uint (_\d+) = \(g_UboShared\.v\[(\d+)u\]\.([xyzw]) \+ (_\d+)\) >> 2u;')
+_VF_OFF_ADDR = re.compile(r'uint (_\d+) = (\(g_UboShared\.v\[(\d+)u\]\.([xyzw]) \+ \((_\d+) \+ (4|8|12)u\)\) >> 2u);')
+
+
+def pass_vfetch_addr(text):
+    """Wave 9 (1410 bit 1): (base + (off + 4*k)) >> 2u == ((base + off) >> 2u) + k when base decl dominates cleanly."""
+    if 'g_wdVfetchAddr' in text or '>> 2u;' not in text:
+        return text
+    span = main_span(text)
+    if not span:
+        return text
+    a, b = span
+    body = text[a:b]
+    aligned = {m.group(1) for m in re.finditer(r'\buint (_\d+) = [^;]*(?:\* 4u\)|& 4294967292u)[^;]*;', body)}
+    if not aligned:
+        return text
+    bases = {}
+    for mb in _VF_BASE_ADDR.finditer(body):
+        if mb.group(4) in aligned:
+            bases.setdefault((mb.group(2), mb.group(3), mb.group(4)), []).append((mb.end(), mb.group(1)))
+    if not bases:
+        return text
+    changed = 0
+
+    def sub_off(mo):
+        nonlocal changed
+        key = (mo.group(3), mo.group(4), mo.group(5))
+        cands = bases.get(key)
+        if not cands:
+            return mo.group(0)
+        prev = [c for c in cands if c[0] <= mo.start()]
+        if not prev:
+            return mo.group(0)
+        end_pos, base_var = prev[-1]
+        between = body[end_pos:mo.start()]
+        if '{' in between or '}' in between:
+            return mo.group(0)
+        changed += 1
+        return f'uint {mo.group(1)} = g_wdVfetchAddr ? ({base_var} + {int(mo.group(6)) // 4}u) : ({mo.group(2)});'
+
+    new_body = _VF_OFF_ADDR.sub(sub_off, body)
+    if not changed:
+        return text
+    out_text = insert_before_main(text[:a] + new_body + text[b:], 'const bool g_wdVfetchAddr = (g_wdWave9Opt & 2u) != 0u;\n')
+    return _with_wave9_opt(out_text)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -4666,6 +4750,84 @@ def pass_clampcensus(text):
     return insert_globals(text, CLAMPC_DECL)
 
 
+_FS_ORIGIN0_RE = re.compile(
+    r'\(g_sasrtFaceSign != 0u\) \? \(\(floatBitsToUint\(\(\(\(\(gl_FragCoord\.xy / vec2\(\(g_sasrtOneX \? 1\.0 : uintBitsToFloat\(g_UboShared\.v\[\d+u\]\.[xyzw]\)\)\)\) - vec2\(0\.5\)\) - vec2\(\(\(g_ssasrOrigin0 != 0u\) \? 0\.0 : uintBitsToFloat\(g_UboShared\.v\[\d+u\]\.[xyzw]\)\), (?:_\d+|\(\(g_ssasrOrigin0 != 0u\) \? 0\.0 : uintBitsToFloat\(g_UboShared\.v\[\d+u\]\.[xyzw]\)\))\)\) \* vec2\(dk_sel\(gl_FrontFacing, 1\.0, \(-1\.0\)\), 1\.0\)\)\.x\) >> 31u\) == 0u\)'
+)
+
+
+def pass_facesign_origin0(text):
+    """Wave 9 (1410 bit 2): when OneX=1 and Origin0=1, signbit((gl_FragCoord.x - 0.5) * (FrontFacing?1:-1)) == FrontFacing."""
+    if 'g_sasrtFaceSign' not in text or 'g_sasrtOneX' not in text or 'g_ssasrOrigin0' not in text or 'g_wdFaceOrig0' in text:
+        return text
+    if not _FS_ORIGIN0_RE.search(text):
+        return text
+    new_text = _FS_ORIGIN0_RE.sub(
+        lambda m: '(g_sasrtFaceSign != 0u) ? ((g_wdFaceOrig0 && g_sasrtOneX && (g_ssasrOrigin0 != 0u)) ? gl_FrontFacing : ' +
+        m.group(0)[len('(g_sasrtFaceSign != 0u) ? '):] + ')', text)
+    if new_text == text:
+        return text
+    out_text = insert_before_main(new_text, 'const bool g_wdFaceOrig0 = (g_wdWave9Opt & 4u) != 0u;\n')
+    return _with_wave9_opt(out_text)
+
+
+def pass_fetchconv_tern(text):
+    """Wave 9 (1410 bit 3): convert dk_sel() on fetchconv sign/gamma variables to ternary ?: for uam fold & predication."""
+    if 'g_sasrtConvKnown' not in text or 'g_wdFetchConvTern' in text:
+        return text
+    fcvars = set(re.findall(r'^\s*uint (_\d+) = \(?g_sasrtConvKnown', text, re.M))
+    if not fcvars:
+        return text
+    for _ in range(2):
+        for v, rhs in re.findall(r'^\s*uint (_\d+) = ([^;]+);', text, re.M):
+            if any(re.search(r'\b' + fv + r'\b', rhs) for fv in fcvars):
+                fcvars.add(v)
+    pat = re.compile(r'\b(?:' + '|'.join(sorted(fcvars, key=len, reverse=True)) + r')\b')
+    out, i, changed = [], 0, 0
+    for m in re.finditer(r'\bdk_sel\(', text):
+        if m.start() < i:
+            continue
+        end = matching(text, m.end() - 1, '(', ')')
+        if end < 0:
+            continue
+        args = _split_args(text[m.end():end])
+        if len(args) == 3 and pat.search(args[0]):
+            c, ta, tb = args[0].strip(), args[1].strip(), args[2].strip()
+            orig = text[m.start():end + 1]
+            out.append(text[i:m.start()] + f'(g_wdFetchConvTern ? (({c}) ? ({ta}) : ({tb})) : {orig})')
+            i = end + 1
+            changed += 1
+    if not changed:
+        return text
+    out.append(text[i:])
+    out_text = insert_before_main(''.join(out), 'const bool g_wdFetchConvTern = (g_wdWave9Opt & 8u) != 0u;\n')
+    return _with_wave9_opt(out_text)
+
+
+_V4_LIT_SCALAR_RE = re.compile(
+    r'\bvec4\((-?\d+(?:\.\d+)?(?:e[+-]?\d+)?),\s*(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?),\s*'
+    r'(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?),\s*(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)\)\.([xyzw])\b'
+)
+_BOOL_TAUT_RE = re.compile(r'(?<![!\w.])((?:!\s*)?_\d+)\s*(&&|\|\|)\s*\1(?![\w.])')
+
+
+def pass_pre_cleanup(text):
+    """Wave 9: fold exact tautologies (`_X && _X`, pure literal `vec4(...).c`) before pass_preshader."""
+    span = main_span(text)
+    if not span:
+        return text
+    a, b = span
+    body = text[a:b]
+    new_body = _BOOL_TAUT_RE.sub(lambda m: m.group(1), body)
+    new_body = _V4_LIT_SCALAR_RE.sub(
+        lambda m: (f'({m.group("xyzw".index(m.group(5)) + 1)})'
+                   if m.group('xyzw'.index(m.group(5)) + 1).startswith('-')
+                   else m.group('xyzw'.index(m.group(5)) + 1)),
+        new_body)
+    if new_body == body:
+        return text
+    return text[:a] + new_body + text[b:]
+
+
 PASSES = [
     ('scalecodes', pass_scalecodes),
     ('scale1', pass_scale1),
@@ -4717,6 +4879,7 @@ PASSES = [
     ('stack3d', pass_stack3d),  # sasrt-nx (2026-11-08): the third GPU round, constants 934-936
     ('fetchendian', pass_fetchendian),  # sasrt-nx (2026-11-08): the third GPU round, constants 937-939
     ('vfetch', pass_vfetch),  # ssasr-nx (2026-11-30): the shader census, constants 1361-1377, 980-984, 1389-1395 (A/B 308-311)
+    ('vfetch_addr', pass_vfetch_addr),  # watchdogs-nx Wave 9: constant 1410 bit 1 (A/B 414)
     ('expfmt', pass_expfmt),  # sasrt-nx (2026-11-08): the third GPU round, constants 940-943
     ('logrsqabs', pass_logrsqabs),  # asura-nx: avoid NaN on negative log2/inversesqrt inputs (ASURA_LOG_RSQ_ABS=1)
     ('vskill', pass_vskill),  # vivapinata-nx (2026-11-03): last
@@ -4725,6 +4888,9 @@ PASSES = [
     ('twinsel', pass_twinsel),  # banjo-nx (2026-11-23): the listed pixel shaders (tools/twinsel_shaders.txt), no constant
     ('fixed16bias', pass_fixed16bias),  # asura-nx: fmt 5 ColorExpBias [-32, 32] clamp when 927 == 2 (ASURA_GLSL_FIXED16_BIAS=1)
     ('rcpzero', pass_rcpzero),  # S4ep2-XBLA-nx (after its 0.5.1): S4EP2_GLSL_RCPZERO=1 only, no constant
+    ('facesign_origin0', pass_facesign_origin0),  # watchdogs-nx Wave 9: constant 1410 bit 2 (A/B 415)
+    ('fetchconv_tern', pass_fetchconv_tern),  # watchdogs-nx Wave 9: constant 1410 bit 3 (A/B 416)
+    ('pre_cleanup', pass_pre_cleanup),  # watchdogs-nx Wave 9: tautology/literal cleanup before preshader
     ('preshader', pass_preshader),  # ssasr-nx (2026-12-01): constants 1406 (A/B 334) and 1408; before fltneg
     ('clampcensus', pass_clampcensus),  # ssasr-nx (2026-12-01): constant 1409, a test (off); before fltneg
     ('fltneg', pass_fltneg),  # ssasr-nx (2026-12-01): constant 1403 (A/B 331), both stages
@@ -4748,6 +4914,10 @@ STAGE_OF['rcpzero'] = 'frag'  # S4ep2-XBLA-nx
 STAGE_OF['dmc_pwl_fast'] = 'frag'  # dmc_devil-nx
 STAGE_OF['scalespec'] = 'frag'  # ssasr-nx (2026-11-30): the words are the pixel shader's fetches'
 STAGE_OF['vfetch'] = 'vert'  # ssasr-nx (2026-11-30): bound fetches are the vertex shader's
+STAGE_OF['vfetch_addr'] = 'vert'  # watchdogs-nx Wave 9
+STAGE_OF['facesign_origin0'] = 'frag'  # watchdogs-nx Wave 9
+STAGE_OF['fetchconv_tern'] = 'frag'  # watchdogs-nx Wave 9
+STAGE_OF['pre_cleanup'] = 'frag'  # watchdogs-nx Wave 9
 STAGE_OF['sizert'] = 'frag'  # ssasr-nx (2026-11-30): constant 1360 is set for the pixel shader
 STAGE_OF['porigin'] = 'frag'  # ssasr-nx (2026-11-30): constant 1378 is set for the pixel shader
 STAGE_OF['layers'] = 'frag'  # ssasr-nx (2026-12-01): the pixel shader's fetches

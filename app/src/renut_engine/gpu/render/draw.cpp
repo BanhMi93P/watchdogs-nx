@@ -10201,6 +10201,10 @@ bool SsasrPreshaderOn() {
   static const bool on = REXCVAR_GET(ssasr_gpu_preshader);
   return SsasrSunOn(on, 334);
 }
+REXCVAR_DEFINE_BOOL(watchdogs_gpu_wave9_shaders, true, "WatchDogs/GPU",
+                    "deko3d: enable Wave 9 pixel-identical GLSL passes (1410 bits 0..3; A/B 413-416, batch 450)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 [[gnu::always_inline]] inline SasrtSpecWords SasrtSpecWordsOf(const SharedConstants &sc, const ShaderCacheEntry *vs_entry,
                                                               const ShaderCacheEntry *ps_entry,
                                                               const FloatConstants *vsc = nullptr,
@@ -10427,6 +10431,20 @@ bool SsasrPreshaderOn() {
   static const bool clamp_census = REXCVAR_GET(ssasr_diag_clamp_census);
   if (ps_entry && clamp_census)
     s.w[35] |= 128u;  // 1409
+  // watchdogs-nx Wave 9: constant 1410 off-mask in sasrt_words[35] bits 8..12 (A/B 413..416, batch 450).
+  static const bool w9_shaders_on = REXCVAR_GET(watchdogs_gpu_wave9_shaders);
+  const int ab = banjo::renut_gpu::g_ab_off_plain;
+  uint32_t w9_off = (!w9_shaders_on || ab == 450) ? 0x1Fu : 0u;
+  if (ab == 413)
+    w9_off |= 1u;
+  else if (ab == 414)
+    w9_off |= 2u;
+  else if (ab == 415)
+    w9_off |= 4u;
+  else if (ab == 416)
+    w9_off |= 8u;
+  if (w9_off)
+    s.w[35] |= (w9_off << 8);
 #endif
   return s;
 }
@@ -13938,7 +13956,7 @@ REXCVAR_DEFINE_BOOL(asura_renut_clear_binds_cleared_only, false, "Banjo/Renut",
     .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
 inline bool AsuraClearBindsClearedOnlyOn() {
   static const bool on = REXCVAR_GET(asura_renut_clear_binds_cleared_only);
-  return on;
+  return on && banjo::renut_gpu::g_ab_off_plain != 420 && banjo::renut_gpu::g_ab_off_plain != 450;
 }
 bool ClearRepeatOn() {
   static const bool on = REXCVAR_GET(banjo_renut_clear_repeat);
@@ -14725,7 +14743,11 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // draw that samples finds its slots' last answers still in the block (FillTextures put the defaults back in every
   // slot the last call set and pushed them, and the next draw set and pushed them again, at every change of kind).
   if (TrySkipWatchdogsDepthRestoreDrawLocked(device, targets, ps, texture_mask)) {
-    InvalidateFastDrawLocked();
+    // Wave 9 (A/B 419, batch 450): only clear active fast-draw state without wiping g_fast_pipeline_generation.
+    if (banjo::renut_gpu::g_ab_off_plain == 419 || banjo::renut_gpu::g_ab_off_plain == 450)
+      InvalidateFastDrawLocked();
+    else
+      g_fast.valid = false;
     return 1;
   }
   const bool skip_textures = textures_inputs && texture_mask == 0 &&
@@ -17755,13 +17777,18 @@ bool PingPongCoverLocked(const GuestDevice &device, const DrawCall &call, const 
                          const VertexDeclarationRecord *declaration, const u32 *shader_strides, const Targets &t,
                          plume::RenderRect &cover) {
   constexpr uint64_t kFullScreenVs = 0xA2FA447B39FB3C75ull;
+  constexpr uint64_t kWdRectVs = 0xF8C8C9385D039F4Aull;   // in.xy * c74.xy + c74.zw
+  constexpr uint64_t kWdFlipYVs = 0x793395BDBC0250CAull;  // (in.x, -in.y)
+  const bool is_wd_rect = vs.hash == kWdRectVs;
+  const bool is_wd_flipy = vs.hash == kWdFlipYVs;
+  const bool is_fs_vs = vs.hash == kFullScreenVs || is_wd_rect || is_wd_flipy;
   // (The game draws its rectangle from memory it passes with the call, DrawPrimitiveUP: GetStreamSource gives the copy taken
   // at the call, which is what the GPU reads.)
-  if (vs.hash != kFullScreenVs || call.primitive != kRectangleList || call.indexed || call.count != 3 ||
+  if (!is_fs_vs || call.primitive != kRectangleList || call.indexed || call.count != 3 ||
       call.tessellation || t.color_count != 1 || !t.colors[0] || t.colors[0]->depth ||
       t.colors[0]->samples != plume::RenderSampleCount::COUNT_1 || t.colors[0]->scale.Factor() != 1.0f || !declaration) {
     static u32 logged = 0;  // diagnostic: the first refusals of the full-screen shader, with what the test compared
-    if (vs.hash == kFullScreenVs && LogLimited(logged, 12))
+    if (is_fs_vs && LogLimited(logged, 12))
       RGPU_INFO("[renut] post ping-pong: cover refused: vs {:016X} prim {} indexed {} count {} tess {} colours {} depth {} "
                 "samples {} scale {} declaration {}", vs.hash, call.primitive, call.indexed, call.count,
                 call.tessellation, t.color_count, t.color_count && t.colors[0] ? t.colors[0]->depth : false,
@@ -17773,6 +17800,12 @@ bool PingPongCoverLocked(const GuestDevice &device, const DrawCall &call, const 
     return PingPongWhy(1);
   const d3d::Device &dev = device.dev();
   const d3d::ControlPacket &cp = dev.m_ControlPacket;
+  const float c74x = is_wd_rect ? float(dev.m_Constants.VertexShaderF[74][0]) : 1.0f;
+  const float c74y = is_wd_rect ? float(dev.m_Constants.VertexShaderF[74][1]) : (is_wd_flipy ? -1.0f : 1.0f);
+  const float c74z = is_wd_rect ? float(dev.m_Constants.VertexShaderF[74][2]) : 0.0f;
+  const float c74w = is_wd_rect ? float(dev.m_Constants.VertexShaderF[74][3]) : 0.0f;
+  if (!std::isfinite(c74x) || !std::isfinite(c74y) || !std::isfinite(c74z) || !std::isfinite(c74w))
+    return PingPongWhy(8);
   const u32 color_control = u32(cp.ColorControl);
   if (((color_control & 8u) && (color_control & 7u) != 7u) || ((color_control >> 4) & 1u))
     return PingPongWhy(2);  // an alpha test that can fail, or alpha to coverage
@@ -17800,7 +17833,8 @@ bool PingPongCoverLocked(const GuestDevice &device, const DrawCall &call, const 
     const u8 *v = src.data + size_t(call.start_vertex + i) * src.stride;
     const u32 xw = (u32(v[0]) << 24) | (u32(v[1]) << 16) | (u32(v[2]) << 8) | v[3];
     const u32 yw = (u32(v[4]) << 24) | (u32(v[5]) << 16) | (u32(v[6]) << 8) | v[7];
-    const float x = std::bit_cast<float>(xw), y = std::bit_cast<float>(yw);
+    const float ix = std::bit_cast<float>(xw), iy = std::bit_cast<float>(yw);
+    const float x = ix * c74x + c74z, y = iy * c74y + c74w;
     if ((x != -1.0f && x != 1.0f) || (y != -1.0f && y != 1.0f)) {
       // ssasr-nx (2026-11-28, diagnostic): the corners the game drew instead (the post passes' refusals: item 3).
       static u32 corner_logged = 0;
@@ -21529,7 +21563,8 @@ REXCVAR_DEFINE_BOOL(ssasr_handover_pingpong, false, "SSASR/GPU",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool SsasrPingPongOn() {
   static const bool on = REXCVAR_GET(ssasr_handover_pingpong) && IsDeko3D();
-  return on && banjo::renut_gpu::g_ab_off_plain != 303;
+  const int ab = banjo::renut_gpu::g_ab_off_plain;
+  return on && ab != 303 && ab != 421 && ab != 450;
 }
 bool SsasrPingPongKeyOn() {  // port 454
   static const bool on = REXCVAR_GET(ssasr_handover_pingpong) && IsDeko3D();

@@ -8,6 +8,11 @@
 #include "cpu/banjo_enhancements.h"
 #include "renut_engine/gpu/ultimate.h"  // sasrt-nx (2026-11-11, port 82; its GPU list's row 4; UNTESTED): CullBothOn
 
+#if defined(PLUME_DEKO3D)
+REXCVAR_DECLARE(bool, watchdogs_deko3d_direct_cache_read);
+REXCVAR_DECLARE(bool, asura_deko3d_vtx_state_dedupe);
+#endif
+
 REXCVAR_DEFINE_BOOL(sasrt_gpu_skip_inert_draws, true, "SASRT/GPU",
                     "Renut's renderer (GPU round of 2026-11-08, item 0, A/B 90): a draw that can write nothing (no colour "
                     "channel in its colour mask, no depth write, no stencil operation, no memory export in either "
@@ -706,6 +711,7 @@ void RefreshEffective() {
     // sasrt-nx (2026-11-22, the base port of the render-thread rounds 2-4): each item's own target (AbTargetOf), and
     // 241-243 for each round's items at once. kAbRtGroup (port 54's round) stays that round's two items alone.
     const bool on = g_latched.on[i] && ab != AbTargetOf(i) &&
+                    !(ab == 450 && i == kLazyDepth) &&
                     !(ab == kAbRtGroup && i >= kRtRestoreCandidates && i < kRt2First) &&
                     !(ab == kAbRt2Group && i >= kRt2First && i < kRt3First) &&
                     !(ab == kAbRt3Group && i >= kRt3First && i < kRt4First) && !(ab == kAbRt4Group && i >= kRt4First);
@@ -731,14 +737,19 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_cached_commands_with_stage, true, "Banjo/Enhanc
 
 void ApplyPlume() {
 #if defined(PLUME_DEKO3D)
+  const int ab = banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed);
   {
     static const bool cached = REXCVAR_GET(banjo_deko3d_cached_commands);
     static const bool with_stage = REXCVAR_GET(banjo_deko3d_cached_commands_with_stage);
     plume::g_deko3dOptions.cachedCommands =
         (cached || (with_stage && banjo::renut_gpu::record::StageActive())) &&
-        banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 173;  // banjo-nx (2026-11-21)
+        ab != 173;  // banjo-nx (2026-11-21)
   }
   plume::g_deko3dCounts = banjo::renut_gpu::Latch().counts;  // banjo-nx (2026-11-20): plume's stats bumps
+  plume::g_deko3dOptions.directCacheRead =
+      REXCVAR_GET(watchdogs_deko3d_direct_cache_read) && ab != 411 && ab != 450;  // watchdogs-nx Wave 9
+  plume::g_deko3dOptions.vtxStateChecked =
+      REXCVAR_GET(asura_deko3d_vtx_state_dedupe) && ab != 412 && ab != 450;  // watchdogs-nx Wave 9 (asura-nx)
   plume::g_deko3dOptions.preciseDepthResolve = On(kPreciseDepth);
   plume::g_deko3dOptions.decompressMerge = On(kDecompressMerge);
   plume::g_deko3dOptions.readbackMerge = On(kReadbackMerge);
@@ -813,6 +824,20 @@ const char *AbName(int target) {
   case 336: return "the preshader's reciprocals by the GPU's model (ssasr_gpu_preshader_rcp)";
   case 337: return "the scan-out through the gamma table by the compute engine (ssasr_present_compute)";
   case 327: return "the shader-cost batch 2 (317-326) all at once";
+  // watchdogs-nx Wave 9: pixel-identical GPU & shader optimizations (A/B 410..421, master batch 450)
+  case 410: return "cached specialised pipelines built synchronously (watchdogs_renut_spec_cached_sync)";
+  case 411: return "cached DKSH reads synchronous via g_cacheLookup (watchdogs_deko3d_direct_cache_read)";
+  case 412: return "vertex attribute/buffer state bind dedupe (asura_deko3d_vtx_state_dedupe)";
+  case 413: return "bound-fetch VS spec constant & endian fold fix (watchdogs_gpu_vfetch_spec_fix)";
+  case 414: return "vertex fetch dword address increment reuse (watchdogs_gpu_vfetch_addr)";
+  case 415: return "facesign simplified to gl_FrontFacing at OneX+Origin0 (watchdogs_gpu_facesign_origin0)";
+  case 416: return "fetchconv constant-known selects as ternary ?: (watchdogs_gpu_fetchconv_tern)";
+  case 417: return "reserved Wave 9 shader slot 417";
+  case 418: return "reserved Wave 9 shader slot 418";
+  case 419: return "depth-restore skip clears fast state without generation wipe (watchdogs_renut_fast_skip_no_invalidate)";
+  case 420: return "clears bind only cleared attachments (asura_renut_clear_binds_cleared_only)";
+  case 421: return "fullscreen resolve hand-over ping-pong (ssasr_handover_pingpong)";
+  case 450: return "Wave 9 pixel-identical GPU & shader batch (410-421, 104)";
   default: return nullptr;
   }
 }
