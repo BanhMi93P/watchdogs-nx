@@ -3099,6 +3099,16 @@ void NoteDepthDirtyRect(HostSurface *d, const plume::RenderRect &host_scissor) {
 
 bool RestoreDepthFromColorLocked(HostSurface *depth, HostSurface *color);  // sasrt-nx (2026-10-20): below
 
+REXCVAR_DEFINE_BOOL(watchdogs_renut_depth_backup_copy, false, "WatchDogs/GPU",
+                    "Snapshot full single-sampled depth-stencil targets during depth-words resolve and restore "
+                    "via copyTextureRegion instead of the multi-pass depth+stencil restore shader. Read at start.")
+    .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
+
+inline bool WatchdogsDepthBackupCopyOn() {
+  static const bool on = REXCVAR_GET(watchdogs_renut_depth_backup_copy);
+  return on;
+}
+
 // blur-nx (2026-11-13, #55): GatherTargets on the target words (draw.h kResolveTargetWords: the four render targets,
 // then the depth-stencil surface), as a queued clear keeps them.
 bool GatherTargetsWords(const u32 *words, Targets &t);
@@ -15382,7 +15392,28 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       g_blur_color_write_last = g_surface_write_seq;  // blur-nx (2026-11-11, port 76; its key 220)
       if (AsuraViewSync32bppOn()) [[unlikely]]
         targets.colors[i]->synced_view = nullptr;  // asura-nx: it holds its own pixels again
+      targets.colors[i]->depth_words_restore_src = nullptr;
+      targets.colors[i]->depth_words_restore_seq = 0;
     }
+  if (WatchdogsDepthBackupCopyOn() && targets.color_count == 1 && f.kp_hot.color_count >= 1 &&
+      (f.kp_hot.color_mask & 0xFu) == 0xFu && f.kp && (f.kp->blend_control[0] & 0x1FFF1FFFu) == 0x00010001u &&
+      device_ps != nullptr && f.alpha_test_func == 7u) {
+    const u32 ps_mask = f.texture_mask & 0xFFFFu;
+    if (std::popcount(ps_mask) == 1) {
+      HostTexture *bound = f.fx[std::countr_zero(ps_mask)].transition[0];
+      HostTexture *owner = bound ? bound->depth_words_owner : nullptr;
+      if (owner && owner->depth_backup && owner->depth_backup->texture && owner->depth_backup_seq != 0 &&
+          targets.colors[0]->scale == owner->scale && targets.colors[0]->width >= owner->width &&
+          targets.colors[0]->height >= owner->height && f.viewport.viewport.x <= 1.0f &&
+          f.viewport.viewport.y <= 1.0f && f.viewport.viewport.width >= float(owner->width) - 0.5f &&
+          f.viewport.viewport.height >= float(owner->height) - 0.5f && f.viewport.scissor.left <= 0 &&
+          f.viewport.scissor.top <= 0 && f.viewport.scissor.right >= int32_t(owner->width) &&
+          f.viewport.scissor.bottom >= int32_t(owner->height)) {
+        targets.colors[0]->depth_words_restore_src = owner;
+        targets.colors[0]->depth_words_restore_seq = owner->depth_backup_seq;
+      }
+    }
+  }
   if (targets.depth) {
     const u32 dc = f.kp_hot.depth_control;
     if (targets.depth == g_ui_depth_diag && (dc & 3u)) [[unlikely]]
@@ -18489,7 +18520,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   } else {
     bool all_memo = false;
     texture_fill_before = g_texture_fills;
-    FillTextures(device, texture_mask, sc, targets_reuse_on ? treuse.fx : nullptr,
+    FillTextures(device, texture_mask, sc, (targets_reuse_on || WatchdogsDepthBackupCopyOn()) ? treuse.fx : nullptr,
                  targets_reuse_on ? &all_memo : nullptr, draw_fetches.f, &texture_words_same, draw_filters);
     if (targets_reuse_on)
       treuse.seq = all_memo ? chain.seq : 0;
@@ -19333,7 +19364,28 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
       g_blur_color_write_last = g_surface_write_seq;  // blur-nx (2026-11-11, port 76; its key 220)
       if (AsuraViewSync32bppOn()) [[unlikely]]
         targets.colors[i]->synced_view = nullptr;  // asura-nx: it holds its own pixels again
+      targets.colors[i]->depth_words_restore_src = nullptr;
+      targets.colors[i]->depth_words_restore_seq = 0;
     }
+  if (WatchdogsDepthBackupCopyOn() && targets.color_count == 1 && key.color_count >= 1 &&
+      (key.color_mask & 0xFu) == 0xFu && (key.blend_control[0] & 0x1FFF1FFFu) == 0x00010001u && ps != nullptr &&
+      sc.alpha_test_func == 7u) {
+    const u32 ps_mask = texture_mask & 0xFFFFu;
+    if (std::popcount(ps_mask) == 1) {
+      HostTexture *bound = treuse.fx[std::countr_zero(ps_mask)].transition[0];
+      HostTexture *owner = bound ? bound->depth_words_owner : nullptr;
+      if (owner && owner->depth_backup && owner->depth_backup->texture && owner->depth_backup_seq != 0 &&
+          targets.colors[0]->scale == owner->scale && targets.colors[0]->width >= owner->width &&
+          targets.colors[0]->height >= owner->height && viewport.viewport.x <= 1.0f &&
+          viewport.viewport.y <= 1.0f && viewport.viewport.width >= float(owner->width) - 0.5f &&
+          viewport.viewport.height >= float(owner->height) - 0.5f && viewport.scissor.left <= 0 &&
+          viewport.scissor.top <= 0 && viewport.scissor.right >= int32_t(owner->width) &&
+          viewport.scissor.bottom >= int32_t(owner->height)) {
+        targets.colors[0]->depth_words_restore_src = owner;
+        targets.colors[0]->depth_words_restore_seq = owner->depth_backup_seq;
+      }
+    }
+  }
   if (targets.depth) {
     const u32 dc = key.depth_control;
     if (targets.depth == g_ui_depth_diag && (dc & 3u)) [[unlikely]]
@@ -20889,6 +20941,8 @@ void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, co
     g_blur_color_write_last = c->write_seq;  // blur-nx (2026-11-11, port 76; its key 220)
     if (AsuraViewSync32bppOn()) [[unlikely]]
       c->synced_view = nullptr;  // asura-nx
+    c->depth_words_restore_src = nullptr;
+    c->depth_words_restore_seq = 0;
     if (EdramCarryOn()) [[unlikely]]
       NoteEdramCarryClearLocked(c);  // port 179 (from fnxf_xiii; banjo_renut_edram_carry)
     g_clears_whole += is_whole;
@@ -21246,6 +21300,103 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
   TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
   if (split) [[unlikely]]  // the move to shader read apart from the clear and what follows
     gpu_profile::Mark(s, SasrtResolvePartLabel(surface, 3));
+
+  if (WatchdogsDepthBackupCopyOn() && !slice_fb) {
+    const uint32_t surf_alloc_w = surface->scale.Size(surface->width);
+    const uint32_t surf_alloc_h = surface->scale.Size(surface->height);
+    const int32_t src_w = src.x2 - src.x1;
+    const int32_t src_h = src.y2 - src.y1;
+    const bool rect_ok = src.x1 >= 0 && src.y1 >= 0 && src_w > 0 && src_h > 0 && dest_x >= 0 && dest_y >= 0 &&
+                         uint32_t(dest_x + src_w) <= dest->width && uint32_t(dest_y + src_h) <= dest->height &&
+                         surface->scale.Size(uint32_t(src.x2)) <= surf_alloc_w &&
+                         surface->scale.Size(uint32_t(src.y2)) <= surf_alloc_h;
+    const bool full_rect =
+        rect_ok && dest_x == 0 && dest_y == 0 && src_w == i32(dest->width) && src_h == i32(dest->height);
+    const bool h_strip = rect_ok && !full_rect && dest_y == 0 && src_h == i32(dest->height);
+    const bool v_strip = rect_ok && !full_rect && dest_x == 0 && src_w == i32(dest->width);
+    const bool can_backup = words && surface->samples == plume::RenderSampleCount::COUNT_1 &&
+                            (full_rect || h_strip || v_strip) && surface->scale == dest->scale && surface->texture &&
+                            cmd;
+    if (can_backup) {
+      if (!dest->depth_backup || !dest->depth_backup->texture || dest->depth_backup->alloc_width != dest->alloc_width ||
+          dest->depth_backup->alloc_height != dest->alloc_height || dest->depth_backup->host_format != surface->format ||
+          dest->depth_backup_samples != surface->samples) {
+        if (dest->depth_backup) {
+          InvalidateDepthBackupOwnerLocked(dest);
+          Video::RetireLocked(std::move(dest->depth_backup->texture));
+          dest->depth_backup.reset();
+        }
+        dest->depth_backup_seq = 0;
+        dest->depth_backup_valid_w = 0;
+        dest->depth_backup_valid_h = 0;
+        auto backup = std::make_unique<HostTexture>();
+        backup->width = dest->width;
+        backup->height = dest->height;
+        backup->scale = dest->scale;
+        backup->alloc_width = dest->alloc_width;
+        backup->alloc_height = dest->alloc_height;
+        backup->host_format = surface->format;
+        backup->dimension = TextureDimension::Tex2D;
+        plume::RenderTextureDesc bdesc = plume::RenderTextureDesc::Texture2D(
+            dest->alloc_width, dest->alloc_height, 1, surface->format);
+        bdesc.flags |= plume::RenderTextureFlag::DEPTH_TARGET;
+        backup->texture = s.device->createTexture(bdesc);
+        if (backup->texture) {
+          backup->texture->setName("watchdogs depth backup");
+          dest->depth_backup = std::move(backup);
+          dest->depth_backup_samples = surface->samples;
+        }
+      }
+      if (dest->depth_backup && dest->depth_backup->texture) {
+        TransitionSurfaceLocked(surface, plume::RenderTextureLayout::COPY_SOURCE);
+        TransitionTextureLocked(dest->depth_backup.get(), plume::RenderTextureLayout::COPY_DEST);
+        const plume::RenderBox box(int32_t(surface->scale.Size(uint32_t(src.x1))),
+                                   int32_t(surface->scale.Size(uint32_t(src.y1))),
+                                   int32_t(surface->scale.Size(uint32_t(src.x2))),
+                                   int32_t(surface->scale.Size(uint32_t(src.y2))));
+        cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(dest->depth_backup->texture.get()),
+                               plume::RenderTextureCopyLocation::Subresource(surface->texture.get()),
+                               dest->scale.Size(uint32_t(dest_x)), dest->scale.Size(uint32_t(dest_y)), 0, &box);
+        TransitionTextureLocked(dest->depth_backup.get(), plume::RenderTextureLayout::COPY_SOURCE);
+        static uint64_t g_depth_backup_seq = 0;
+        if (full_rect) {
+          dest->depth_backup_valid_w = dest->width;
+          dest->depth_backup_valid_h = dest->height;
+          dest->depth_backup_seq = ++g_depth_backup_seq;
+        } else if (h_strip) {
+          if (dest_x == 0) {
+            dest->depth_backup_valid_w = uint32_t(src_w);
+            dest->depth_backup_valid_h = dest->height;
+            dest->depth_backup_seq = 0;
+          } else if (dest->depth_backup_valid_h == dest->height && uint32_t(dest_x) <= dest->depth_backup_valid_w) {
+            dest->depth_backup_valid_w = std::max(dest->depth_backup_valid_w, uint32_t(dest_x + src_w));
+            dest->depth_backup_seq = (dest->depth_backup_valid_w >= dest->width) ? ++g_depth_backup_seq : 0;
+          } else {
+            dest->depth_backup_valid_w = 0;
+            dest->depth_backup_valid_h = 0;
+            dest->depth_backup_seq = 0;
+          }
+        } else {
+          if (dest_y == 0) {
+            dest->depth_backup_valid_w = dest->width;
+            dest->depth_backup_valid_h = uint32_t(src_h);
+            dest->depth_backup_seq = 0;
+          } else if (dest->depth_backup_valid_w == dest->width && uint32_t(dest_y) <= dest->depth_backup_valid_h) {
+            dest->depth_backup_valid_h = std::max(dest->depth_backup_valid_h, uint32_t(dest_y + src_h));
+            dest->depth_backup_seq = (dest->depth_backup_valid_h >= dest->height) ? ++g_depth_backup_seq : 0;
+          } else {
+            dest->depth_backup_valid_w = 0;
+            dest->depth_backup_valid_h = 0;
+            dest->depth_backup_seq = 0;
+          }
+        }
+      }
+    } else {
+      dest->depth_backup_seq = 0;
+      dest->depth_backup_valid_w = 0;
+      dest->depth_backup_valid_h = 0;
+    }
+  }
 
   // The draw path binds its own layout, pipeline, targets and viewport again.
   g_bound.framebuffer = nullptr;
@@ -22208,6 +22359,41 @@ bool RestoreDepthFromColorLocked(HostSurface *depth, HostSurface *color) {
   // target filled whole first (a part filled later would write over what the restore leaves).
   if (g_uip.active && depth == g_uip.ui) [[unlikely]]
     UiDepthCompleteLocked();
+  if (WatchdogsDepthBackupCopyOn() && color) {
+    HostTexture *src = color->depth_words_restore_src;
+    const uint32_t depth_alloc_w = depth->scale.Size(depth->width);
+    const uint32_t depth_alloc_h = depth->scale.Size(depth->height);
+    if (src && src->depth_backup && src->depth_backup->texture &&
+        src->depth_backup_seq == color->depth_words_restore_seq && src->depth_backup->host_format == depth->format &&
+        src->depth_backup_samples == depth->samples && src->depth_backup->alloc_width <= depth_alloc_w &&
+        src->depth_backup->alloc_height <= depth_alloc_h && color->scale == depth->scale && depth->texture &&
+        s.command_list) {
+      plume::RenderCommandList *cmd = s.command_list;
+      TransitionTextureLocked(src->depth_backup.get(), plume::RenderTextureLayout::COPY_SOURCE);
+      TransitionSurfaceLocked(depth, plume::RenderTextureLayout::COPY_DEST);
+      const plume::RenderBox box(0, 0, int32_t(src->depth_backup->alloc_width),
+                                 int32_t(src->depth_backup->alloc_height));
+      cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(depth->texture.get()),
+                             plume::RenderTextureCopyLocation::Subresource(src->depth_backup->texture.get()),
+                             0, 0, 0, &box);
+      TransitionSurfaceLocked(depth, plume::RenderTextureLayout::DEPTH_WRITE);
+      ++depth->writes;
+      depth->write_seq = ++g_surface_write_seq;
+      if (AsuraShadowDirtyRectOn())
+        depth->depth_dirty_tracked = false;
+      g_bound.framebuffer = nullptr;
+      g_bound.pipeline = nullptr;
+      g_bound.layout = false;
+      g_bound.viewport_set = false;
+      static uint32_t logged_backup = 0;
+      if (logged_backup++ < 4)
+        RGPU_INFO("[renut] EDRAM depth restore: direct backup copy {}x{} -> {:08X} ({}x{}) "
+                  "(watchdogs_renut_depth_backup_copy)",
+                  src->depth_backup->alloc_width, src->depth_backup->alloc_height, depth->guest_va,
+                  depth_alloc_w, depth_alloc_h);
+      return true;
+    }
+  }
   static std::unique_ptr<plume::RenderShader> ps;
   static bool ps_tried = false;
   if (!ps_tried) {
@@ -24217,6 +24403,7 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
                  if (WatchdogsFmt8AliasOn() &&
                      (surface->format == plume::RenderFormat::R8G8B8A8_UNORM ||
                       surface->format == plume::RenderFormat::R16G16B16A16_UNORM ||
+                      surface->format == plume::RenderFormat::R16G16B16A16_FLOAT ||
                       surface->format == plume::RenderFormat::B8G8R8A8_UNORM) &&
                      surface->samples == plume::RenderSampleCount::COUNT_1 && dest_level == 0 && dest_slice == 0) {
                    const d3d::TextureFetchConstant *hdr_fmt = dest_format;
@@ -24599,6 +24786,7 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
           }
         }
         TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
+        dest->depth_words_owner = nullptr;
         // asura-nx (asura_renut_stacked_resolve_alias, textures.cpp): what its stacked alias copies from.
         static const bool stacked_alias_on = REXCVAR_QUERY(bool, asura_renut_stacked_resolve_alias);
         static const bool fmt8_alias_on = WatchdogsFmt8AliasOn();

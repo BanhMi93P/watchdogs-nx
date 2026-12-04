@@ -7,6 +7,7 @@
 #include "renut_engine/gpu/banjo_renut_tuning.h"  // banjo-nx (2026-10-19): Depth24On
 #include "renut_engine/gpu/ultimate.h"  // renut-ultimate: Fixed16FloatOn
 
+#include <bit>
 #include <cstring>
 
 #include <rex/cvar.h>
@@ -221,7 +222,7 @@ plume::RenderStencilOp ConvertStencilOp(u32 op) {
   }
 }
 
-TextureFormatInfo GetTextureFormatInfo(GpuTextureFormat format, bool is_signed) {
+TextureFormatInfo GetTextureFormatInfo(GpuTextureFormat format, bool is_signed, bool is_integer) {
   using F = plume::RenderFormat;
   using C = TexelConversion;
   auto plain = [](F host, u32 bytes) {
@@ -233,6 +234,31 @@ TextureFormatInfo GetTextureFormatInfo(GpuTextureFormat format, bool is_signed) 
   auto bc = [](F host, u32 bytes) { return TextureFormatInfo{host, C::Copy, 4, bytes, bytes, true}; };
 
   using T = GpuTextureFormat;
+  if (is_integer) {
+    switch (format) {
+    case T::Fmt8:
+    case T::Fmt8_A:
+    case T::Fmt8_B:
+      return expand(F::R16_FLOAT, is_signed ? C::R8SIntToF16 : C::R8UIntToF16, 1, 2);
+    case T::Fmt8_8:
+      return expand(F::R16G16_FLOAT, is_signed ? C::R8G8SIntToF16 : C::R8G8UIntToF16, 2, 4);
+    case T::Fmt8_8_8_8:
+    case T::Fmt8_8_8_8_A:
+    case T::Fmt8_8_8_8_As16_16_16_16:
+      return expand(F::R16G16B16A16_FLOAT, is_signed ? C::R8G8B8A8SIntToF16 : C::R8G8B8A8UIntToF16, 4, 8);
+    case T::Fmt16:
+    case T::Fmt16_Expand:
+      return expand(F::R32_FLOAT, is_signed ? C::R16SIntToF32 : C::R16UIntToF32, 2, 4);
+    case T::Fmt16_16:
+    case T::Fmt16_16_Expand:
+      return expand(F::R32G32_FLOAT, is_signed ? C::R16G16SIntToF32 : C::R16G16UIntToF32, 4, 8);
+    case T::Fmt16_16_16_16:
+    case T::Fmt16_16_16_16_Expand:
+      return expand(F::R32G32B32A32_FLOAT, is_signed ? C::R16G16B16A16SIntToF32 : C::R16G16B16A16UIntToF32, 8, 16);
+    default:
+      break;
+    }
+  }
   switch (format) {
   case T::Fmt8:
   case T::Fmt8_A:
@@ -331,6 +357,43 @@ inline uint16_t Expand16(uint32_t value, uint32_t bits) {
   return uint16_t((uint64_t(value) * 65535u + max / 2) / max);
 }
 
+inline uint16_t IntToF16(int v) {
+  if (v == 0)
+    return 0;
+  uint16_t sign = 0;
+  if (v < 0) {
+    sign = 0x8000u;
+    v = -v;
+  }
+  const uint32_t u = uint32_t(v);
+  const int msb = 31 - std::countl_zero(u);
+  const uint32_t exp = uint32_t(msb + 15);
+  const uint32_t frac = (u << (10 - msb)) & 0x3FFu;
+  return uint16_t(sign | (exp << 10) | frac);
+}
+
+template <uint32_t Lanes, bool Signed>
+inline void ConvertBytesToF16(const uint8_t *src, uint8_t *dst, uint32_t count) {
+  uint16_t out[4];
+  for (uint32_t i = 0; i < count; ++i, src += Lanes, dst += Lanes * 2) {
+    for (uint32_t l = 0; l < Lanes; ++l)
+      out[l] = IntToF16(Signed ? int(int8_t(src[l])) : int(src[l]));
+    std::memcpy(dst, out, Lanes * 2);
+  }
+}
+
+template <uint32_t Lanes, bool Signed>
+inline void ConvertU16ToF32(const uint8_t *src, uint8_t *dst, uint32_t count) {
+  uint16_t in[4];
+  float out[4];
+  for (uint32_t i = 0; i < count; ++i, src += Lanes * 2, dst += Lanes * 4) {
+    std::memcpy(in, src, Lanes * 2);
+    for (uint32_t l = 0; l < Lanes; ++l)
+      out[l] = Signed ? float(int16_t(in[l])) : float(in[l]);
+    std::memcpy(dst, out, Lanes * 4);
+  }
+}
+
 } // namespace
 
 void ConvertTexels(TexelConversion conversion, const uint8_t *src, uint8_t *dst, uint32_t count) {
@@ -405,6 +468,42 @@ void ConvertTexels(TexelConversion conversion, const uint8_t *src, uint8_t *dst,
       const float depth = float(v >> 8) / float(0xFFFFFF);
       std::memcpy(dst, &depth, 4);
     }
+    break;
+  case TexelConversion::R8UIntToF16:
+    ConvertBytesToF16<1, false>(src, dst, count);
+    break;
+  case TexelConversion::R8SIntToF16:
+    ConvertBytesToF16<1, true>(src, dst, count);
+    break;
+  case TexelConversion::R8G8UIntToF16:
+    ConvertBytesToF16<2, false>(src, dst, count);
+    break;
+  case TexelConversion::R8G8SIntToF16:
+    ConvertBytesToF16<2, true>(src, dst, count);
+    break;
+  case TexelConversion::R8G8B8A8UIntToF16:
+    ConvertBytesToF16<4, false>(src, dst, count);
+    break;
+  case TexelConversion::R8G8B8A8SIntToF16:
+    ConvertBytesToF16<4, true>(src, dst, count);
+    break;
+  case TexelConversion::R16UIntToF32:
+    ConvertU16ToF32<1, false>(src, dst, count);
+    break;
+  case TexelConversion::R16SIntToF32:
+    ConvertU16ToF32<1, true>(src, dst, count);
+    break;
+  case TexelConversion::R16G16UIntToF32:
+    ConvertU16ToF32<2, false>(src, dst, count);
+    break;
+  case TexelConversion::R16G16SIntToF32:
+    ConvertU16ToF32<2, true>(src, dst, count);
+    break;
+  case TexelConversion::R16G16B16A16UIntToF32:
+    ConvertU16ToF32<4, false>(src, dst, count);
+    break;
+  case TexelConversion::R16G16B16A16SIntToF32:
+    ConvertU16ToF32<4, true>(src, dst, count);
     break;
   case TexelConversion::CTX1:
   case TexelConversion::DXT3A:

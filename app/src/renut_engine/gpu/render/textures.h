@@ -139,6 +139,14 @@ struct HostTexture {
   std::unique_ptr<plume::RenderFramebuffer> depth_framebuffer;
   // dmc_devil-nx (dmc_gpu_depth_resolve_float_only_fb): the float target alone, made at its first resolve without words.
   std::unique_ptr<plume::RenderFramebuffer> dmc_depth_float_framebuffer;
+  // watchdogs-nx (watchdogs_renut_depth_backup_copy): on words/copy targets points to the depth resolve HostTexture;
+  // on the depth resolve HostTexture holds the native depth-stencil snapshot and sequence.
+  HostTexture *depth_words_owner = nullptr;
+  std::unique_ptr<HostTexture> depth_backup;
+  plume::RenderSampleCounts depth_backup_samples = plume::RenderSampleCount::COUNT_1;
+  uint64_t depth_backup_seq = 0;
+  uint32_t depth_backup_valid_w = 0;
+  uint32_t depth_backup_valid_h = 0;
   // ssasr-nx (2026-11-26, ssasr_depth_slice_direct): a stacked depth resolve destination's framebuffers for its slices
   // other than 0 (a view of that layer of 'texture', and 'words'), made at the first resolve into each; 'slice_images'
   // the two images they were made over (made again if either changes).

@@ -169,6 +169,18 @@ enum class TexelConversion : u8 {
   Depth24,       // Fmt24_8 / Fmt24_8_Float: depth in the high 24 bits, to R32_FLOAT
   CTX1,          // 4x4 blocks of two-component (normal map) data, decoded to R8G8
   DXT3A,         // vivapinata-nx: 4x4 blocks of 4-bit values (DXT3's alpha block alone), decoded to R8
+  R8UIntToF16,   // watchdogs-nx: 2D integer NumFormat (0..255 exact in FP16/FP32)
+  R8SIntToF16,
+  R8G8UIntToF16,
+  R8G8SIntToF16,
+  R8G8B8A8UIntToF16,
+  R8G8B8A8SIntToF16,
+  R16UIntToF32,
+  R16SIntToF32,
+  R16G16UIntToF32,
+  R16G16SIntToF32,
+  R16G16B16A16UIntToF32,
+  R16G16B16A16SIntToF32,
 };
 
 struct TextureFormatInfo {
@@ -185,8 +197,9 @@ struct TextureFormatInfo {
 };
 
 // 'is_signed' picks the SNORM host format where one exists (all components
-// signed in the fetch constant).
-TextureFormatInfo GetTextureFormatInfo(GpuTextureFormat format, bool is_signed);
+// signed in the fetch constant); 'is_integer' converts 2D NumFormat::Integer
+// normalized formats to exact floating-point integers on upload.
+TextureFormatInfo GetTextureFormatInfo(GpuTextureFormat format, bool is_signed, bool is_integer = false);
 
 // Converts 'count' guest blocks (already byte-swapped per the fetch endian)
 // into host blocks.

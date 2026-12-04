@@ -1394,6 +1394,7 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc);
 // motion blur. The operation's own copy (CaptureStackHeaders) comes first; this table is a counted fallback.
 std::mutex g_stack_headers_mutex;
 std::unordered_map<u32, d3d::SurfaceDesc> g_stack_headers;
+std::atomic<bool> g_has_noted_headers{false};
 inline bool StackVa(u32 va) { return va >= 0x70000000u && va < 0x80000000u; }
 
 // Port 174 (from rehatched-nx, its commit e0794e0b of 2026-11-16; banjo_renut_all_surface_headers): Angry Birds Trilogy
@@ -1580,7 +1581,7 @@ void CaptureStackHeaders(const u8 *device, StackHeaderSet &out) {
       continue;
     // Port 174 (rehatched-nx): with the key on, the header as it was when the surface was bound (NoteSurfaceHeader), as
     // the console's GPU has it.
-    if (AllSurfaceHeadersOn()) {
+    if (AllSurfaceHeadersOn() && g_has_noted_headers.load(std::memory_order_acquire)) {
       std::lock_guard lock(g_stack_headers_mutex);
       if (const auto it = g_stack_headers.find(va); it != g_stack_headers.end()) {
         out.va[out.count] = va;
@@ -1629,6 +1630,7 @@ void NoteSurfaceHeader(u32 surface_va) {
     return;
   std::lock_guard lock(g_stack_headers_mutex);
   g_stack_headers[surface_va] = *desc;
+  g_has_noted_headers.store(true, std::memory_order_release);
 }
 
 HostSurface *GetHostSurfaceLocked(u32 surface_va) {
@@ -2340,6 +2342,17 @@ void S4ForEachSurfaceLocked(void (*fn)(HostSurface *, void *), void *ctx) {
   for (auto &[key, t] : g_targets)
     if (t)
       fn(t.get(), ctx);
+}
+
+void InvalidateDepthBackupOwnerLocked(const HostTexture *owner) {
+  if (!owner)
+    return;
+  for (auto &[key, t] : g_targets) {
+    if (t && t->depth_words_restore_src == owner) {
+      t->depth_words_restore_src = nullptr;
+      t->depth_words_restore_seq = 0;
+    }
+  }
 }
 
 } // namespace renut::gpu

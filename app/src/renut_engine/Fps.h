@@ -2,6 +2,7 @@
 #include <rex/cvar.h>
 
 REXCVAR_DECLARE(bool, deadpool_fps_overlay_skip_empty);  // renut_engine/FPS.cpp (deadpool-nx)
+REXCVAR_DECLARE(bool, banjo_show_fps);  // profiler/profiler.cpp
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/keybinds.h>
 #include "imgui.h"
@@ -47,7 +48,9 @@ class FpsOverlayDialog : public rex::ui::ImGuiDialog {
 public:
     explicit FpsOverlayDialog(rex::ui::ImGuiDrawer* drawer) : rex::ui::ImGuiDialog(drawer) {
         rex::ui::RegisterBind("bind_fps_overlay", "F1", "Toggle FPS overlay", [this] {
-            if (fpsManager) fpsManager->showFPS = !fpsManager->showFPS;
+            const bool next = !REXCVAR_GET(banjo_show_fps);
+            rex::cvar::SetFlagByName("banjo_show_fps", next ? "true" : "false");
+            if (fpsManager) fpsManager->showFPS = next;
             });
     }
 
@@ -57,8 +60,12 @@ public:
 
     FPSManager* fpsManager = nullptr;
 
-    // blur-nx (2026-11-18, #27): only while the counter shows.
-    bool WantsFrame() const override { return fpsManager && fpsManager->showFPS; }
+    // blur-nx (2026-11-18, #27): only while the counter shows (synced live with banjo_show_fps).
+    bool WantsFrame() const override {
+        if (!fpsManager) return false;
+        fpsManager->showFPS = REXCVAR_GET(banjo_show_fps);
+        return fpsManager->showFPS;
+    }
 
     void OnDraw(ImGuiIO& io) override {
 

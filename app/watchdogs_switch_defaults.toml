@@ -25,24 +25,31 @@ log_file_writer = true
 switch_software_keyboard = true
 banjo_show_profiler = false
 banjo_show_fps = true
+banjo_code_blocks = false
 banjo_cpu_enhancements = true
 banjo_noncpu_enhancements = true
 banjo_gpu_boost = true
+input_menu_combo = "PLUS+MINUS"
+asura_input_menu_combo_whole_hidden = true
 
-# Threading & background shader compile unblocking (BUG-009: keep uam + XMA off busy game cores)
+# Threading, XMA audio & background shader compile tuning
 sasrt_compile_threads_core = -1
 ssasr_gpu_round_urgent = false
 banjo_deko3d_async_variants = true
 banjo_deko3d_fast_first_compile = true
 banjo_deko3d_background_compile_share = 25
+banjo_system_core = 2
 banjo_system_core_xma = true
 system_core_duty_cap_pct = 25
+switch_thread_priorities = "Main XThread=0x38"
+audio_xma_kick_wake_idle_only = true
+banjo_late_input = false
 
-# Streamlined Switch profiling & diagnostics (low-overhead during active port/optimization)
+# Lightened active Switch profiling & diagnostics (toggle profiler overlay in PLUS+MINUS Debug tab; L3+R3 = frame capture)
 switch_profile_stacks = true
-switch_profile_stacks_ms = 5
-switch_perf_count_calls = true
-deadpool_switch_profiler_counters = true
+switch_profile_stacks_ms = 10
+switch_perf_count_calls = false
+deadpool_switch_profiler_counters = false
 renut_gpu_profile = 10.0
 renut_gpu_profile_counters = false
 banjo_renut_diag_gpu_shaders = false
@@ -68,9 +75,10 @@ sasrt_memory_critical_mb = 112
 sasrt_memory_cpu_governor = true
 sasrt_memory_cpu_low_mb = 160
 sasrt_memory_cpu_critical_mb = 96
-sasrt_target_block_cache_mb = 32
-renut_deko3d_image_pool_mb = 16
+sasrt_target_block_cache_mb = 48
+renut_deko3d_image_pool_mb = 32
 banjo_deko3d_image_chunk_mb = 8
+banjo_deko3d_heap_short_mb = 96
 blur_renut_image_spare_chunk = false
 banjo_renut_stream_cache_mb = 64
 banjo_renut_upload_trim_frames = 60
@@ -83,12 +91,15 @@ heap_used_bitmap = true
 # Loading-screen / EDRAM overlap flicker fixes
 blur_renut_wipe_overwritten = true
 banjo_renut_kick_reuse = true
-rr6_frames_ahead = 0
+rr6_frames_ahead = 1
 banjo_deko3d_scanout_handover = false
 
-# Watch Dogs (Disrupt Engine) exact rendering fixes
+# Watch Dogs (Disrupt Engine) exact rendering fixes & GPU fast paths
 sasrt_renut_depth_restore = true
 renut_restore_stencil = true
+watchdogs_renut_depth_backup_copy = true
 asura_renut_view_sync_32bpp = true
+gears_fused_fp10_resolve = true
 dmc_renut_view_sync_write_seq = true
 watchdogs_renut_fmt8_alias = true
+banjo_renut_all_surface_headers = true

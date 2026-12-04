@@ -79,7 +79,7 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
 
  private:
   enum class State { kClosed, kOpening, kOpen, kClosing };
-  enum Tab { kSettings, kAchievements, kP1, kP2, kP3, kP4, kTabCount };
+  enum Tab { kSettings, kDebug, kAchievements, kP1, kP2, kP3, kP4, kTabCount };
 
   void Open();
   void BeginClose();
@@ -110,6 +110,7 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
   int row_[kTabCount] = {};
   bool scroll_to_row_ = false;
   std::vector<Setting> settings_;
+  std::vector<Setting> debug_;
   std::vector<Setting> controls_[4];
   bool loaded_ = false;
   float row_height_ = 0.0f;

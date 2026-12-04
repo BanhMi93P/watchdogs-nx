@@ -447,6 +447,11 @@ REXCVAR_DEFINE_INT32(banjo_deko3d_image_chunk_mb, 32, "Banjo/Graphics",
                      "textures are evicted)")
     .range(4, 64)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(banjo_deko3d_heap_short_mb, 256, "Banjo/Graphics",
+                     "deko3d: heap room threshold in MiB below which retired image pools and target block caches are "
+                     "flushed back to the heap (32-512)")
+    .range(32, 512)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // blur-nx (2026-11-18, for 1 % lows, every port): plume_deko3d.h, Deko3DSetImageSpareChunk.
 REXCVAR_DEFINE_BOOL(blur_renut_image_spare_chunk, true, "SASRT/GPU",
                     "The image heap keeps one empty 32 MB chunk ready, made ahead on a thread of its own (the uam "
@@ -753,6 +758,7 @@ void ApplyPlume() {
   plume::Deko3DSetDedicatedTargets(REXCVAR_GET(sasrt_dedicated_targets));  // sasrt-nx (2026-11-09; port 58)
   plume::Deko3DSetImagePoolMb(REXCVAR_GET(renut_deko3d_image_pool_mb) > 0 ? uint32_t(REXCVAR_GET(renut_deko3d_image_pool_mb)) : 0u);  // fable2-nx (2026-11-17)
   plume::Deko3DSetImageChunkMb(uint32_t(REXCVAR_GET(banjo_deko3d_image_chunk_mb)));
+  plume::Deko3DSetHeapShortMb(uint32_t(REXCVAR_GET(banjo_deko3d_heap_short_mb)));
   plume::Deko3DSetTargetBlockCacheMb(uint32_t(REXCVAR_GET(sasrt_target_block_cache_mb)));  // sasrt-nx (2026-11-11)
   plume::Deko3DSetRegionBestFit(REXCVAR_GET(sasrt_region_best_fit));      // sasrt-nx (2026-11-09 night; port 58)
   // sasrt-nx 1.0.1 (2026-11-24, sasrt_region_cpu_reserve_mb; banjo_renut_tuning.cpp): the room the region leaves newlib

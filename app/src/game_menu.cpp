@@ -24,12 +24,14 @@
 #include <rex/ui/immediate_drawer.h>
 #include <rex/ui/keybinds.h>
 #include <rex/ui/overlay/achievement_icon_cache.h>
+#include <rex/ui/overlay/debug_overlay.h>
 
 #include "game_menu_fonts.h"
 #include "game_menu_text.h"  // blur-nx (2026-11-18): the menu's text in the Xbox 360's twelve languages
 #if BANJO_RENUT_RENDERER
 namespace renut::gpu {
 std::string OverlayDiag();  // port 436 (Theft4-NX's U21): overlay/overlay_drawer.cpp, the presents that drew the menus
+void S4CaptureRequest(int delay_ms, const char* why);
 }  // namespace renut::gpu
 #endif
 
@@ -48,6 +50,7 @@ struct BlurPlFontData {
 uint32_t plInitialize(int service_type);
 uint32_t plGetSharedFontByType(BlurPlFontData* font, int shared_font_type);
 int RexSwitchApplyFourCoreMode(int on);  // threading_switch.cpp: the forwarder's NPDM written or removed
+void RexSwitchPerfToggleAb(void);
 }
 #endif
 
@@ -442,8 +445,8 @@ std::vector<Setting> MakeSettings(const std::string& file) {
   // blur-nx (2026-11-18, the user: "add an option to the config please exposed to the user to change the button config
   // combo to open the menu"): input_menu_combo; any other set in the file shows as it is written.
   add(T_MENUBUTTONS, "input_menu_combo", false,
-      {Q("A+B+X+Y+L+R", "A+B+X+Y+L+R"), Q("L+R+(-)", "L+R+MINUS"), Q("L+R+(+)", "L+R+PLUS"),
-       Q("ZL+ZR+(-)", "ZL+ZR+MINUS"), Q(Tr(C_STICKS), "LSTICK+RSTICK")},
+      {Q("(+)+(-)", "PLUS+MINUS"), Q("A+B+X+Y+L+R", "A+B+X+Y+L+R"), Q("L+R+(-)", "L+R+MINUS"),
+       Q("L+R+(+)", "L+R+PLUS"), Q("ZL+ZR+(-)", "ZL+ZR+MINUS"), Q(Tr(C_STICKS), "LSTICK+RSTICK")},
       0, TrS(H_MENUBUTTONS, file.c_str()));
   // blur-nx (2026-11-18, the user's requests): the menu's colour and font, both at once.
   add(T_MENUCOLOR, "menu_color", false,
@@ -472,6 +475,47 @@ std::vector<Setting> MakeSettings(const std::string& file) {
   return s;
 }
 
+constexpr const char* kResetKey = "#reset";
+
+bool IsActionRow(const std::string& key) {
+  return key == kResetKey || key == "_debug_console" || key == "_debug_capture" || key == "_debug_ab_lap";
+}
+
+void FireSyntheticKey(rex::ui::VirtualKey vk) {
+  rex::ui::KeyEvent ev(nullptr, vk, 1, false, false, false, false, false);
+  rex::ui::ProcessKeyEvent(ev);
+}
+
+std::vector<Setting> MakeDebug() {
+  std::vector<Setting> s;
+  auto add = [&](std::string label, std::string key, std::vector<Choice> choices, int def, std::string help) {
+    Setting x;
+    x.label = std::move(label);
+    x.key = std::move(key);
+    x.choices = std::move(choices);
+    x.default_choice = def;
+    x.help = std::move(help);
+    x.always_in_file = false;
+    s.push_back(std::move(x));
+  };
+  auto on_off = [] { return std::vector<Choice>{C(Tr(C_ON), "true", "true"), C(Tr(C_OFF), "false", "false")}; };
+  if (rex::cvar::GetFlagInfo("banjo_show_fps"))
+    add("FPS Counter", "banjo_show_fps", on_off(), 0, "Show or hide the top-left FPS counter overlay.");
+  if (rex::cvar::GetFlagInfo("banjo_show_profiler"))
+    add("Renut Profiler", "banjo_show_profiler", on_off(), 1, "Show or hide the live frame time and thread profiler.");
+  add("SDK Debug Overlay (F3)", "_debug_overlay", on_off(), 1, "Toggle the ReXGlue SDK debug overlay window.");
+  add("Log Console", "_debug_console", {C("Toggle", "toggle", "")}, 0, "Toggle the live SDK log console window.");
+#if BANJO_RENUT_RENDERER
+  add("GPU Frame Capture", "_debug_capture", {C("Capture", "capture", "")}, 0,
+      "Close the menu and capture the next GPU frame (surfaces, draws, shaders) to captures/.");
+#endif
+#if REX_PLATFORM_SWITCH
+  add("A/B Perf Lap", "_debug_ab_lap", {C("Toggle", "ab", "")}, 0,
+      "Start or stop a Switch performance comparison lap in rex_profile.log.");
+#endif
+  return s;
+}
+
 struct XboxButton {
   const char* label;      // as it is (A, LB, ...), or
   int label_id;           // the table's (-1: none)
@@ -497,7 +541,6 @@ const XboxButton kXboxButtons[] = {
     {nullptr, C_DPAD_LEFT, "left", "LEFT", "LEFT"},
     {nullptr, C_DPAD_RIGHT, "right", "RIGHT", "RIGHT"},
 };
-constexpr const char* kResetKey = "#reset";
 
 const char* XboxButtonName(const XboxButton& b) { return b.label ? b.label : Tr(b.label_id); }
 
@@ -535,6 +578,10 @@ int FindChoice(const Setting& s, const std::string& raw) {
 }
 
 std::string CurrentRaw(const Setting& s) {
+  if (s.key == "_debug_overlay")
+    return rex::ui::DebugOverlayOpen() ? "true" : "false";
+  if (IsActionRow(s.key))
+    return s.choices.empty() ? "" : s.choices[0].raw;
   if (s.key == "frame_cap") {
     const int fps = BlurFrameCapNow();
     return fps <= 0 ? "Off" : std::to_string(fps);
@@ -558,8 +605,9 @@ bool Pressed(ImGuiKey a, ImGuiKey b = ImGuiKey_None, ImGuiKey c = ImGuiKey_None,
 // The tabs' names in the menu's language (DrawTabs).
 std::string TabName(int i) {
   if (i == 0) return Tr(T_TAB_SETTINGS);
-  if (i == 1) return Tr(T_TAB_ACHIEVEMENTS);
-  return TrD(T_TAB_CONTROLS, i - 1);
+  if (i == 1) return "Debug";
+  if (i == 2) return Tr(T_TAB_ACHIEVEMENTS);
+  return TrD(T_TAB_CONTROLS, i - 2);
 }
 
 }  // namespace
@@ -747,6 +795,7 @@ void GameMenuDialog::Relabel() {
     }
   };
   copy(settings_, MakeSettings(config_path_.filename().string()));
+  copy(debug_, MakeDebug());
   for (int p = 0; p < 4; ++p)
     copy(controls_[p], MakeControls(p));
 }
@@ -754,11 +803,12 @@ void GameMenuDialog::Relabel() {
 void GameMenuDialog::LoadValues() {
   if (!loaded_) {
     settings_ = MakeSettings(config_path_.filename().string());
+    debug_ = MakeDebug();
     for (int p = 0; p < 4; ++p)
       controls_[p] = MakeControls(p);
   }
   auto load = [&](Setting& s) {
-    if (s.key == kResetKey)
+    if (IsActionRow(s.key))
       return;
     // A * setting keeps what was chosen for the next start; the others show what the game runs with now.
     if (loaded_ && (s.restart || s.dirty))
@@ -772,6 +822,8 @@ void GameMenuDialog::LoadValues() {
   };
   for (Setting& s : settings_)
     load(s);
+  for (Setting& s : debug_)
+    load(s);
   for (auto& player : controls_)
     for (Setting& s : player)
       load(s);
@@ -779,6 +831,23 @@ void GameMenuDialog::LoadValues() {
 }
 
 void GameMenuDialog::Change(Setting& s, int step) {
+  if (s.key == "_debug_console") {
+    FireSyntheticKey(rex::ui::VirtualKey::kOem3);
+    return;
+  }
+  if (s.key == "_debug_capture") {
+#if BANJO_RENUT_RENDERER
+    renut::gpu::S4CaptureRequest(500, "game menu (Debug)");
+#endif
+    BeginClose();
+    return;
+  }
+  if (s.key == "_debug_ab_lap") {
+#if REX_PLATFORM_SWITCH
+    RexSwitchPerfToggleAb();
+#endif
+    return;
+  }
   if (s.key == kResetKey) {
     for (auto& player : controls_)
       if (&player.back() == &s)
@@ -794,7 +863,8 @@ void GameMenuDialog::Change(Setting& s, int step) {
   if (n == 0)
     return;
   s.value = s.value < 0 ? (step > 0 ? 0 : n - 1) : (s.value + step % n + n) % n;
-  s.dirty = true;
+  if (s.key.rfind("_debug_", 0) != 0)
+    s.dirty = true;
   if (!s.apply_on_close)
     Apply(s);
 }
@@ -803,6 +873,12 @@ void GameMenuDialog::Apply(Setting& s) {
   if (s.restart || s.value < 0)
     return;  // read at start: written for the next one
   const Choice& c = s.choices[size_t(s.value)];
+  if (s.key == "_debug_overlay") {
+    const bool want = (c.raw == "true");
+    if (rex::ui::DebugOverlayOpen() != want)
+      FireSyntheticKey(rex::ui::VirtualKey::kF3);
+    return;
+  }
   if (s.key == "frame_cap") {
     BlurSetFrameCapLive(c.raw == "Off" ? 0 : c.raw == "Game" ? -2 : std::atoi(c.raw.c_str()));  // pgr3-nx: -2 "Game"
     return;
@@ -830,7 +906,7 @@ void GameMenuDialog::Apply(Setting& s) {
 void GameMenuDialog::Save() {
   std::vector<FileEdit> edits;
   auto collect = [&](Setting& s) {
-    if (!s.dirty || s.key == kResetKey || s.value < 0)
+    if (!s.dirty || IsActionRow(s.key) || s.key.rfind("_debug_", 0) == 0 || s.value < 0)
       return;
     s.dirty = false;
     FileEdit e;
@@ -873,6 +949,8 @@ bool GameMenuDialog::AnyButtonDown() const {
 int GameMenuDialog::RowCount() const {
   if (tab_ == kSettings)
     return int(settings_.size());
+  if (tab_ == kDebug)
+    return int(debug_.size());
   if (tab_ == kAchievements) {
     rex::system::AchievementManager* manager = Achievements();
     return manager ? int(manager->ListAchievements().size()) : 0;
@@ -936,7 +1014,9 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
       }
       row = std::clamp(row, 0, rows - 1);
       if (tab_ != kAchievements) {
-        Setting& s = tab_ == kSettings ? settings_[size_t(row)] : controls_[tab_ - kP1][size_t(row)];
+        Setting& s = tab_ == kSettings ? settings_[size_t(row)]
+                     : tab_ == kDebug  ? debug_[size_t(row)]
+                                       : controls_[tab_ - kP1][size_t(row)];
         // Confirm by the layout, as ImGui's own (ApplyEntry): the bottom button with the Xbox layout, else A.
         const ImGuiKey confirm = io.ConfigNavSwapGamepadButtons ? ImGuiKey_GamepadFaceRight : ImGuiKey_GamepadFaceDown;
         if (Pressed(ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadLStickLeft, ImGuiKey_LeftArrow))
@@ -997,6 +1077,8 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
       ImGui::SetWindowFontScale(scale);
     if (tab_ == kSettings)
       DrawSettingsRows(settings_, false, 0);
+    else if (tab_ == kDebug)
+      DrawSettingsRows(debug_, false, 0);
     else if (tab_ == kAchievements)
       DrawAchievements();
     else
@@ -1103,9 +1185,9 @@ void GameMenuDialog::DrawSettingsRows(std::vector<Setting>& rows, bool controls,
     ImGui::InvisibleButton("##row", ImVec2(width, row_height_));
     if (ImGui::IsItemClicked() && state_ == State::kOpen) {
       const float mx = ImGui::GetIO().MousePos.x - p.x;
-      if (s.key != kResetKey && mx >= value_x && mx < value_x + arrow_w)
+      if (!IsActionRow(s.key) && mx >= value_x && mx < value_x + arrow_w)
         Change(s, -1);
-      else if (mx >= value_x + value_w - arrow_w || (sel && mx >= value_x) || s.key == kResetKey)
+      else if (mx >= value_x + value_w - arrow_w || (sel && mx >= value_x) || IsActionRow(s.key))
         Change(s, +1);
       selected = int(i);
     }
@@ -1134,7 +1216,7 @@ void GameMenuDialog::DrawSettingsRows(std::vector<Setting>& rows, bool controls,
     }
     // The value, between its arrows.
     std::string value;
-    if (s.key == kResetKey) {
+    if (IsActionRow(s.key)) {
       value = s.choices[0].label;
     } else if (s.value < 0) {
       value = s.custom;
@@ -1150,7 +1232,7 @@ void GameMenuDialog::DrawSettingsRows(std::vector<Setting>& rows, bool controls,
     const ImVec2 vs = ImGui::CalcTextSize(value.c_str());
     const float vx = p.x + value_x + (value_w - vs.x) * 0.5f;
     dl->AddText(ImVec2(vx, ty), U32(warn ? kWarn : pending ? kPending : (sel ? kAccent : kText)), value.c_str());
-    if (sel && s.key != kResetKey) {
+    if (sel && !IsActionRow(s.key)) {
       const float cy = p.y + row_height_ * 0.5f, h = font * 0.32f;
       const float lx = p.x + value_x + arrow_w * 0.35f, rx = p.x + value_x + value_w - arrow_w * 0.35f;
       dl->AddTriangleFilled(ImVec2(lx, cy), ImVec2(lx + h * 1.3f, cy - h), ImVec2(lx + h * 1.3f, cy + h), U32(kAccent));
@@ -1277,6 +1359,7 @@ namespace {
 
 // The chosen row's help (and whether it is the four-core warning).
 static const std::string* HelpOf(int tab, const int* rows, const std::vector<GameMenuDialog::Setting>& settings,
+                                 const std::vector<GameMenuDialog::Setting>& debug,
                                  const std::vector<GameMenuDialog::Setting>* controls, bool* warning) {
   if (warning)
     *warning = false;
@@ -1285,8 +1368,10 @@ static const std::string* HelpOf(int tab, const int* rows, const std::vector<Gam
       *warning = settings[size_t(rows[0])].key == "four_core_mode";
     return &settings[size_t(rows[0])].help;
   }
-  if (tab >= 2 && tab < 6 && rows[tab] < int(controls[tab - 2].size()))
-    return &controls[tab - 2][size_t(rows[tab])].help;
+  if (tab == 1 && rows[1] < int(debug.size()))
+    return &debug[size_t(rows[1])].help;
+  if (tab >= 3 && tab < 7 && rows[tab] < int(controls[tab - 3].size()))
+    return &controls[tab - 3][size_t(rows[tab])].help;
   return nullptr;
 }
 
@@ -1303,6 +1388,7 @@ float GameMenuDialog::FooterHeight(float width) const {
         help_h = std::max(help_h, TextSize(s.help.c_str(), width - font * 0.6f).y + g_text_size * 0.3f);
   };
   taller(settings_);
+  taller(debug_);
   taller(controls_[0]);
   const bool one_line = TextSize(kNote).x + TextSize(kKeysList).x + font * 1.5f <= width;
   return font * 0.55f + help_h + line * (one_line ? 1.0f : 2.0f);
@@ -1320,7 +1406,7 @@ void GameMenuDialog::DrawFooter(float height) {
   const ImVec2 p = ImGui::GetCursorScreenPos();
   dl->AddLine(ImVec2(p.x - 4.0f, p.y + font * 0.2f), ImVec2(p.x + width + 4.0f, p.y + font * 0.2f), U32(kAccentDim), 2.0f);
   bool warning = false;
-  const std::string* help = HelpOf(tab_, row_, settings_, controls_, &warning);
+  const std::string* help = HelpOf(tab_, row_, settings_, debug_, controls_, &warning);
   if (help && !help->empty())
     dl->AddText(g_text_font, g_text_size, ImVec2(p.x + font * 0.3f, p.y + font * 0.45f),
                 U32(warning ? kWarn : kTextDim), help->c_str(), nullptr, width - font * 0.6f);

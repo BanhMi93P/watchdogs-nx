@@ -156,6 +156,7 @@ namespace plume {
     static std::atomic<bool> g_dedicatedTargets{true};
     static std::atomic<uint32_t> g_imagePoolMb{64};  // fable2-nx (2026-11-17): Deko3DSetImagePoolMb
     static std::atomic<uint32_t> g_imageChunkMb{32};  // Shared image heap chunk size in MiB (Deko3DSetImageChunkMb)
+    static std::atomic<uint32_t> g_heapShortMb{256};  // Free heap threshold (MiB) below which empty chunks/pools are flushed
     // banjo-nx (2026-11-20, Deko3DHurryCompiles): threads waiting for a pipeline a background thread builds; while any
     // does, the blocking compiles skip the compile rest (banjo_deko3d_background_compile_share).
     static std::atomic<int> g_compileHurry{0};
@@ -1486,6 +1487,9 @@ namespace plume {
     void Deko3DSetImageChunkMb(uint32_t mb) {
         g_imageChunkMb.store(std::clamp<uint32_t>(mb, 4u, 64u), std::memory_order_relaxed);
     }
+    void Deko3DSetHeapShortMb(uint32_t mb) {
+        g_heapShortMb.store(std::clamp<uint32_t>(mb, 32u, 512u), std::memory_order_relaxed);
+    }
 
     // sasrt-nx (2026-11-11, Deko3DSetTargetBlockCacheMb)
     static std::atomic<uint64_t> g_targetCacheCap{0};
@@ -1989,7 +1993,7 @@ namespace plume {
     static bool heapRoomShort() {
         char *brk = static_cast<char *>(sbrk(0));
         const uint64_t room = (brk && fake_heap_end > brk) ? uint64_t(fake_heap_end - brk) : 0;
-        return room < (uint64_t(256) << 20);
+        return room < (uint64_t(g_heapShortMb.load(std::memory_order_relaxed)) << 20);
     }
 
     uint64_t Deko3DDevice::releaseEmptyChunksLocked() {
@@ -2003,8 +2007,13 @@ namespace plume {
                 c.freeList.clear();
             }
         }
-        if (freed)
-            logf("image heap: %" PRIu64 " MiB of empty chunks given back to the heap", freed >> 20);
+        if (freed) {
+            static std::atomic<uint64_t> logged{0};
+            const uint64_t n = logged.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 16 || (n & (n - 1)) == 0)
+                logf("image heap: %" PRIu64 " MiB of empty chunks given back to the heap (#%" PRIu64 ")",
+                     freed >> 20, n);
+        }
         return freed;
     }
 

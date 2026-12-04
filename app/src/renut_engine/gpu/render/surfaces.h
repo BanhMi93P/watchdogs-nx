@@ -26,6 +26,8 @@
 
 namespace renut::gpu {
 
+struct HostTexture;
+
 // banjo-nx (2026-10-19, banjo_deko3d_depth_handover): a depth target's image and what is made over it (its generation,
 // layout, sample and stencil views), which moves between a surface and a depth resolve destination that holds the
 // surface's content (render/draw.cpp, "Depth hand-over"). 'views' are a destination's views of it, by component
@@ -70,6 +72,10 @@ struct HostSurface {
   // the colour surface's write it was last restored from (RestoreDepthFromColorLocked).
   uint64_t write_seq = 0;
   uint64_t restored_from_seq = 0;
+  // watchdogs-nx (watchdogs_renut_depth_backup_copy): when this color target holds an unmodified 1:1 fullscreen copy
+  // of a depth resolve's words whose depth_backup_seq matches, RestoreDepthFromColorLocked copies depth_backup directly.
+  HostTexture *depth_words_restore_src = nullptr;
+  uint64_t depth_words_restore_seq = 0;
   // sasrt-nx (2026-11-09, sasrt_rt_restore_candidates; port 54): a depth target's colour targets over its EDRAM base and
   // pitch that could be its restore's source, as of the target table's epoch 'sasrt_candidates_epoch' (0: not found yet).
   std::vector<HostSurface *> sasrt_restore_candidates;
@@ -250,6 +256,7 @@ bool EdramInheritSpanLocked(const HostSurface *surface, u32 &bits, u32 &rows);
 // counts the ones over it written after it that are of another format or scale (not taken).
 void EdramInheritSourcesLocked(const HostSurface *target, std::vector<HostSurface *> &out, u32 &skipped);
 HostSurface *DepthRestoreSourceLocked(const HostSurface *depth);
+void InvalidateDepthBackupOwnerLocked(const HostTexture *owner);
 
 // The host target for the D3DSurface at 'surface_va', created or rebuilt as
 // needed. nullptr for 0 or when the target cannot be created.

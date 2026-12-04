@@ -35,3 +35,5 @@ renut_restore_stencil = true
 asura_renut_view_sync_32bpp = true
 dmc_renut_view_sync_write_seq = true
 watchdogs_renut_fmt8_alias = true
+banjo_renut_all_surface_headers = true
+watchdogs_renut_depth_backup_copy = true

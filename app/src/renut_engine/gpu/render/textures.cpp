@@ -32,6 +32,7 @@
 #include <functional>
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/render/graphics_options.h"
+#include "renut_engine/gpu/render/surfaces.h"
 #include "renut_engine/gpu/backend/video.h"
 #include <rex/cvar.h>
 #if defined(PLUME_DEKO3D)
@@ -906,6 +907,7 @@ uint64_t g_zero_rechecks = 0, g_zero_reuploads = 0, g_zero_marked = 0;
 // Records the copies of every level into 't'. The guest data is read now, or
 // when the command list is submitted if 'defer_read'.
 bool Upload(HostTexture &t, const TextureFetch &fetch, bool defer_read) {
+  t.depth_words_owner = nullptr;
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kUpload);  // blur-nx (2026-11-17)
   // blur-nx (2026-11-18, the census's #7 and #24): which textures upload again, and how much.
   if (::renut::gpu::host_batch::CensusOn()) {
@@ -1079,7 +1081,15 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   fetch.Size(width, height, depth);
   t.dimension = HostDimension(fetch);
   t.guest_format = fetch.Format();
-  t.info = GetTextureFormatInfo(fetch.Format(), AllSigned(fetch));
+  const bool is_2d_int = !render_target && fetch.Dimension() == TextureDimension::Tex2D && !fetch.Stacked() &&
+                         (fetch.dword[3] & 1u) != 0 && banjo::renut_gpu::TextureIntFormatOn();
+  t.info = GetTextureFormatInfo(fetch.Format(), AllSigned(fetch), is_2d_int);
+  if (is_2d_int && t.info.conversion >= TexelConversion::R8UIntToF16) {
+    static uint32_t logged_2d_int = 0;
+    if (logged_2d_int++ < 4)
+      RGPU_INFO("[renut] 2D integer texture {:08X} ({}x{}, guest fmt {} -> host fmt {})",
+                fetch.BasePage() << 12, width, height, u32(fetch.Format()), int(t.info.host));
+  }
   // sasrt-nx (2026-11-11, port 75; its formats batch, the diagnostic: renut_diag_formats): the first texture of each
   // guest format / host format.
   if (banjo::renut_gpu::DiagFormatsOn()) {
@@ -1263,10 +1273,20 @@ void Retire(HostTexture &t) {
     }
     t.words_views.clear();
     Video::RetireLocked(std::move(t.depth_framebuffer));
+    t.words->depth_words_owner = nullptr;
     Retire(*t.words);
     t.words.reset();
     std::erase_if(g_depth_words, [&t](const auto &entry) { return entry.second == &t; });
   }
+  if (t.depth_backup) {
+    InvalidateDepthBackupOwnerLocked(&t);
+    Retire(*t.depth_backup);
+    t.depth_backup.reset();
+  }
+  t.depth_backup_seq = 0;
+  t.depth_backup_valid_w = 0;
+  t.depth_backup_valid_h = 0;
+  t.depth_words_owner = nullptr;
   if (t.render_target) {
     std::erase_if(g_resolve_targets, [&t](const auto &entry) { return entry.second == &t; });
     // sasrt-nx (2026-11-20, sasrt_resolve_alias_previous; port 257): no earlier destination left pointing at it.
@@ -1445,6 +1465,7 @@ uint32_t WordsViewSlot(HostTexture &t, HostTexture &source, u32 swizzle) {
 // Copies the depth resolve's words into 't' (of the source's scale) when it
 // has resolved again.
 void CopyDepthWords(HostTexture &t, HostTexture &source) {
+  t.depth_words_owner = &source;
   if (t.copied_resolve == source.resolves)
     return;
   FlushResolveMipsLocked(t);  // banjo-nx (2026-10-28, banjo_renut_lazy_resolve_mips)
@@ -1499,6 +1520,7 @@ HostTexture *StackedResolveSource(const TextureFetch &fetch) {
 uint32_t Level0Slot(HostTexture &t);
 
 void CopyStackedResolve(HostTexture &t, HostTexture &source) {
+  t.depth_words_owner = nullptr;
   if (source.color_resolve_seq == 0 ||
       t.copied_resolve == source.color_resolve_seq)
     return;
@@ -1678,6 +1700,7 @@ HostTexture *Tiled8_32ResolveSource(u32 texture_va, const TextureFetch &fetch) {
 }
 
 void CopyTiled8_32AliasLocked(HostTexture &dst, HostTexture &src) {
+  dst.depth_words_owner = nullptr;
   if (src.color_resolve_seq == 0 || dst.copied_resolve == src.color_resolve_seq ||
       dst.color_resolve_seq >= src.color_resolve_seq)
     return;
@@ -3124,7 +3147,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   if (fx) {
     fx->transition[0] = &t;
     fx->float_sampled = t.words != nullptr;
-    fx->slot_texture = !depth_source && !stacked_source;  // banjo-nx (2026-10-27): RefreshBindingLocked's
+    fx->slot_texture = !depth_source && !stacked_source && !tiled_source;  // banjo-nx (2026-10-27): RefreshBindingLocked's
   }
   binding.dimension = t.dimension;
   const bool want_srgb = !(t.handed_from || t.held_current) &&
@@ -3296,10 +3319,12 @@ HostTexture *GetDepthResolveTextureLocked(u32 texture_va, RenderScale scale,
       Video::RetireLocked(std::move(words->texture));
       return nullptr;
     }
+    t->depth_words_owner = nullptr;
     if (plume::RenderCommandList *cmd = Video::CommandListLocked()) {
       TransitionTextureLocked(words.get(), plume::RenderTextureLayout::COLOR_WRITE);
       cmd->discardTexture(words->texture.get());
     }
+    words->depth_words_owner = t;
     t->words = std::move(words);
   }
   HostTexture *&words_entry = g_depth_words[fetch.BasePage()];
@@ -3364,6 +3389,7 @@ HostTexture *GetDepthSliceScratchLocked(const HostTexture &like) {
     Video::RetireLocked(std::move(t->texture));
     return nullptr;
   }
+  words->depth_words_owner = t.get();
   t->words = std::move(words);
   slot = std::move(t);
   RGPU_INFO("[renut] depth resolve slice scratch made: {}x{} (format {}; ssasr-nx, the stacked shadow cascades)",

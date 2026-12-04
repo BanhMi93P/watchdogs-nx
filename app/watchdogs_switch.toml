@@ -20,10 +20,12 @@ msaa_level = 1
 # Frame rate cap: "Game" (game's presentation interval), "Off" (uncapped), or "30"
 frame_cap = "Game"
 
-# Controls (Hold PLUS + MINUS or A+B+X+Y+L+R for the in-game Settings menu)
+# Controls (Hold PLUS + MINUS for Settings / Debug / Achievements menu)
 # Face buttons by position, as on an Xbox pad (bottom = A). false = Switch letters.
 input_xbox_layout = false
 input_rumble = true
+input_menu_combo = "PLUS+MINUS"
+asura_input_menu_combo_whole_hidden = true
 
 # Active porting/profiling diagnostics (FPS + background logs ON; toggle overlay with PLUS+MINUS; L3+R3 = frame capture)
 banjo_show_fps = true
@@ -31,11 +33,18 @@ banjo_show_profiler = false
 banjo_renut_diag_gpu_shaders = false
 log_level = "info"
 log_file_writer = true
+switch_profile_stacks_ms = 10
+switch_perf_count_calls = false
+deadpool_switch_profiler_counters = false
 # Set > 0 (e.g. 120) to auto-capture 1 full GPU diag frame N seconds after boot
 s4ep2_capture_auto_s = 0
 
-# Switch stability & memory reserve tuning
-rr6_frames_ahead = 0
+# Switch stability, pipelining & memory reserve tuning
+rr6_frames_ahead = 1
+banjo_late_input = false
+banjo_system_core = 2
+switch_thread_priorities = "Main XThread=0x38"
+audio_xma_kick_wake_idle_only = true
 banjo_code_blocks = false
 sasrt_region_cpu_reserve_mb = 160
 banjo_renut_textures_reserve_mb = 128
@@ -43,6 +52,12 @@ sasrt_memory_low_mb = 200
 sasrt_memory_critical_mb = 112
 sasrt_memory_cpu_low_mb = 160
 sasrt_memory_cpu_critical_mb = 96
+banjo_deko3d_heap_short_mb = 96
+renut_deko3d_image_pool_mb = 32
+sasrt_target_block_cache_mb = 48
+watchdogs_renut_depth_backup_copy = true
+gears_fused_fp10_resolve = true
+banjo_renut_all_surface_headers = true
 
 [input_p1]
 a = ""
