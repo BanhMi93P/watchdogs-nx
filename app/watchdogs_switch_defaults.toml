@@ -32,9 +32,9 @@ banjo_gpu_boost = true
 input_menu_combo = "PLUS+MINUS"
 asura_input_menu_combo_whole_hidden = true
 
-# Threading, XMA audio & background shader compile tuning
+# Threading, XMA audio, kernel locks & background shader compile tuning
 sasrt_compile_threads_core = -1
-ssasr_gpu_round_urgent = false
+ssasr_gpu_round_urgent = true
 banjo_deko3d_async_variants = true
 banjo_deko3d_fast_first_compile = true
 banjo_deko3d_background_compile_share = 25
@@ -43,17 +43,23 @@ banjo_system_core_xma = true
 system_core_duty_cap_pct = 25
 switch_thread_priorities = "Main XThread=0x38"
 audio_xma_kick_wake_idle_only = true
+audio_xma_kick_without_lock = true
+kernel_handle_lookup_striped = true
+kernel_critsec_direct_futex = true
+thread_mutant_acquire_fast = true
 banjo_late_input = false
+banjo_renut_stream_redeem = false
+banjo_renut_tags_check = 256
 
 # Lightened active Switch profiling & diagnostics (toggle profiler overlay in PLUS+MINUS Debug tab; L3+R3 = frame capture)
-switch_profile_stacks = true
+switch_profile_stacks = false
 switch_profile_stacks_ms = 10
 switch_perf_count_calls = false
 deadpool_switch_profiler_counters = false
 renut_gpu_profile = 10.0
 renut_gpu_profile_counters = false
 banjo_renut_diag_gpu_shaders = false
-sasrt_deko3d_diag_barriers = false
+sasrt_deko3d_diag_barriers = true
 banjo_deko3d_log_misses = true
 banjo_deko3d_variant_log = false
 banjo_cpu_profiler = false
@@ -67,26 +73,28 @@ s4ep2_capture_auto_s = 0
 
 # Switch memory budget & open-world CPU/GPU balance (prevents Windy City OOM & upload-ring reclaim thrashing)
 banjo_renut_memory_policy = true
-sasrt_region_cpu_reserve_mb = 160
-banjo_renut_textures_reserve_mb = 128
+sasrt_region_cpu_reserve_mb = 72
+banjo_renut_textures_reserve_mb = 72
 sasrt_memory_governor = true
-sasrt_memory_low_mb = 200
-sasrt_memory_critical_mb = 112
+sasrt_memory_low_mb = 112
+sasrt_memory_critical_mb = 56
 sasrt_memory_cpu_governor = true
-sasrt_memory_cpu_low_mb = 160
-sasrt_memory_cpu_critical_mb = 96
+sasrt_memory_cpu_low_mb = 96
+sasrt_memory_cpu_critical_mb = 56
 sasrt_target_block_cache_mb = 48
 renut_deko3d_image_pool_mb = 32
 banjo_deko3d_image_chunk_mb = 8
-banjo_deko3d_heap_short_mb = 96
+banjo_deko3d_heap_short_mb = 64
 blur_renut_image_spare_chunk = false
-banjo_renut_stream_cache_mb = 64
+banjo_renut_stream_cache_mb = 96
 banjo_renut_upload_trim_frames = 60
 blur_small_alloc_mb = 0
 banjo_xma_frame_cache_mb = 8
 switch_guest_stack_mb = 2
 switch_thread_stack_pool = 1
 heap_used_bitmap = true
+# Kept false until next Switch log reports sasrt_deko3d_diag_barriers breakdown
+sasrt_gpu_tiled_cache = false
 
 # Loading-screen / EDRAM overlap flicker fixes
 blur_renut_wipe_overwritten = true

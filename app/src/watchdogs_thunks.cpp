@@ -81,6 +81,144 @@ void wd_thunk_83EB2430(PPCContext& ctx, uint8_t* base) {
 // 4-byte `blr` (0x4E800020) stubs inside unclaimed true gaps
 void wd_thunk_blr(PPCContext& /*ctx*/, uint8_t* /*base*/) {}
 
+// 0x83715F88 wrapper and empty-switch bctr dispatcher use BE32 memory helpers.
+inline uint32_t ReadBE32(const uint8_t* base, uint32_t addr) {
+  uint32_t be = 0;
+  std::memcpy(&be, base + addr, 4);
+  return ((be & 0xFFu) << 24) | ((be & 0xFF00u) << 8) | ((be >> 8) & 0xFF00u) | ((be >> 24) & 0xFFu);
+}
+
+inline void WriteBE32(uint8_t* base, uint32_t addr, uint32_t val) {
+  const uint32_t be =
+      ((val & 0xFFu) << 24) | ((val & 0xFF00u) << 8) | ((val >> 8) & 0xFF00u) | ((val >> 24) & 0xFFu);
+  std::memcpy(base + addr, &be, 4);
+}
+
+rex::runtime::FunctionDispatcher* g_fd = nullptr;
+
+// ReXGlue miscompiled these four `bctr` tail-call dispatchers into empty `switch (ctx.r7.u32)` traps
+// (`ERROR - detected jump to null value`) because r4 loads `*(0x84029ABC + *(r9+48) * 48)` dynamically.
+void wd_dispatch_84029AB8_slot4(PPCContext& ctx, uint8_t* base, uint32_t r11) {
+  const uint32_t r9 = ReadBE32(base, r11 + 24u);
+  WriteBE32(base, r11 + 28u, 0u);
+  ctx.r3.u64 = ReadBE32(base, r11 + 20u);
+  const uint32_t idx = ReadBE32(base, r9 + 48u);
+  const uint32_t offset = static_cast<uint32_t>((idx + (idx << 1)) << 4);
+  constexpr uint32_t kTableBase = 0x84029AB8u;
+  constexpr uint32_t kSlot4Ptr = kTableBase + 4u;
+  const uint32_t target = ReadBE32(base, offset + kSlot4Ptr);
+  ctx.r4.u64 = target;
+  ctx.r5.u64 = offset;
+  ctx.r6.u64 = static_cast<uint64_t>(idx) + static_cast<uint64_t>(idx << 1);
+  ctx.r7.s64 = static_cast<int32_t>(kSlot4Ptr);
+  ctx.r8.s64 = static_cast<int32_t>(0x84030000u);
+  ctx.r9.u64 = r9;
+  ctx.r10.u64 = static_cast<uint32_t>(idx << 1);
+  ctx.r11.u64 = idx;
+  if (target == 0 || !g_fd) {
+    static uint32_t logged = 0;
+    if (logged++ < 8) {
+      REXLOG_WARN("[watchdogs] wd_dispatch_84029AB8_slot4 skipped zero/null dispatch (idx={}, target={:#010x})", idx, target);
+    }
+    return;
+  }
+  ::PPCFunc* fn = g_fd->GetFunction(target);
+  if (!fn) {
+    static uint32_t logged_miss = 0;
+    if (logged_miss++ < 8) {
+      REXLOG_WARN("[watchdogs] wd_dispatch_84029AB8_slot4 unresolved target {:#010x} (idx={})", target, idx);
+    }
+    return;
+  }
+  fn(ctx, base);
+}
+
+void wd_fix_839C03E0(PPCContext& ctx, uint8_t* base) {
+  const uint32_t r11 = ReadBE32(base, ctx.r3.u32 + 424u);
+  ctx.r11.u64 = r11;
+  ctx.r10.s64 = 0;
+  WriteBE32(base, ctx.r3.u32 + 232u, 0u);
+  if (r11 == 0) {
+    return;
+  }
+  const uint32_t v0 = ReadBE32(base, r11 + 0u);
+  ctx.r9.u64 = v0;
+  if (v0 != 0) {
+    return;
+  }
+  const uint32_t v4 = ReadBE32(base, r11 + 4u);
+  ctx.r9.u64 = v4;
+  if (v4 == 0) {
+    return;
+  }
+  wd_dispatch_84029AB8_slot4(ctx, base, r11);
+}
+
+void wd_fix_839BAF60(PPCContext& ctx, uint8_t* base) {
+  const uint32_t r11 = ReadBE32(base, ctx.r3.u32 + 20u);
+  ctx.r11.u64 = r11;
+  if (r11 == 0) {
+    return;
+  }
+  const uint32_t v0 = ReadBE32(base, r11 + 0u);
+  ctx.r10.u64 = v0;
+  if (v0 != 0) {
+    return;
+  }
+  const uint32_t v4 = ReadBE32(base, r11 + 4u);
+  ctx.r10.u64 = v4;
+  if (v4 == 0) {
+    return;
+  }
+  ctx.r10.s64 = 0;
+  wd_dispatch_84029AB8_slot4(ctx, base, r11);
+}
+
+void wd_fix_839BB1E8(PPCContext& ctx, uint8_t* base) {
+  const uint32_t r11 = ReadBE32(base, ctx.r3.u32 + 12u);
+  ctx.r11.u64 = r11;
+  if (r11 == 0) {
+    return;
+  }
+  const uint32_t v0 = ReadBE32(base, r11 + 0u);
+  ctx.r10.u64 = v0;
+  if (v0 != 0) {
+    return;
+  }
+  const uint32_t v4 = ReadBE32(base, r11 + 4u);
+  ctx.r10.u64 = v4;
+  if (v4 == 0) {
+    return;
+  }
+  ctx.r10.s64 = 0;
+  wd_dispatch_84029AB8_slot4(ctx, base, r11);
+}
+
+void wd_fix_839BABF0(PPCContext& ctx, uint8_t* base) {
+  const uint32_t guard = ReadBE32(base, ctx.r3.u32 + 12u);
+  ctx.r11.u64 = guard;
+  if (guard != 0) {
+    return;
+  }
+  const uint32_t r11 = ReadBE32(base, ctx.r3.u32 + 0u);
+  ctx.r11.u64 = r11;
+  if (r11 == 0) {
+    return;
+  }
+  const uint32_t v0 = ReadBE32(base, r11 + 0u);
+  ctx.r10.u64 = v0;
+  if (v0 != 0) {
+    return;
+  }
+  const uint32_t v4 = ReadBE32(base, r11 + 4u);
+  ctx.r10.u64 = v4;
+  if (v4 == 0) {
+    return;
+  }
+  ctx.r10.s64 = 0;
+  wd_dispatch_84029AB8_slot4(ctx, base, r11);
+}
+
 void wd_wrap_83715F88(PPCContext& ctx, uint8_t* base) {
   const uint32_t obj = ctx.r3.u32;
   if (obj != 0 && base[obj + 116] != 0) {
@@ -116,11 +254,16 @@ void RegisterExtraThunks(rex::runtime::FunctionDispatcher* fd) {
   if (!fd) {
     return;
   }
+  g_fd = fd;
   struct ThunkEntry {
     uint32_t addr;
     ::PPCFunc* fn;
   };
   static constexpr ThunkEntry kThunks[] = {
+      {0x839C03E0u, &wd_fix_839C03E0},
+      {0x839BAF60u, &wd_fix_839BAF60},
+      {0x839BB1E8u, &wd_fix_839BB1E8},
+      {0x839BABF0u, &wd_fix_839BABF0},
       {0x826E19A8u, &wd_thunk_826E19A8},
       {0x831B12A8u, &wd_thunk_831B12A8},
       {0x8321F160u, &wd_thunk_8321F160},

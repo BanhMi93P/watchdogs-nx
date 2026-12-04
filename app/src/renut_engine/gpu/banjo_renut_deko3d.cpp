@@ -888,8 +888,9 @@ class DiagLogWriter {
 bool Deko3DProgressLine(const char *message) {
   static constexpr const char *kProgress[] = {
       "device: creating", "image heap:", "buffer arena:", "device ready:", "memory block:", "blocks:", "uam thread:",
-      "uam: compile", "uam: run-time variant", "uam background thread:", "uam queue:", "shader code: block",
-      "trace ", "self-test", "swapchain:", "present ", "nvservices: a GPU submission",
+      "uam: compile", "uam: run-time variant", "uam: missed", "uam background thread:", "uam queue:",
+      "shader code: block", "GPU region:", "trace ", "self-test", "swapchain:", "present ",
+      "nvservices: a GPU submission",
   };
   for (const char *prefix : kProgress)
     if (std::strncmp(message, prefix, std::strlen(prefix)) == 0)

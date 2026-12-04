@@ -5614,10 +5614,9 @@ struct alignas(32) TextureSlot {
 };
 static_assert(sizeof(TextureSlot) == 32);
 TextureSlot g_texture_slots[kTextureObjectSlots];
-// banjo-nx (2026-10-27, geometry objects): 3 MB of objects; the recording threads' tables (streams, index buffers).
-// banjo-nx (2026-10-28): 32,768 (16,384): objects are never given back, and the d4 city made 15,456 in twelve minutes
-// (a buffer past the last has no object: the slower lookups). Still a limit for very long sessions.
-constexpr u32 kGeometryObjects = 32768, kStreamObjectSlots = 65536, kIndexObjectSlots = 32768;
+// banjo-nx (2026-10-27, geometry objects): 12 MB of objects; the recording threads' tables (streams, index buffers).
+// watchdogs-nx (Wave 6): raised from 32,768 -> 65,536 (Chicago Stadium concourse saturated 32,768 of 32,768).
+constexpr u32 kGeometryObjects = 65536, kStreamObjectSlots = 131072, kIndexObjectSlots = 65536;
 GeometryObject g_geometry_objects[kGeometryObjects];
 std::atomic<u32> g_geometry_objects_made{0};
 template <u32 kWords>
