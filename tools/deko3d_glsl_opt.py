@@ -1299,8 +1299,8 @@ def _fc_id(r):
 def _fc_raw_uses_ok(text, decl_end, var, is_signs):
     """Ensure raw shifted variable only has its low 4 (signs) or low 3 (gamma) bits read."""
     pat = re.compile(r'\b' + re.escape(var) + r'\b')
-    allow = (re.compile(r'^(?: & (?:15|1|2|4|8)u\b| >> [123]u\) & 1u)') if is_signs else
-             re.compile(r'^(?: & (?:7|1|2|4)u\b| >> [12]u\) & 1u)'))
+    allow = (re.compile(r'(?: & (?:15|1|2|4|8)u\b| >> [123]u\) & 1u)') if is_signs else
+             re.compile(r'(?: & (?:7|1|2|4)u\b| >> [12]u\) & 1u)'))
     for u in pat.finditer(text, decl_end):
         if not allow.match(text, u.end()):
             return False
@@ -1546,9 +1546,22 @@ def _scale_chain_at_zero(t, var):
 _OS_HEAD = 'vec2(uvec2(roundEven(vec2(uvec2('
 
 
+def _hoisted_scale_vec2s(text):
+    out = {}
+    for m in re.finditer(r'^\s*vec2 (_\d+) = vec2\((.+)\);$', text, re.M):
+        v, chain = m.group(1), m.group(2)
+        out[v] = None if v in out else chain
+    for m in re.finditer(r'^\s*vec2 (_\d+);$', text, re.M):
+        out.pop(m.group(1), None)
+    for m in re.finditer(r'^\s*(_\d+)(?:\.\w+)? = ', text, re.M):
+        out.pop(m.group(1), None)
+    return {k: v for k, v in out.items() if v is not None}
+
+
 def pass_onexsize(text):
     if 'g_sasrtOneX' not in text or _OS_HEAD not in text:
         return text
+    hvecs = _hoisted_scale_vec2s(text)
     out, i, done = [], 0, 0
     while True:
         j = text.find(_OS_HEAD, i)
@@ -1559,17 +1572,22 @@ def pass_onexsize(text):
         inner = j + len('vec2(uvec2(roundEven(')
         size_end = _paren_end(text, inner + 4)  # vec2(uvec2(SIZE))
         ok = end > 0 and size_end > 0
+        chain = None
         if ok:
             size = text[inner:size_end]
             rest = text[size_end:end]
-            m = re.match(r' / vec2\(', rest)
-            ok = bool(m) and rest.endswith(')))')
+            if rest.startswith(' / vec2(') and rest.endswith(')))'):
+                div_open = size_end + len(' / vec2')
+                div_end = _paren_end(text, div_open)
+                ok = div_end == end - 3  # `... / vec2(CHAIN)` then the roundEven's, uvec2's and vec2's closing
+                if ok:
+                    chain = text[div_open + 1:div_end - 1]
+            else:
+                mh = re.fullmatch(r' / (_\d+)\)\)\)', rest)
+                ok = bool(mh) and mh.group(1) in hvecs
+                if ok:
+                    chain = hvecs[mh.group(1)]
         if ok:
-            div_open = size_end + len(' / vec2')
-            div_end = _paren_end(text, div_open)
-            ok = div_end == end - 3  # `... / vec2(CHAIN)` then the roundEven's, uvec2's and vec2's closing
-        if ok:
-            chain = text[div_open + 1:div_end - 1]
             mv = re.search(r'\((_\d+) == \d+u\)', chain)
             ok = bool(mv) and _scale_chain_at_zero(chain, mv.group(1)) == '1.0' and re.search(
                 r'\buint ' + re.escape(mv.group(1)) + r' = g_sasrtOneX \? 0u : ', text) is not None
@@ -1610,6 +1628,7 @@ def pass_sizert(text):
     if not vdefs:
         return text
     unsigned = set(re.findall(r'\buvec[234] (_\d+)\b', text))
+    hvecs = _hoisted_scale_vec2s(text)
     out, i, done = [], 0, 0
     while True:
         j = text.find(_SR_HEAD, i)
@@ -1620,18 +1639,24 @@ def pass_sizert(text):
         x_open = j + len('uvec2(roundEven(vec2')
         x_end = _paren_end(text, x_open)  # vec2(X)
         ok = u_end > 0 and x_end > 0
+        chain = None
         if ok:
             x = text[x_open + 1:x_end - 1]
             mx = re.fullmatch(r'(_\d+)\.xy', x)
             ok = (bool(mx) and mx.group(1) in unsigned) or (x.startswith('uvec2(') and _paren_end(x, 5) == len(x))
         if ok:
-            ok = text.startswith(' / vec2(', x_end)
+            if text.startswith(' / vec2(', x_end):
+                div_open = x_end + len(' / vec2')
+                div_end = _paren_end(text, div_open)
+                ok = div_end == u_end - 2  # `/ vec2(CHAIN)` then roundEven's and uvec2's closing
+                if ok:
+                    chain = text[div_open + 1:div_end - 1]
+            else:
+                mh = re.fullmatch(r' / (_\d+)\)\)', text[x_end:u_end])
+                ok = bool(mh) and mh.group(1) in hvecs
+                if ok:
+                    chain = hvecs[mh.group(1)]
         if ok:
-            div_open = x_end + len(' / vec2')
-            div_end = _paren_end(text, div_open)
-            ok = div_end == u_end - 2  # `/ vec2(CHAIN)` then roundEven's and uvec2's closing
-        if ok:
-            chain = text[div_open + 1:div_end - 1]
             mv = re.search(r'\((_\d+) == \d+u\)', chain)
             ok = bool(mv) and mv.group(1) in vdefs and _scale_chain_at_zero(chain, mv.group(1)) == '1.0'
         start = end = -1
@@ -3932,9 +3957,10 @@ def _size_binding(x, sizevars):
     return None
 
 
-def _roundtrip_at(text, j, sizevars, codes, words):
-    """text[j:] starts `vec2(uvec2(roundEven(vec2(X) / vec2(CHAIN))))`: (end, binding, d, r) when X is one binding's size,
-    CHAIN's scale code is that binding's texture word's (a 2D or 3D word of fetch constant r < 16), else None."""
+def _roundtrip_at(text, j, sizevars, codes, words, hvecs=None):
+    """text[j:] starts `vec2(uvec2(roundEven(vec2(X) / vec2(CHAIN))))` (or `/ _N`): (end, binding, d, r) when X is
+    one binding's size, CHAIN's scale code is that binding's texture word's (a 2D or 3D word of fetch constant r < 16),
+    else None."""
     if not text.startswith('vec2(uvec2(roundEven(vec2(', j):
         return None
     end = _paren_end(text, j + 4)
@@ -3942,14 +3968,22 @@ def _roundtrip_at(text, j, sizevars, codes, words):
     r_end = _paren_end(text, j + 20)  # roundEven(...)
     if end < 0 or u_end < 0 or r_end != u_end - 1 or end not in (u_end + 1, u_end + 4) or             (end == u_end + 4 and not text.startswith('.xy)', u_end)):
         return None  # vec2(uvec2(roundEven(...))) or vec2(uvec2(roundEven(...)).xy)
-    inner = text[j + len('vec2(uvec2(roundEven('):r_end - 1]  # vec2(X) / vec2(CHAIN)
+    inner = text[j + len('vec2(uvec2(roundEven('):r_end - 1]  # vec2(X) / vec2(CHAIN) or / _N
     x_end = _paren_end(inner, 4)
-    if x_end < 0 or not inner.startswith(' / vec2(', x_end) or _paren_end(inner, x_end + 7) != len(inner):
+    if x_end < 0:
+        return None
+    if inner.startswith(' / vec2(', x_end) and _paren_end(inner, x_end + 7) == len(inner):
+        chain = inner[x_end + 8:-1]
+    elif hvecs:
+        mh = re.fullmatch(r' / (_\d+)', inner[x_end:])
+        if not mh or mh.group(1) not in hvecs:
+            return None
+        chain = hvecs[mh.group(1)]
+    else:
         return None
     b = _size_binding(inner[5:x_end - 1], sizevars)
     if b is None:
         return None
-    chain = inner[x_end + 8:-1]
     mv = re.search(r'\((_\d+) == \d+u\)', chain)
     if not mv or mv.group(1) not in codes:
         return None
@@ -3974,13 +4008,14 @@ def pass_scaledsize(text):
     if 'g_ssasrStepSize' in text or 'roundEven(vec2(' not in text or 'g_UboTexSize' not in text:
         return text
     sizevars, codes, words = _step_context(text)
+    hvecs = _hoisted_scale_vec2s(text)
     out, i, mask = [], 0, 0
     while True:
         j = text.find('vec2(uvec2(roundEven(vec2(', i)
         if j < 0:
             out.append(text[i:])
             break
-        rt = _roundtrip_at(text, j, sizevars, codes, words)
+        rt = _roundtrip_at(text, j, sizevars, codes, words, hvecs)
         if not rt:
             out.append(text[i:j + 1])
             i = j + 1
@@ -4008,7 +4043,7 @@ def _step_finish(text, decl, mask):
     return _sun_verify_finish(insert_globals(text, decl))
 
 
-def _step_leaves(expr, sizevars, codes, words):
+def _step_leaves(expr, sizevars, codes, words, hvecs=None):
     """The (binding, d, r) of a texel step's divisor: a ternary (any depth) whose every leaf is the binding's float size
     (`vec2(X)` of its size) or its round trip (pass scaledsize's or not), all one binding; None otherwise. d / r: the
     round trip's word (a divisor with none: the binding's own word)."""
@@ -4032,22 +4067,22 @@ def _step_leaves(expr, sizevars, codes, words):
                 break
         if colon < 0:
             return None
-        a = _step_leaves(e[q + 1:colon], sizevars, codes, words)
-        b = _step_leaves(e[colon + 1:], sizevars, codes, words)
+        a = _step_leaves(e[q + 1:colon], sizevars, codes, words, hvecs)
+        b = _step_leaves(e[colon + 1:], sizevars, codes, words, hvecs)
         if not a or not b:
             return None
         if a[0] != b[0]:
             return None
         # the word from the round trip when one has it
         return a if a[1] is not None else b
-    if e.startswith('vec2(uvec2(roundEven(vec2(') and _paren_end(e, 4) == len(e) and             _roundtrip_at(e, 0, sizevars, codes, words):
-        rt = _roundtrip_at(e, 0, sizevars, codes, words)
+    if e.startswith('vec2(uvec2(roundEven(vec2(') and _paren_end(e, 4) == len(e):
+        rt = _roundtrip_at(e, 0, sizevars, codes, words, hvecs)
         return (rt[1], rt[2], rt[3]) if rt else None
     if e.startswith('dk_sun_check(') and _paren_end(e, 12) == len(e):
         args = _top_args(e[13:-1])
         if len(args) == 2:
-            a = _step_leaves(args[0], sizevars, codes, words)
-            b = _step_leaves(args[1], sizevars, codes, words)
+            a = _step_leaves(args[0], sizevars, codes, words, hvecs)
+            b = _step_leaves(args[1], sizevars, codes, words, hvecs)
             if a and b and a[0] == b[0]:
                 return a if a[1] is not None else b
         return None
@@ -4071,6 +4106,7 @@ def pass_rcptab(text):
     if 'g_ssasrStepRcp' in text or 'g_UboTexSize' not in text:
         return text
     sizevars, codes, words = _step_context(text)
+    hvecs = _hoisted_scale_vec2s(text)
     pat = re.compile(r'vec2\((-?[0-9.]+(?:, -?[0-9.]+)?)\) / \(')
     out, i, mask = [], 0, 0
     for m in pat.finditer(text):
@@ -4080,7 +4116,7 @@ def pass_rcptab(text):
         end = _paren_end(text, open_at)
         if end < 0:
             continue
-        leaf = _step_leaves(text[open_at:end], sizevars, codes, words)
+        leaf = _step_leaves(text[open_at:end], sizevars, codes, words, hvecs)
         if not leaf:
             continue
         b, d, r = leaf

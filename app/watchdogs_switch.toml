@@ -44,9 +44,9 @@ s4ep2_capture_auto_s = 0
 # Switch stability, pipelining & memory reserve tuning
 rr6_frames_ahead = 1
 banjo_late_input = false
-banjo_system_core = 2
+banjo_system_core = 1
 banjo_system_core_xma = true
-system_core_duty_cap_pct = 50
+system_core_duty_cap_pct = 0
 sasrt_compile_threads_core = 2
 banjo_deko3d_background_compile_share = 15
 switch_thread_priorities = "Main XThread=0x38"

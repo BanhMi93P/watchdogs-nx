@@ -145,6 +145,7 @@ struct HostTexture {
   std::unique_ptr<HostTexture> depth_backup;
   plume::RenderSampleCounts depth_backup_samples = plume::RenderSampleCount::COUNT_1;
   uint64_t depth_backup_seq = 0;
+  bool depth_backup_wanted = false;
   uint32_t depth_backup_valid_w = 0;
   uint32_t depth_backup_valid_h = 0;
   // ssasr-nx (2026-11-26, ssasr_depth_slice_direct): a stacked depth resolve destination's framebuffers for its slices
@@ -364,6 +365,7 @@ HostTexture *GetResolveTextureLocked(u32 texture_va, plume::RenderFormat format,
 // through such a header). Bumps 'resolves'.
 HostTexture *GetDepthResolveTextureLocked(u32 texture_va, RenderScale scale,
                                           const d3d::TextureFetchConstant *header_format = nullptr);
+HostTexture *DepthWordsSourceLocked(const TextureFetch &fetch);
 // ssasr-nx (2026-11-25): a 2D depth resolve target the size of a stacked depth destination, for a resolve into one of
 // its slices other than 0 (drawn there, then copied into the slice).
 HostTexture *GetDepthSliceScratchLocked(const HostTexture &like);

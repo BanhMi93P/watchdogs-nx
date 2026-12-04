@@ -3109,6 +3109,16 @@ inline bool WatchdogsDepthBackupCopyOn() {
   return on;
 }
 
+REXCVAR_DEFINE_BOOL(watchdogs_renut_depth_backup_skip_draw, true, "WatchDogs/GPU",
+                    "Skip redundant fullscreen EDRAM depth-words copy draws when a direct depth_backup copy "
+                    "is available (WatchDogsDepthBackupCopyOn), keeping lazy depth words off.")
+    .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
+
+inline bool WatchdogsDepthBackupSkipDrawOn() {
+  static const bool on = REXCVAR_GET(watchdogs_renut_depth_backup_skip_draw);
+  return WatchdogsDepthBackupCopyOn() && on;
+}
+
 // blur-nx (2026-11-13, #55): GatherTargets on the target words (draw.h kResolveTargetWords: the four render targets,
 // then the depth-stencil surface), as a queued clear keeps them.
 bool GatherTargetsWords(const u32 *words, Targets &t);
@@ -14193,6 +14203,66 @@ void SetSampleMaskLocked(plume::RenderCommandList *cmd, const GuestDevice &devic
 #endif
 }
 
+bool TrySkipWatchdogsDepthRestoreDrawLocked(const GuestDevice &device, const Targets &targets,
+                                           const ShaderRecord *ps, u32 texture_mask) {
+  if (!WatchdogsDepthBackupSkipDrawOn() || !ps || targets.color_count != 1 || !targets.colors[0] || !targets.depth)
+    return false;
+  HostSurface *const color = targets.colors[0];
+  if (color->depth_backup_skip_disqualified || color->handed ||
+      color->format != plume::RenderFormat::R8G8B8A8_UNORM ||
+      (color->color_info_word & 0xFFFu) != (targets.depth->color_info_word & 0xFFFu))
+    return false;
+  const d3d::Device &dev = device.dev();
+  const u32 dc = u32(dev.m_ControlPacket.DepthControl);
+  if ((dc & 0x7u) != 0u)
+    return false;
+  const u32 color_mask = u32(dev.m_ValuesPacket.ColorMask) & 0xFu;
+  const u32 blend0 = u32(dev.m_ControlPacket.BlendControl0) & 0x1FFF1FFFu;
+  const u32 color_ctrl = dev.m_ControlPacket.ColorControl;
+  const u32 alpha_func = (color_ctrl & 8u) ? (color_ctrl & 7u) : 7u;
+  const bool a2c = ((color_ctrl >> 4) & 1u) != 0u;
+  if (color_mask != 0xFu || blend0 != 0x00010001u || alpha_func != 7u || a2c)
+    return false;
+  const u32 ps_mask = texture_mask & 0xFFFFu;
+  if (std::popcount(ps_mask) != 1)
+    return false;
+  const u32 slot_r = u32(std::countr_zero(ps_mask));
+  const TextureFetch fetch = DeviceTextureFetch(dev, slot_r);
+  if (!fetch.IsTexture() || fetch.Dimension() != TextureDimension::Tex2D || fetch.Stacked() ||
+      fetch.Format() != GpuTextureFormat::Fmt8_8_8_8)
+    return false;
+  HostTexture *owner = DepthWordsSourceLocked(fetch);
+  if (!owner || !owner->depth_backup || !owner->depth_backup->texture || owner->depth_backup_seq == 0 ||
+      color->scale != owner->scale || color->width < owner->width || color->height < owner->height)
+    return false;
+  const ViewportState viewport = ComputeViewport(device, targets);
+  if (viewport.viewport.x > 1.0f || viewport.viewport.y > 1.0f ||
+      viewport.viewport.width < float(owner->width) - 0.5f ||
+      viewport.viewport.height < float(owner->height) - 0.5f || viewport.scissor.left > 0 ||
+      viewport.scissor.top > 0 || viewport.scissor.right < int32_t(owner->width) ||
+      viewport.scissor.bottom < int32_t(owner->height))
+    return false;
+  owner->depth_backup_wanted = true;
+  color->depth_words_restore_src = owner;
+  color->depth_words_restore_seq = owner->depth_backup_seq;
+  color->depth_words_restore_skipped = true;
+  if (AsuraViewSync32bppOn()) [[unlikely]]
+    color->synced_view = nullptr;
+  ++color->writes;
+  PingPongNoteDrawWrite(color);
+  if (color->rr[0].dest_va | color->rr[1].dest_va | color->rr[2].dest_va | color->rr[3].dest_va)
+    RrNoteDrawWrite(color);
+  color->write_seq = ++g_surface_write_seq;
+  color->blur_draw_seq = g_surface_write_seq;
+  g_blur_color_write_last = g_surface_write_seq;
+  static uint32_t logged = 0;
+  if (logged++ < 4)
+    RGPU_INFO("[renut] skipped depth-words alias draw {:08X} <- backup {:08X} ({}x{}) "
+              "(watchdogs_renut_depth_backup_skip_draw)",
+              color->guest_va, owner->guest_va, owner->width, owner->height);
+  return true;
+}
+
 int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kFastDraw);  // blur-nx (2026-11-17)
   // It keeps what the persistent shared constants, the pushed constants and the chain's hints make possible.
@@ -14654,6 +14724,10 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // leaves the texture words in the block as the draw before set them: its shaders read none of them, and the next
   // draw that samples finds its slots' last answers still in the block (FillTextures put the defaults back in every
   // slot the last call set and pushed them, and the next draw set and pushed them again, at every change of kind).
+  if (TrySkipWatchdogsDepthRestoreDrawLocked(device, targets, ps, texture_mask)) {
+    InvalidateFastDrawLocked();
+    return 1;
+  }
   const bool skip_textures = textures_inputs && texture_mask == 0 &&
                              ab != 31;
   if (skip_textures) {
@@ -15393,6 +15467,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
         targets.colors[i]->synced_view = nullptr;  // asura-nx: it holds its own pixels again
       targets.colors[i]->depth_words_restore_src = nullptr;
       targets.colors[i]->depth_words_restore_seq = 0;
+      targets.colors[i]->depth_words_restore_skipped = false;
     }
   if (WatchdogsDepthBackupCopyOn() && targets.color_count == 1 && f.kp_hot.color_count >= 1 &&
       (f.kp_hot.color_mask & 0xFu) == 0xFu && f.kp && (f.kp->blend_control[0] & 0x1FFF1FFFu) == 0x00010001u &&
@@ -18389,6 +18464,10 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   const u32 texture_mask =
       (vs->entry ? vs->entry->textureFetchMask : 0) | (ps && ps->entry ? ps->entry->textureFetchMask : 0);
   g_fetch_3d_mask = Fetch3DMaskOf(vs, ps);  // kameo-nx (2026-11-03)
+  if (TrySkipWatchdogsDepthRestoreDrawLocked(device, targets, ps, texture_mask)) {
+    InvalidateFastDrawLocked();
+    return true;
+  }
   DmcFullscreenTakeLocked(device, targets, ps, call, u32(device.dev().m_ValuesPacket.ColorMask));  // dmc_devil-nx
   // ssasr-nx (2026-11-28, ssasr_handover_pingpong): a draw into a target holding a resolve, or whose outside-the-rect
   // token still holds, looked at for a proven cover (the take below; the token kept by the write).
@@ -19365,6 +19444,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
         targets.colors[i]->synced_view = nullptr;  // asura-nx: it holds its own pixels again
       targets.colors[i]->depth_words_restore_src = nullptr;
       targets.colors[i]->depth_words_restore_seq = 0;
+      targets.colors[i]->depth_words_restore_skipped = false;
     }
   if (WatchdogsDepthBackupCopyOn() && targets.color_count == 1 && key.color_count >= 1 &&
       (key.color_mask & 0xFu) == 0xFu && (key.blend_control[0] & 0x1FFF1FFFu) == 0x00010001u && ps != nullptr &&
@@ -20942,6 +21022,7 @@ void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, co
       c->synced_view = nullptr;  // asura-nx
     c->depth_words_restore_src = nullptr;
     c->depth_words_restore_seq = 0;
+    c->depth_words_restore_skipped = false;
     if (EdramCarryOn()) [[unlikely]]
       NoteEdramCarryClearLocked(c);  // port 179 (from fnxf_xiii; banjo_renut_edram_carry)
     g_clears_whole += is_whole;
@@ -21313,7 +21394,8 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
         rect_ok && dest_x == 0 && dest_y == 0 && src_w == i32(dest->width) && src_h == i32(dest->height);
     const bool h_strip = rect_ok && !full_rect && dest_y == 0 && src_h == i32(dest->height);
     const bool v_strip = rect_ok && !full_rect && dest_x == 0 && src_w == i32(dest->width);
-    const bool can_backup = words && surface->samples == plume::RenderSampleCount::COUNT_1 &&
+    const bool can_backup = (words || dest->depth_backup_wanted) &&
+                            surface->samples == plume::RenderSampleCount::COUNT_1 &&
                             (full_rect || h_strip || v_strip) && surface->scale == dest->scale && surface->texture &&
                             cmd;
     if (can_backup) {
@@ -21900,6 +21982,11 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
     return false;
   }
   UnhandLocked(*d);  // what it held is overwritten
+  if (s->depth) {
+    d->depth_backup_seq = 0;
+    d->depth_backup_valid_w = 0;
+    d->depth_backup_valid_h = 0;
+  }
   d->held_current = false;
   d->handed_from = s;
   d->handed_generation = s->generation;
@@ -22913,6 +23000,19 @@ REXCVAR_DEFINE_BOOL(dmc_renut_view_sync_write_seq, false, "Banjo/Renut",
                     "one bound last: a depth-only clear or a bind without draws no longer counts). false: as before. "
                     "Read at start")
     .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
+void CheckSkippedDepthRestoreColorReadLocked(HostSurface *surface) {
+  if (!surface || !surface->depth_words_restore_skipped)
+    return;
+  surface->depth_backup_skip_disqualified = true;
+  surface->depth_words_restore_skipped = false;
+  if (surface->depth_words_restore_src)
+    surface->depth_words_restore_src->words_wanted = true;
+  static uint32_t logged = 0;
+  if (LogLimited(logged, 8))
+    RGPU_WARN("[renut] depth-words alias target {:08X} read as colour after skip; disqualifying skip and enabling words",
+              surface->guest_va);
+}
+
 void SyncColorViewHalo3Locked(HostSurface *surface) {
   static std::vector<HostSurface *> aliases;
   ColorAliasesLocked(surface, aliases);
@@ -22926,6 +23026,7 @@ void SyncColorViewHalo3Locked(HostSurface *surface) {
       latest = alias;
     }
   }
+  CheckSkippedDepthRestoreColorReadLocked(latest);
   if (!latest || (surface->synced_view == latest && surface->synced_writes == latest->writes)) {
     if (EdramInheritViewSyncOn())
       InheritEdramSurfaceLocked(surface, true);  // deadpool-nx
@@ -23023,6 +23124,7 @@ void SyncColorView32bppLocked(HostSurface *surface) {
         (!latest || alias->write_seq > latest->write_seq))
       latest = alias;
   }
+  CheckSkippedDepthRestoreColorReadLocked(latest);
   if (!latest || (surface->synced_view == latest &&
                   surface->synced_writes == latest->writes))
     return;
@@ -24423,6 +24525,7 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
                })) {
       // Port 507 (gears_fused_fp10_resolve, off): a 2_10_10_10 view whose newer 7e3 view is encoded straight into dest
       // below is not carried first (never while a frame capture records the carried source).
+      CheckSkippedDepthRestoreColorReadLocked(surface);
       HostSurface *fused_from = S4CaptureActive() ? nullptr : FusedEncodeSourceLocked(surface, dest, dest_level, dest_slice);
       if (!fused_from)
         SyncColorViewLocked(surface);  // halo3-nx (2026-11-03)

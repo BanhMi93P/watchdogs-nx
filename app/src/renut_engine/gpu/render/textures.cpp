@@ -1284,6 +1284,7 @@ void Retire(HostTexture &t) {
     t.depth_backup.reset();
   }
   t.depth_backup_seq = 0;
+  t.depth_backup_wanted = false;
   t.depth_backup_valid_w = 0;
   t.depth_backup_valid_h = 0;
   t.depth_words_owner = nullptr;
@@ -1866,7 +1867,7 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
   // again at the same address and host format knew about its depth words (banjo_renut_depth_words_lazy) goes to the new
   // one: its readers do not change with the scale. Before, each remake started the 300-resolve words probe again.
   static const bool probe_kept = REXCVAR_GET(sasrt_gpu_words_probe_kept);
-  bool carry_words = false, carried_wanted = false;
+  bool carry_words = false, carried_wanted = false, carried_backup_wanted = false;
   uint32_t carried_probe = 0;
   std::unique_ptr<HostTexture> carry_from;  // sasrt-nx (2026-11-21, sasrt_resolve_remake_carry; port 257)
   {  // blur-nx (2026-11-17, audit #5): the reason a destination is made (ResolveRemakeReport)
@@ -1896,6 +1897,7 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
     if (probe_kept && slot->host_format == format) {
       carry_words = true;
       carried_wanted = slot->words_wanted;
+      carried_backup_wanted = slot->depth_backup_wanted;
       carried_probe = slot->words_probe;
     }
     // sasrt-nx (2026-11-21, sasrt_resolve_remake_carry; port 257): made again for its scale or size alone: its image is
@@ -1926,6 +1928,7 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
     }
     if (carry_words) {  // renut-ultimate (2026-11-13, sasrt-nx's R2)
       slot->words_wanted = carried_wanted;
+      slot->depth_backup_wanted = carried_backup_wanted;
       slot->words_probe = carried_probe;
       static uint64_t kept_n = 0;
       if (const uint64_t n = ++kept_n; n <= 4 || (n & (n - 1)) == 0)
@@ -3249,6 +3252,8 @@ ExtentEntry &ExtentSlot(const uint32_t key[6]) {
   return g_extent_memo[hash >> 21];
 }
 }  // namespace
+
+HostTexture *DepthWordsSourceLocked(const TextureFetch &fetch) { return DepthWordsSource(fetch); }
 
 void PrefetchTextureGuestExtent(const TextureFetch &fetch) {
   __builtin_prefetch(&ExtentSlot(fetch.dword));

@@ -76,6 +76,8 @@ struct HostSurface {
   // of a depth resolve's words whose depth_backup_seq matches, RestoreDepthFromColorLocked copies depth_backup directly.
   HostTexture *depth_words_restore_src = nullptr;
   uint64_t depth_words_restore_seq = 0;
+  bool depth_words_restore_skipped = false;
+  bool depth_backup_skip_disqualified = false;
   // sasrt-nx (2026-11-09, sasrt_rt_restore_candidates; port 54): a depth target's colour targets over its EDRAM base and
   // pitch that could be its restore's source, as of the target table's epoch 'sasrt_candidates_epoch' (0: not found yet).
   std::vector<HostSurface *> sasrt_restore_candidates;

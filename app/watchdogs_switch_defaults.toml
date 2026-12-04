@@ -38,9 +38,9 @@ ssasr_gpu_round_urgent = true
 banjo_deko3d_async_variants = true
 banjo_deko3d_fast_first_compile = true
 banjo_deko3d_background_compile_share = 15
-banjo_system_core = 2
+banjo_system_core = 1
 banjo_system_core_xma = true
-system_core_duty_cap_pct = 50
+system_core_duty_cap_pct = 0
 switch_thread_priorities = "Main XThread=0x38"
 audio_xma_kick_wake_idle_only = true
 audio_xma_kick_without_lock = true

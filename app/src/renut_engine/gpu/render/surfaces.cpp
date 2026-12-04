@@ -303,6 +303,10 @@ void RetireTarget(HostSurface &surface) {
   FreeDepthViews(surface.handover_views);
   FreeDepthViews(surface.handover_row_views);  // ssasr-nx (2026-11-28, ssasr_handover_pingpong)
   surface.stencil_used = false;
+  surface.depth_words_restore_src = nullptr;
+  surface.depth_words_restore_seq = 0;
+  surface.depth_words_restore_skipped = false;
+  surface.depth_backup_skip_disqualified = false;
   ++g_surface_epoch;
   ForgetFramebuffers(&surface);
   if (surface.sample_slot != UINT32_MAX)
