@@ -110,6 +110,7 @@ uint64_t g_color_info_epoch_bumps = 0;  // port 449 (render thread)
 
 void ForgetBoundTargetsLocked();  // sasrt-nx (2026-10-20): render/draw.cpp
 uint64_t g_surface_epoch = 1;
+uint64_t g_color_info_epoch = 1;
 uint64_t g_framebuffer_epoch = 1;
 
 namespace {
@@ -1688,7 +1689,7 @@ HostSurface *GetHostSurfaceLocked(u32 surface_va) {
     // (render/draw.cpp RenderStateIdLocked).
     // Port 449 (2026-11-30): only the bits the kept answers read (ColorInfoEpochBits).
     if (ColorInfoEpochChange(m.surface->color_info_word, desc->ColorInfo)) [[unlikely]]
-      ++g_surface_epoch;
+      ++g_color_info_epoch;
     m.surface->color_info_word = desc->ColorInfo;  // halo3-nx
     m.surface->sasrt_used_frame = g_sasrt_frames;  // sasrt-nx (2026-11-09, sasrt_retire_idle_targets_frames; port 58)
     // banjo-nx (2026-10-21, internal resolution): the composite's target after the composite: its UI target.
@@ -1901,7 +1902,7 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
     slot->info_word = desc->SurfaceInfo;
     slot->format_word = desc->Format;
     if (ColorInfoEpochChange(slot->color_info_word, desc->ColorInfo)) [[unlikely]]  // port 429 / 449: as above
-      ++g_surface_epoch;
+      ++g_color_info_epoch;
     slot->color_info_word = desc->ColorInfo;  // halo3-nx
     if (slot->width >= min_width && slot->height >= min_height && slot->scale == scale)
       return slot.get();

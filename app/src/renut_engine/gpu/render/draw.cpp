@@ -9348,21 +9348,19 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   // or a fetch of no bytes (the ring's slot for it points at the draw's other copies; the pool's would not).
   const bool contain = FetchContainmentOn();
   g_fetch_from_pool = false;
+  const FetchPoolEntry *pool_entries[32] = {};
+  u32 pool_sub[32] = {};
+  u32 pool_hits = 0;
+  uint64_t pool_lo = UINT64_MAX, pool_hi = 0;
+  u32 pool_contain_hits = 0;
+  uint64_t pool_contain_bytes = 0;
   if (shared && copy_count && FetchCacheOn(banjo::renut_gpu::g_ab_off_plain)) {
-    u32 offsets[32];
-    uint64_t base = 0, chunk_bytes = 0;
-    u8 *chunk_cpu = nullptr;
-    const plume::RenderBuffer *chunk_buffer = nullptr;
-    u32 chunk = UINT32_MAX;
-    bool all = true;
-    u32 pool_contain_hits = 0;
-    uint64_t pool_contain_bytes = 0;
-    for (u32 i = 0; i < copy_count && all; ++i) {
+    bool single_chunk = true;
+    u32 first_chunk = UINT32_MAX;
+    for (u32 i = 0; i < copy_count; ++i) {
       const Copy &c = copies[i];
-      if (!c.size || (c.index == up_fetch_index && call.up_vertices)) {
-        all = false;
-        break;
-      }
+      if (!c.size || (c.index == up_fetch_index && call.up_vertices))
+        continue;
       u32 sub_offset = 0;
       const FetchPoolEntry *e = nullptr;
       if (contain) {
@@ -9380,36 +9378,45 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
           e = ProveFetchPoolEntry(*exact);
       }
       if (!e && contain && !g_fetch_pool_live.empty())
-        e = FindContainingFetchPool(c.src, c.size, chunk, sub_offset);
+        e = FindContainingFetchPool(c.src, c.size, first_chunk, sub_offset);
       if (!e) {
         sub_offset = 0;
         e = FetchPoolCopy(c.src, c.size);
       }
-      if (contain && e && (sub_offset != 0 || e->size != c.size)) {
-        ++pool_contain_hits;
-        pool_contain_bytes += c.size;
-      }
-      all = e && (chunk == UINT32_MAX || e->copy.chunk == chunk);
-      if (all) {
-        // (values now: a later buffer of this draw may take the same entry)
-        chunk = e->copy.chunk;
-        offsets[i] = u32(e->copy.offset) + sub_offset;
-        base = e->base;
-        chunk_bytes = e->chunk_bytes;
-        chunk_cpu = e->copy.cpu - e->copy.offset;
-        chunk_buffer = e->copy.buffer;
+      if (e && e->copy.cpu && e->base) {
+        pool_entries[i] = e;
+        pool_sub[i] = sub_offset;
+        ++pool_hits;
+        if (contain && (sub_offset != 0 || e->size != c.size)) {
+          ++pool_contain_hits;
+          pool_contain_bytes += c.size;
+        }
+        if (first_chunk == UINT32_MAX)
+          first_chunk = e->copy.chunk;
+        else if (e->copy.chunk != first_chunk)
+          single_chunk = false;
+        pool_lo = std::min(pool_lo, e->base);
+        pool_hi = std::max(pool_hi, e->base + e->chunk_bytes);
       }
     }
-    if (all && chunk_cpu) {
+    if (pool_hits == copy_count &&
+        (single_chunk || (IsDeko3D() && pool_lo && pool_hi > pool_lo && (pool_hi - pool_lo) <= 0xFFFF0000ull))) {
       g_fetch_contain_pool_hits += pool_contain_hits;
       g_fetch_contain_bytes_saved += pool_contain_bytes;
       static const bool verify = REXCVAR_GET(banjo_renut_fetch_cache_verify);
+      const FetchPoolEntry *e0 = pool_entries[0];
+      const uint64_t lo = single_chunk ? e0->base : (pool_lo & ~255ull);
+      const uint64_t span_bytes = single_chunk ? e0->chunk_bytes : (((pool_hi + 15ull) & ~15ull) - lo);
       u32 bytes = 0;
       for (u32 i = 0; i < copy_count; ++i) {
         const Copy &c = copies[i];
-        sc.vertex_fetch_slots[c.index] = (offsets[i] + c.lead) | c.endian;  // port 406: past the lead bytes
+        const FetchPoolEntry *e = pool_entries[i];
+        const u32 slot_off = single_chunk
+                                 ? u32(e->copy.offset) + pool_sub[i]
+                                 : u32((e->base + e->copy.offset + pool_sub[i]) - lo);
+        sc.vertex_fetch_slots[c.index] = (slot_off + c.lead) | c.endian;  // port 406: past the lead bytes
         bytes += c.size;
-        if (verify && std::memcmp(chunk_cpu + offsets[i], c.src, c.size) != 0) {
+        if (verify && std::memcmp(e->copy.cpu + pool_sub[i], c.src, c.size) != 0) {
           ++g_fetch_pool_differ;
           static uint32_t logged = 0;
           if (logged++ < 16)
@@ -9418,16 +9425,25 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
         }
       }
       UploadAllocation alloc;
-      alloc.ref = plume::RenderBufferReference(const_cast<plume::RenderBuffer *>(chunk_buffer), 0);
-      alloc.cpu = chunk_cpu;
-      alloc.gpu_address = base;
-      alloc.chunk_size = chunk_bytes;
-      sc.vertex_fetch_data = base;
-      sc.vertex_fetch_bytes = u32(std::min<uint64_t>(chunk_bytes, 0xFFFFFFF0ull));
+      alloc.ref = plume::RenderBufferReference(const_cast<plume::RenderBuffer *>(e0->copy.buffer), 0);
+      alloc.cpu = e0->copy.cpu - e0->copy.offset;
+      alloc.gpu_address = lo;
+      alloc.chunk_size = span_bytes;
+      sc.vertex_fetch_data = lo;
+      sc.vertex_fetch_bytes = u32(std::min<uint64_t>(span_bytes, 0xFFFFFFF0ull));
       ++g_fetch_pool_draws;
       g_fetch_pool_bytes_used += bytes;
       g_fetch_from_pool = true;
       return alloc;
+    }
+  }
+  bool try_mixed = IsDeko3D() && shared && pool_hits > 0 && pool_hits < copy_count;
+  u32 needed_base = total;
+  if (try_mixed) {
+    needed_base = 16;
+    for (u32 i = 0; i < copy_count; ++i) {
+      if (!pool_entries[i])
+        needed_base += (copies[i].size + 15u) & ~15u;
     }
   }
   // banjo-nx (2026-10-19, render-thread proposal 10): room only for the copies to make: those already queued in the
@@ -9440,11 +9456,13 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   // again then gave the reused stream the other buffer's offset (two streams of a draw with one slot, the other's bytes
   // decoded as positions: mk9-nx's huge flat triangles on the Switch, where host pointers collide differently).
   u32 reused_offset[32] = {};
-  u32 needed = total;
+  u32 needed = needed_base;
   const plume::RenderBuffer *chunk = shared ? Video::UploadsLocked().CurrentBuffer() : nullptr;
   if (shared && chunk) {
     needed = 16;
     for (u32 i = 0; i < copy_count; ++i) {
+      if (try_mixed && pool_entries[i])
+        continue;
       const Copy &c = copies[i];
       if (c.size && !c.exported && !(c.index == up_fetch_index && call.up_vertices)) {
         // banjo-nx (2026-10-23, batch 6): or kept from an earlier flush of the frame (FetchCopyHeld).
@@ -9465,15 +9483,54 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   if (alloc && shared && chunk && alloc.ref.ref != chunk) {
     std::fill(std::begin(reused), std::end(reused), false);
     std::fill(std::begin(reused_contain), std::end(reused_contain), false);
-    if (needed < total)
-      alloc = Video::UploadsLocked().Allocate(total, 256);
+    if (needed < needed_base)
+      alloc = Video::UploadsLocked().Allocate(needed_base, 256);
   }
   if (!alloc)
     return alloc;
-  const uint64_t chunk_offset = shared ? alloc.ref.offset : 0;
+  uint64_t chunk_offset = shared ? alloc.ref.offset : 0;
+  uint64_t mixed_ring_base = 0;
+  uint64_t mixed_lo = 0, mixed_hi = 0;
+  bool use_mixed = false;
+  if (try_mixed && alloc.gpu_address >= chunk_offset) {
+    mixed_ring_base = alloc.gpu_address - chunk_offset;
+    if (mixed_ring_base) {
+      mixed_lo = std::min(pool_lo, mixed_ring_base) & ~255ull;
+      mixed_hi = (std::max(pool_hi, mixed_ring_base + alloc.chunk_size) + 15ull) & ~15ull;
+      use_mixed = mixed_lo && mixed_hi > mixed_lo && (mixed_hi - mixed_lo) <= 0xFFFF0000ull;
+    }
+  }
+  if (try_mixed && !use_mixed) {
+    std::fill(std::begin(pool_entries), std::end(pool_entries), nullptr);
+    if (needed_base < total) {
+      alloc = Video::UploadsLocked().Allocate(total, 256);
+      if (!alloc)
+        return alloc;
+      if (shared && chunk && alloc.ref.ref != chunk) {
+        std::fill(std::begin(reused), std::end(reused), false);
+        std::fill(std::begin(reused_contain), std::end(reused_contain), false);
+      }
+      chunk_offset = shared ? alloc.ref.offset : 0;
+    }
+  }
   u32 offset = 0;
+  u32 pooled_bytes = 0;
   for (u32 i = 0; i < copy_count; ++i) {
     const Copy &c = copies[i];
+    if (use_mixed && pool_entries[i]) {
+      const FetchPoolEntry *e = pool_entries[i];
+      sc.vertex_fetch_slots[c.index] = u32((e->base + e->copy.offset + pool_sub[i] + c.lead) - mixed_lo) | c.endian;
+      static const bool verify = REXCVAR_GET(banjo_renut_fetch_cache_verify);
+      if (verify && std::memcmp(e->copy.cpu + pool_sub[i], c.src, c.size) != 0) {
+        ++g_fetch_pool_differ;
+        static uint32_t logged = 0;
+        if (logged++ < 16)
+          RGPU_WARN("banjo_renut_fetch_cache_verify: fetch {} ({} bytes) kept in the pool differs from guest memory",
+                    c.index, c.size);
+      }
+      pooled_bytes += c.size;
+      continue;
+    }
     u8 *dst = static_cast<u8 *>(alloc.cpu) + offset;
     u32 at = u32(chunk_offset) + offset;
     if (reused[i]) {
@@ -9482,7 +9539,8 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
         ++g_fetch_contain_ring_hits;
         g_fetch_contain_bytes_saved += c.size;
       }
-      sc.vertex_fetch_slots[c.index] = (reused_offset[i] + c.lead) | c.endian;  // port 56: as found; 406: the lead
+      const u32 slot_off = use_mixed ? u32((mixed_ring_base + reused_offset[i]) - mixed_lo) : reused_offset[i];
+      sc.vertex_fetch_slots[c.index] = (slot_off + c.lead) | c.endian;  // port 56: as found; 406: the lead
       continue;
     }
     if (c.size && !c.exported) {
@@ -9508,7 +9566,8 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
         g_copy_fills.push_back({c.src, dst, c.size});
       }
     }
-    sc.vertex_fetch_slots[c.index] = (at + c.lead) | c.endian;  // port 406: past the lead bytes
+    const u32 slot_off = use_mixed ? u32((mixed_ring_base + at) - mixed_lo) : at;
+    sc.vertex_fetch_slots[c.index] = (slot_off + c.lead) | c.endian;  // port 406: past the lead bytes
     if (g_dump_fetch) {
       static uint32_t logged = 0;
       if (logged++ < 48) {
@@ -9522,6 +9581,18 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
       }
     }
     offset += (c.size + 15u) & ~15u;
+  }
+  if (use_mixed) {
+    alloc.ref.offset = 0;
+    alloc.gpu_address = mixed_lo;
+    alloc.chunk_size = mixed_hi - mixed_lo;
+    sc.vertex_fetch_data = mixed_lo;
+    sc.vertex_fetch_bytes = u32(std::min<uint64_t>(alloc.chunk_size, 0xFFFFFFF0ull));
+    ++g_fetch_pool_draws;
+    g_fetch_pool_bytes_used += pooled_bytes;
+    g_fetch_contain_pool_hits += pool_contain_hits;
+    g_fetch_contain_bytes_saved += pool_contain_bytes;
+    return alloc;
   }
   if (shared) {
     alloc.ref.offset = 0;
@@ -14358,7 +14429,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // and the target word stays; the surface epoch moves only once something looks the new header up: Angry Birds
   // Trilogy's re-pointed heap header, Blur's stack headers, port 174's "wrong view"), and after a smaller depth target
   // was kept when the depth control may have changed (as after a drop).
-  const bool targets_changed = (fields & kFieldTargets) || f.surface_epoch != SurfaceEpochLocked() ||
+  const bool targets_changed = (fields & kFieldTargets) || f.surface_epoch != SurfaceColorEpochLocked() ||
                                ((fields & kFieldDest) && TargetHeadersMovedLocked(device_state, f.targets)) ||
                                ((f.targets.depth_dropped || f.targets.depth_kept_smaller) &&
                                 (fields & kFieldViewPackets)) ||
@@ -14390,7 +14461,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
   }
   // The answers that read the targets hold while the surfaces are as they were.
-  const bool pk_targets = pk && pk->surface_epoch == SurfaceEpochLocked();
+  const bool pk_targets = pk && pk->surface_epoch == SurfaceColorEpochLocked();
 
   // The shaders and the declaration.
   ShaderRecord *vs = f.vs, *device_ps = f.ps;
@@ -15595,7 +15666,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   f.seq = chain.seq;
   if (targets_changed) {
     f.targets = targets;
-    f.surface_epoch = SurfaceEpochLocked();
+    f.surface_epoch = SurfaceColorEpochLocked();
   }
   f.vs = vs;
   f.ps = device_ps;
@@ -15613,7 +15684,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // and still current is left as it is: nothing written at a steady state's draws.
   if (pk_slot) {
     const bool current = pk_slot->key == chain.packet_key && pk_slot->epoch == g_packet_epoch &&
-                         pk_slot->surface_epoch == SurfaceEpochLocked() &&
+                         pk_slot->surface_epoch == SurfaceColorEpochLocked() &&
                          pk_slot->viewport_tiles == u32(g_tiles.size()) &&
                          pk_slot->viewport_predication == g_replay_predication;
     if (!current) {
@@ -15628,7 +15699,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       e.shader_strides = shader_strides;
       e.vs_entry = vs->entry;
       e.ps_entry = device_ps ? device_ps->entry : nullptr;
-      e.surface_epoch = SurfaceEpochLocked();
+      e.surface_epoch = SurfaceColorEpochLocked();
       e.rs_epoch = f.rs_epoch;
       e.viewport_tiles = u32(g_tiles.size());
       e.viewport_predication = g_replay_predication;
@@ -15701,7 +15772,7 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
     f.draw_texture_mask = texture_mask;  // the draw's own (after its depth-only answer)
   }
   f.targets = targets;
-  f.surface_epoch = SurfaceEpochLocked();
+  f.surface_epoch = SurfaceColorEpochLocked();
   f.sasrt_write_seq = g_surface_write_seq;  // sasrt-nx (2026-10-29): the EDRAM depth restore (FastDrawLocked)
   f.viewport = viewport;
   f.viewport_tiles = g_tiles.size();
@@ -18344,7 +18415,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   // Port 458 (the cache-key audit, gap 1): the descriptor words compared below are the ones GetHostSurfaceLocked reads
   // (SurfaceDescWords takes a replay's captured header too), so a header re-pointed at the same address is seen.
   if (targets_reuse_on && chain.seq && chain.seq == g_targets_reuse.seq + 1 &&
-      (!(chain.fields & kFieldTargets) || target_words_same()) && g_targets_reuse.epoch == SurfaceEpochLocked()) {
+      (!(chain.fields & kFieldTargets) || target_words_same()) && g_targets_reuse.epoch == SurfaceColorEpochLocked()) {
     targets_reused = true;
     for (u32 i = 0; targets_reused && i <= d3d::kMaxRenderTargets; ++i) {
       u32 words[4];
@@ -18379,7 +18450,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   }
   if (targets_reuse_on) {
     g_targets_reuse.seq = chain.seq;
-    g_targets_reuse.epoch = SurfaceEpochLocked();
+    g_targets_reuse.epoch = SurfaceColorEpochLocked();
     if (!targets_reused) {
       for (u32 i = 0; i <= d3d::kMaxRenderTargets; ++i) {
         g_targets_reuse.va[i] = device.U32(i < d3d::kMaxRenderTargets ? d3d::kDeviceOffsetRenderTargets + i * 4
@@ -19087,7 +19158,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   const ChainHint &hint = chain;
   const ShaderCacheEntry *const ps_entry = ps ? ps->entry : nullptr;
   const int ab_off = banjo::renut_gpu::g_ab_off_plain;
-  const uint64_t surface_epoch = SurfaceEpochLocked();
+  const uint64_t surface_epoch = SurfaceColorEpochLocked();
   bool reused = reuse_on && hint.seq && hint.seq == reuse.seq + 1 &&
                 !(hint.fields & (kFieldBools | kFieldDest | kFieldViewPackets)) &&  // banjo-nx (2026-10-26): 10112-10599
                 reuse.vs_entry == vs->entry && reuse.ps_entry == ps_entry &&

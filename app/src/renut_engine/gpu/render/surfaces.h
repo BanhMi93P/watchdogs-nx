@@ -294,6 +294,8 @@ bool OverlapWrittenSinceLocked(const HostSurface *surface, uint64_t seq);
 // unused or rebound, the resolution scale latched and the tiling extent set).
 extern uint64_t g_surface_epoch;
 [[gnu::always_inline]] inline uint64_t SurfaceEpochLocked() { return g_surface_epoch; }
+extern uint64_t g_color_info_epoch;
+[[gnu::always_inline]] inline uint64_t SurfaceColorEpochLocked() { return g_surface_epoch + g_color_info_epoch; }
 // banjo-nx (2026-10-20, from sa2-nx): banjo-nx's framebuffer epoch (bumped when a framebuffer is retired).
 extern uint64_t g_framebuffer_epoch;
 [[gnu::always_inline]] inline uint64_t FramebufferEpochLocked() { return g_framebuffer_epoch; }
