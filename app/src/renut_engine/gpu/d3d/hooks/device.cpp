@@ -382,6 +382,8 @@ void TryApplyWatchdogsRenderConfigPreset() {
   static const std::string preset = REXCVAR_GET(watchdogs_perf_preset);
   if (preset != "balanced" && preset != "performance")
     return;
+  static std::mutex preset_mutex;
+  std::lock_guard<std::mutex> lock(preset_mutex);
   const bool perf = (preset == "performance");
   static const bool disable_paraboloid = REXCVAR_GET(watchdogs_disable_paraboloid_reflections);
 

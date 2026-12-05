@@ -217,16 +217,23 @@ bool LatchGraphicsOptionsLocked() {
 }
 
 RenderScale SurfaceRenderScale(const d3d::SurfaceDesc &desc, RenderScale resolution) {
-  if ((u32(desc.SurfaceInfo) >> 16) & 3)
-    return resolution;  // multisampled: the scene's
   const u32 width = d3d::SurfaceWidth(desc.Size);
   const u32 height = d3d::SurfaceHeight(desc.Size);
   const u32 pitch = u32(desc.SurfaceInfo) & 0x3FFFu;
   static const bool scale_by_pitch = REXCVAR_GET(banjo_renut_scale_by_pitch);
   const u32 eff_width = scale_by_pitch ? std::max(width, pitch) : width;
   static const bool keep_720p_ui = REXCVAR_GET(watchdogs_renut_keep_720p_ui);
-  if (keep_720p_ui && width == 1280u && height == 720u)
-    return {};
+  if (keep_720p_ui) {
+    if (width == 1280u && height == 720u)
+      return {};
+    // Keep square offscreen targets (cubemaps/paraboloid 256x256..32x32 including 2x MSAA, shadow maps
+    // 512..1024, 1x1 luminance) at 1x so mip chains and shadow atlases never mismatch scale, while
+    // pitch-only stencil surfaces with screen-wide pitch (e.g. 32x32 pitch 1152) still scale with depth.
+    if (width == height && eff_width <= std::max(width + 160u, width * 2u))
+      return {};
+  }
+  if ((u32(desc.SurfaceInfo) >> 16) & 3)
+    return resolution;  // multisampled: the scene's
   if (IsShadowMap(desc, width, height))
     return g_latched.shadow_follows_resolution ? resolution : g_latched.shadow_scale;
   if (g_latched.full_ambient_occlusion && IsAmbientOcclusion(desc, width, height))

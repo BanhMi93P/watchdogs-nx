@@ -11,6 +11,7 @@ banjo_renut_dynamic_resolution_handheld = false
 banjo_renut_render_height_handheld = 540
 banjo_renut_dynamic_resolution_docked = false
 banjo_renut_render_height_docked = 540
+banjo_renut_smaa_after_ps = ""
 asura_renut_scale_without_composite_list = true
 watchdogs_renut_keep_720p_ui = true
 banjo_renut_scale_by_pitch = true
@@ -61,9 +62,8 @@ banjo_deko3d_uam_pressure = false
 dmc_deko3d_uam_shared_barrier = false
 dmc_deko3d_uam_uniform_phi = false
 dmc_deko3d_uam_rescue_40 = false
-switch_thread_priorities = "Main XThread=0x2E,@83939668=0x2D,@839396C8=0x2D,Dare::AudioRend=0x30,Dare::XAudio2Vo=0x32,@838CA2A8=0x31"
+switch_thread_priorities = "Main XThread=0x30,@83939668=0x2D,@839396C8=0x2D,Dare::AudioRend=0x30,Dare::XAudio2Vo=0x32,@838CA2A8=0x30"
 switch_thread_cores = "@83939668=0x8,@839396C8=0x8"
-watchdogs_switch_fast_sync = true
 audio_xma_in_worker = 3
 audio_maxqframes = 16
 audio_switch_frames_in_queue = 16
@@ -75,7 +75,7 @@ audio_xma_kick_wake_idle_only = true
 audio_xma_kick_without_lock = true
 kernel_handle_lookup_striped = true
 kernel_critsec_direct_futex = true
-kernel_critsec_spin = 512
+kernel_critsec_spin = 128
 thread_mutant_acquire_fast = true
 thread_semaphore_address_wait = true
 clock_no_scaling = true

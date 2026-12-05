@@ -266,7 +266,6 @@ set(RENUT_SOURCES
 if(REXGLUE_PLATFORM_SWITCH)
     list(APPEND RENUT_SOURCES
         src/renut_engine/mnk_controls_switch.cpp
-        src/switch_fast_sync.cpp
         # Unleashed's sampling CPU profiler and stall watchdog (libnx only).
         src/profiler/cpu_profiler_switch.cpp
         src/profiler/stall_watch_switch.cpp
@@ -305,9 +304,6 @@ add_dependencies(renut renut_build_stamp)
 target_include_directories(renut PRIVATE "${RENUT_BUILD_STAMP_DIR}")
 set_source_files_properties(src/build_stamp.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 set_source_files_properties(generated/watchdogs_embedded_assets.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
-if(REXGLUE_PLATFORM_SWITCH)
-    set_source_files_properties(src/switch_fast_sync.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
-endif()
 
 # GPU_PLUGINS stages the emulated-GPU backend (rexgpu-xenos.dll) next to the exe.
 # It is only used when the gpu_plugin cvar is "xenos"; empty means no GPU at all
@@ -944,8 +940,6 @@ if(REXGLUE_PLATFORM_SWITCH)
             set_property(SOURCE ${_banjo_sdk_no_lto} TARGET_DIRECTORY rexcore rexui APPEND PROPERTY COMPILE_OPTIONS
                          -fno-lto)
         endif()
-        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/switch_fast_sync.cpp" APPEND PROPERTY COMPILE_OPTIONS
-                     -fno-lto)
         message(STATUS "banjo: Switch LTO (${BANJO_SWITCH_LTO_JOBS} jobs)")
     endif()
     get_filename_component(_banjo_pgo_dir "${_banjo_pgo_profile}" ABSOLUTE)
@@ -1126,17 +1120,6 @@ if(REXGLUE_PLATFORM_SWITCH)
     # Link map: which object each function came from, for ranking the profiler's samples per function
     # (tools/switch-cpu-profile.py). It must come from the same build as the NRO that was profiled.
     target_link_options(renut PRIVATE "LINKER:-Map=${CMAKE_BINARY_DIR}/renut.map")
-    target_link_options(renut PRIVATE
-        "LINKER:--wrap=__imp__NtCreateEvent"
-        "LINKER:--wrap=__imp__NtCreateSemaphore"
-        "LINKER:--wrap=__imp__NtSetEvent"
-        "LINKER:--wrap=__imp__NtClearEvent"
-        "LINKER:--wrap=__imp__NtReleaseSemaphore"
-        "LINKER:--wrap=__imp__NtWaitForSingleObjectEx"
-        "LINKER:--wrap=__imp__NtWaitForMultipleObjectsEx"
-        "LINKER:--wrap=__imp__NtDuplicateObject"
-        "LINKER:--wrap=__imp__NtClose"
-    )
     # katamari-nx (2026-11-02, the user: only these settings in the toml, the rest hardcoded; sa2-nx's design): the fixed
     # settings compiled in (src/renut_app.h BuiltInConfig), and the player's katamari.toml, written next to the NRO when
     # it is missing (DefaultConfigFile). KATAMARI_BUILTIN_CONFIG=OFF: test builds that read a full renut.toml.
