@@ -1906,6 +1906,7 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
       PipelineKey generic = key;
       std::memset(generic.bool_mask, 0, sizeof(generic.bool_mask));
       std::memset(generic.bool_values, 0, sizeof(generic.bool_values));
+      generic.output_trim = 0;  // banjo-nx: prebuilt generic uses full outputs so new shaders hit cached generic
       generic.alpha_func = 0;  // banjo-nx (banjo_deko3d_alpha_spec): the function read at run time
       std::memset(generic.fetch_types, 0, sizeof(generic.fetch_types));  // banjo-nx (banjo_gpu_fetch_spec)
       std::memset(generic.fetch_types_hi, 0, sizeof(generic.fetch_types_hi));  // port 419

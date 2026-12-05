@@ -202,7 +202,7 @@ def live_out_keep(name):
 BULK_SLOT = 9999  # past PPCContext::host_counters: the guard's countdown is the hook's own (banjo_hot_guest.h)
 HAND = os.path.join(APP, 'src', 'cpu', 'hot', 'hand.txt')
 IMAGE_BASE = 0x82000000
-INDEX_FORMAT = 13  # raise when summarise() changes: the cached index is rebuilt (5: carded vector stores; 6, 7: inline leaves; 8: r1 mirror, 2026-10-23; 9: atomics, sasrt-nx 2026-11-10; 10: promoted fallbacks counted, blur-nx 2026-11-13; 12: rex::ppc::exact:: helpers and rex_spin_hint known, port 144; 13: REX_QUERY_TIMEBASE in ATOMIC_SPECIAL)
+INDEX_FORMAT = 14  # raise when summarise() changes: the cached index is rebuilt (5: carded vector stores; 6, 7: inline leaves; 8: r1 mirror, 2026-10-23; 9: atomics, sasrt-nx 2026-11-10; 10: promoted fallbacks counted, blur-nx 2026-11-13; 12: rex::ppc::exact:: helpers and rex_spin_hint known, port 144; 13: REX_QUERY_TIMEBASE in ATOMIC_SPECIAL; 14: save/rest stubs expanded inline)
 # blur-nx (2026-11-13, M-25 of docs/cpu-moonshots-50-1113.md and its audit): a promoted indirect call (tools/
 # indirect_calls.py: `if (REX_PROMOTED_IS(ctr, T)) { sub_T(ctx, base); } else { REX_CALL_INDIRECT_FUNC_AT(..); }`) no
 # longer keeps a function out of a closure: its fallback is an open call like any other (the copy's running form
@@ -481,13 +481,64 @@ def plain_r1(line):
     return R1_MIRROR.sub('ctx.r1', R1_SYNC.sub('', line))
 
 
+SAVE_REST_NAME = re.compile(r'^__(?:save|rest)(?:gprlr|fpr|vmx)_\d+$')
+SAVE_REST_CALL = re.compile(r'^\t(?:__imp__)?(__(?:save|rest)(?:gprlr|fpr|vmx)_\d+)\(ctx, base\);$')
+INLINE_SR = re.compile(r'\bREX_INL_SR\((__(?:save|rest)(?:gprlr|fpr|vmx)_\d+)\)\(ctx, base\)')
+
+
 def plain_calls(line):
     line = plain_r1(line)
     if 'REX_MEM' in line:
         line = MEMCALL_WRAP.sub(r'\1;', line)
     if 'REX_INL(' in line or 'inl_sub_' in line:  # the macro form (REX_INL(sub_X)) as the generated text has it
         line = INLINE_LEAF.sub(lambda m: (m.group(1) or m.group(2)) + '(ctx, base)', line)
+    if 'REX_INL_SR(' in line:
+        line = INLINE_SR.sub(lambda m: m.group(1) + '(ctx, base)', line)
     return line
+
+
+def extract_stub_body(raw_lines):
+    """Straight-line ctx-form statements of a __save*/__rest* stub (no prologue/ea/return), or None if not a plain stub."""
+    body = []
+    for l in raw_lines:
+        if l.lstrip().startswith('//'):
+            continue
+        l = plain_calls(l)
+        if not l or l in ('\tREX_FUNC_PROLOGUE();', '\tuint32_t ea{};', '\treturn;', '\t{ return; }'):
+            continue
+        if any(tok in l for tok in ('goto ', 'if (', 'switch (', 'for (', 'while (', '(ctx, base)', 'REX_CALL_INDIRECT')) or \
+                LABEL.match(l):
+            return None
+        body.append(l)
+    return body
+
+
+def expand_save_rest_numbered(pairs, stubs):
+    """Expand __save*/__rest* stub calls inline in (line_number, text) pairs."""
+    if not stubs:
+        return pairs
+    out = []
+    need_ea = False
+    has_ea = any('uint32_t ea{' in l for _, l in pairs)
+    for n, l in pairs:
+        m = SAVE_REST_CALL.match(l)
+        if m and m.group(1) in stubs:
+            stub = stubs[m.group(1)]
+            if any('ea =' in s or 'REX_RAW_ADDR(ea)' in s for s in stub):
+                need_ea = True
+            for s in stub:
+                out.append((n, s))
+        else:
+            out.append((n, l))
+    if need_ea and not has_ea:
+        at = next((idx + 1 for idx, (_, s) in enumerate(out) if s.strip() == 'REX_FUNC_PROLOGUE();'), 0)
+        ln = out[at - 1][0] if at > 0 else (out[0][0] if out else 0)
+        out.insert(at, (ln, '\tuint32_t ea{};'))
+    return out
+
+
+def expand_save_rest(lines, stubs):
+    return [text for _, text in expand_save_rest_numbered(list(enumerate(lines)), stubs)]
 
 
 def unleaf(lines):
@@ -598,10 +649,13 @@ class Index:
             cached = json.load(open(INDEX, encoding='utf-8'))
             if cached.get('stamp') == stamp and cached.get('gen') == os.path.abspath(gen) and cached.get('tool') == me:
                 self.funcs = cached['funcs']
+                self.stubs = cached.get('stubs', {})
                 return
         except (OSError, ValueError):
             pass
         self.funcs = {}
+        self.stubs = {}
+        raw_funcs = []
         for p in paths:
             lines = open(p, encoding='utf-8', errors='replace').read().split('\n')
             i = 0
@@ -613,14 +667,23 @@ class Index:
                 j = i + 1
                 while j < len(lines) and lines[j] != '}':
                     j += 1
-                code = unleaf([plain_calls(l) for l in lines[i + 1:j] if not l.lstrip().startswith('//')])
-                s = summarise(m.group(1), code)
-                s['file'] = os.path.basename(p)
-                s['at'] = [i + 1, j]
-                self.funcs[m.group(1)] = s
+                fn = m.group(1)
+                if SAVE_REST_NAME.match(fn):
+                    sb = extract_stub_body(lines[i + 1:j])
+                    if sb is not None:
+                        self.stubs[fn] = sb
+                raw_funcs.append((fn, os.path.basename(p), i + 1, j, lines[i + 1:j]))
                 i = j + 1
+        for fn, fname, a, b, body_lines in raw_funcs:
+            code = unleaf([plain_calls(l) for l in body_lines if not l.lstrip().startswith('//')])
+            if not SAVE_REST_NAME.match(fn):
+                code = expand_save_rest(code, self.stubs)
+            s = summarise(fn, code)
+            s['file'] = fname
+            s['at'] = [a, b]
+            self.funcs[fn] = s
         os.makedirs(os.path.dirname(INDEX), exist_ok=True)
-        json.dump({'gen': os.path.abspath(gen), 'stamp': stamp, 'tool': me, 'funcs': self.funcs},
+        json.dump({'gen': os.path.abspath(gen), 'stamp': stamp, 'tool': me, 'funcs': self.funcs, 'stubs': self.stubs},
                   open(INDEX, 'w', encoding='utf-8'))
 
     def body(self, name):
@@ -631,8 +694,11 @@ class Index:
         a, b = f['at']
         lines = self.files[f['file']]
         # (1-based line number in the generated file, text), comments left out.
-        return unleaf_numbered([(k + 1, plain_calls(lines[k])) for k in range(a, b)
-                                if not lines[k].lstrip().startswith('//')])
+        pairs = unleaf_numbered([(k + 1, plain_calls(lines[k])) for k in range(a, b)
+                                 if not lines[k].lstrip().startswith('//')])
+        if not SAVE_REST_NAME.match(name):
+            pairs = expand_save_rest_numbered(pairs, self.stubs)
+        return pairs
 
 
 def strip_comments(text, toml=False):
@@ -679,7 +745,7 @@ def hand_entries(path=HAND):
         for part in parts[1:]:
             key, _, value = part.partition('=')
             if key == 'exact':
-                entry['exact'] = set(value.split(','))
+                entry['exact'] = {r for r in value.split(',') if r}
             elif key == 'id':
                 entry['id'] = value
             elif key == 'inexact':
@@ -1544,7 +1610,7 @@ def merge_vector_loads(text):
             q, gap2, mo = j + 2, [], None
             while q < len(lines) and len(gap2) <= ML_GAP:
                 mo = ML_O.match(lines[q])
-                if mo or not ml_safe(lines[q], regs1 | regs2 | {va, vb}):
+                if mo or not ml_safe(lines[q], {va, vb}):
                     break
                 gap2.append(lines[q])
                 q += 1

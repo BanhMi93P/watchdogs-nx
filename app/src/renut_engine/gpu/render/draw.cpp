@@ -13824,7 +13824,7 @@ static_assert(offsetof(FastPipeline, hot) == 64, "FastPipeline: line 0 the check
 // from one frame to the next, and they are more than 512.
 // banjo-nx (2026-10-28, per-draw night): 4,096 (1,024 kept evicting a city frame's ~3,200 pipelines: 7.5 % of the fast
 // draws made their key again in d4; 1.3 MB, kept at that for the heap's sake).
-constexpr u32 kFastPipelines = 4096;
+constexpr u32 kFastPipelines = 16384;
 FastPipeline g_fast_pipelines[kFastPipelines];
 inline u32 FastPipelineIndex(uint64_t rs_epoch, const ShaderCacheEntry *vs, const ShaderCacheEntry *ps,
                              uint64_t layout_hash, u32 misc) {
@@ -21429,6 +21429,7 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
                             (full_rect || h_strip || v_strip) && surface->scale == dest->scale && surface->texture &&
                             cmd;
     if (can_backup) {
+      bool recreated = false;
       if (!dest->depth_backup || !dest->depth_backup->texture || dest->depth_backup->alloc_width != dest->alloc_width ||
           dest->depth_backup->alloc_height != dest->alloc_height || dest->depth_backup->host_format != surface->format ||
           dest->depth_backup_samples != surface->samples) {
@@ -21437,7 +21438,13 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
           Video::RetireLocked(std::move(dest->depth_backup->texture));
           dest->depth_backup.reset();
         }
+        recreated = true;
         dest->depth_backup_seq = 0;
+        dest->depth_backup_src_va = 0;
+        dest->depth_backup_src_gen = 0;
+        dest->depth_backup_src_write_seq = 0;
+        dest->depth_backup_src_x1 = 0;
+        dest->depth_backup_src_y1 = 0;
         dest->depth_backup_valid_w = 0;
         dest->depth_backup_valid_h = 0;
         auto backup = std::make_unique<HostTexture>();
@@ -21459,51 +21466,85 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
         }
       }
       if (dest->depth_backup && dest->depth_backup->texture) {
-        TransitionSurfaceLocked(surface, plume::RenderTextureLayout::COPY_SOURCE);
-        TransitionTextureLocked(dest->depth_backup.get(), plume::RenderTextureLayout::COPY_DEST);
-        const plume::RenderBox box(int32_t(surface->scale.Size(uint32_t(src.x1))),
-                                   int32_t(surface->scale.Size(uint32_t(src.y1))),
-                                   int32_t(surface->scale.Size(uint32_t(src.x2))),
-                                   int32_t(surface->scale.Size(uint32_t(src.y2))));
-        cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(dest->depth_backup->texture.get()),
-                               plume::RenderTextureCopyLocation::Subresource(surface->texture.get()),
-                               dest->scale.Size(uint32_t(dest_x)), dest->scale.Size(uint32_t(dest_y)), 0, &box);
-        // CopyDepthBackupLocked already transitions depth_backup to COPY_SOURCE before restoring.
-        static uint64_t g_depth_backup_seq = 0;
-        if (full_rect) {
-          dest->depth_backup_valid_w = dest->width;
-          dest->depth_backup_valid_h = dest->height;
-          dest->depth_backup_seq = ++g_depth_backup_seq;
-        } else if (h_strip) {
-          if (dest_x == 0) {
-            dest->depth_backup_valid_w = uint32_t(src_w);
-            dest->depth_backup_valid_h = dest->height;
-            dest->depth_backup_seq = 0;
-          } else if (dest->depth_backup_valid_h == dest->height && uint32_t(dest_x) <= dest->depth_backup_valid_w) {
-            dest->depth_backup_valid_w = std::max(dest->depth_backup_valid_w, uint32_t(dest_x + src_w));
-            dest->depth_backup_seq = (dest->depth_backup_valid_w >= dest->width) ? ++g_depth_backup_seq : 0;
-          } else {
-            dest->depth_backup_valid_w = 0;
-            dest->depth_backup_valid_h = 0;
-            dest->depth_backup_seq = 0;
-          }
-        } else {
-          if (dest_y == 0) {
+        const bool same_full_snapshot =
+            !recreated && full_rect && surface->write_seq != 0 && dest->depth_backup_seq != 0 &&
+            dest->depth_backup_valid_w == dest->width && dest->depth_backup_valid_h == dest->height &&
+            dest->depth_backup_src_va == surface->guest_va && dest->depth_backup_src_gen == surface->generation &&
+            dest->depth_backup_src_write_seq == surface->write_seq && dest->depth_backup_src_x1 == src.x1 &&
+            dest->depth_backup_src_y1 == src.y1;
+        if (!same_full_snapshot) {
+          TransitionSurfaceLocked(surface, plume::RenderTextureLayout::COPY_SOURCE);
+          TransitionTextureLocked(dest->depth_backup.get(), plume::RenderTextureLayout::COPY_DEST);
+          const plume::RenderBox box(int32_t(surface->scale.Size(uint32_t(src.x1))),
+                                     int32_t(surface->scale.Size(uint32_t(src.y1))),
+                                     int32_t(surface->scale.Size(uint32_t(src.x2))),
+                                     int32_t(surface->scale.Size(uint32_t(src.y2))));
+          cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(dest->depth_backup->texture.get()),
+                                 plume::RenderTextureCopyLocation::Subresource(surface->texture.get()),
+                                 dest->scale.Size(uint32_t(dest_x)), dest->scale.Size(uint32_t(dest_y)), 0, &box);
+          // CopyDepthBackupLocked already transitions depth_backup to COPY_SOURCE before restoring.
+          static uint64_t g_depth_backup_seq = 0;
+          if (full_rect) {
             dest->depth_backup_valid_w = dest->width;
-            dest->depth_backup_valid_h = uint32_t(src_h);
-            dest->depth_backup_seq = 0;
-          } else if (dest->depth_backup_valid_w == dest->width && uint32_t(dest_y) <= dest->depth_backup_valid_h) {
-            dest->depth_backup_valid_h = std::max(dest->depth_backup_valid_h, uint32_t(dest_y + src_h));
-            dest->depth_backup_seq = (dest->depth_backup_valid_h >= dest->height) ? ++g_depth_backup_seq : 0;
+            dest->depth_backup_valid_h = dest->height;
+            dest->depth_backup_seq = ++g_depth_backup_seq;
+            dest->depth_backup_src_va = surface->guest_va;
+            dest->depth_backup_src_gen = surface->generation;
+            dest->depth_backup_src_write_seq = surface->write_seq;
+            dest->depth_backup_src_x1 = src.x1;
+            dest->depth_backup_src_y1 = src.y1;
+          } else if (h_strip) {
+            if (dest_x == 0) {
+              dest->depth_backup_valid_w = uint32_t(src_w);
+              dest->depth_backup_valid_h = dest->height;
+              dest->depth_backup_seq = 0;
+              dest->depth_backup_src_va = surface->guest_va;
+              dest->depth_backup_src_gen = surface->generation;
+              dest->depth_backup_src_write_seq = surface->write_seq;
+              dest->depth_backup_src_x1 = src.x1;
+              dest->depth_backup_src_y1 = src.y1;
+            } else if (dest->depth_backup_valid_h == dest->height && uint32_t(dest_x) <= dest->depth_backup_valid_w &&
+                       dest->depth_backup_src_va == surface->guest_va &&
+                       dest->depth_backup_src_gen == surface->generation &&
+                       dest->depth_backup_src_write_seq == surface->write_seq &&
+                       dest->depth_backup_src_y1 == src.y1) {
+              dest->depth_backup_valid_w = std::max(dest->depth_backup_valid_w, uint32_t(dest_x + src_w));
+              dest->depth_backup_seq = (dest->depth_backup_valid_w >= dest->width) ? ++g_depth_backup_seq : 0;
+            } else {
+              dest->depth_backup_valid_w = 0;
+              dest->depth_backup_valid_h = 0;
+              dest->depth_backup_seq = 0;
+              dest->depth_backup_src_write_seq = 0;
+            }
           } else {
-            dest->depth_backup_valid_w = 0;
-            dest->depth_backup_valid_h = 0;
-            dest->depth_backup_seq = 0;
+            if (dest_y == 0) {
+              dest->depth_backup_valid_w = dest->width;
+              dest->depth_backup_valid_h = uint32_t(src_h);
+              dest->depth_backup_seq = 0;
+              dest->depth_backup_src_va = surface->guest_va;
+              dest->depth_backup_src_gen = surface->generation;
+              dest->depth_backup_src_write_seq = surface->write_seq;
+              dest->depth_backup_src_x1 = src.x1;
+              dest->depth_backup_src_y1 = src.y1;
+            } else if (dest->depth_backup_valid_w == dest->width && uint32_t(dest_y) <= dest->depth_backup_valid_h &&
+                       dest->depth_backup_src_va == surface->guest_va &&
+                       dest->depth_backup_src_gen == surface->generation &&
+                       dest->depth_backup_src_write_seq == surface->write_seq &&
+                       dest->depth_backup_src_x1 == src.x1) {
+              dest->depth_backup_valid_h = std::max(dest->depth_backup_valid_h, uint32_t(dest_y + src_h));
+              dest->depth_backup_seq = (dest->depth_backup_valid_h >= dest->height) ? ++g_depth_backup_seq : 0;
+            } else {
+              dest->depth_backup_valid_w = 0;
+              dest->depth_backup_valid_h = 0;
+              dest->depth_backup_seq = 0;
+              dest->depth_backup_src_write_seq = 0;
+            }
           }
         }
       }
     } else {
       dest->depth_backup_seq = 0;
+      dest->depth_backup_src_write_seq = 0;
       dest->depth_backup_valid_w = 0;
       dest->depth_backup_valid_h = 0;
     }

@@ -54,7 +54,7 @@ kernel_critsec_direct_futex = true
 kernel_critsec_spin = 128
 thread_mutant_acquire_fast = true
 banjo_late_input = false
-banjo_renut_stream_redeem = false
+banjo_renut_stream_redeem = true
 banjo_renut_tags_check = 256
 
 # Lightened active Switch profiling & diagnostics (toggle profiler overlay in PLUS+MINUS Debug tab; L3+R3 = frame capture)

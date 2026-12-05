@@ -190,6 +190,11 @@ struct InPlaceCopy {
 namespace banjo::hot {
 extern std::atomic<bool> g_poison_dead;
 void PoisonDead(PPCContext& ctx, const RegSkip& skip);
+#if BANJO_HOT_GUARD_FORMS
+bool InGuardAttempt();
+#else
+[[gnu::always_inline]] constexpr inline bool InGuardAttempt() { return false; }
+#endif
 }  // namespace banjo::hot
 #define BANJO_HOT_POISON(ID)                                                    \
   do {                                                                          \

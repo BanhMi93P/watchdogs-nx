@@ -1,1 +1,11 @@
-# Watch Dogs localized copies (none yet)
+# Watch Dogs localized copies for hand-written natives (top-level hooks + guard verification)
+838C7210 # XDK memcpy_large
+838C7698 # XDK short/medium memcpy
+838C7770 # XDK memset
+838CB050 # XDK ASCII _stricmp
+83507AE0 # Lehmer-mod hash table bucket lookup
+82525948 # Alloc + memset fill
+824246A8 # Lock-free pool pop
+8251FD50 # Lock-free pool push
+8398BAB8 # Audio planar->interleaved float transpose
+8398BB80 # Audio interleaved->planar float transpose

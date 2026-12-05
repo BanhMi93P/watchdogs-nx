@@ -463,6 +463,9 @@ if(SASRT_HOT_CARD_RUNS)
     foreach(_shard RANGE 0 ${_banjo_hot_last_shard})
         set_property(SOURCE src/cpu/banjo_hot_shard_${_shard}.cpp APPEND PROPERTY COMPILE_DEFINITIONS SASRT_HOT_CARD_RUNS)
     endforeach()
+    if(REXGLUE_PLATFORM_SWITCH)
+        set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS SSASR_CARD_ASM_STORE)
+    endif()
 endif()
 # Port 438 (2026-11-30; Theft4-NX's merged unaligned vector loads, its U31 c2a5bf5 and U32 3a08f6a): an lvlx / lvrx /
 # vor triple of the copies' running form as one 16-byte load when its two addresses are 16 apart at run time, both

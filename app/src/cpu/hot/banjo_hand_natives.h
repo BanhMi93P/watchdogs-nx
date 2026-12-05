@@ -75,7 +75,12 @@ enum : uint32_t {
   kFlush = 3,
   kAudioFilter = 4,
   kXAudioMix = 5,
-  kNatives = 6
+  kWdMemsetFill = 6,
+  kWdStricmp = 7,
+  kWdLockFreePool = 8,
+  kWdHashLookup = 9,
+  kWdAudioDeint = 10,
+  kNatives = 11
 };
 extern uint8_t g_state[kNatives];
 uint8_t Init(uint32_t which);
@@ -795,5 +800,7 @@ template <class S>
 }
 
 }  // namespace n_rex_XAudioMixFrameBufferChannel
+
+#include "watchdogs_hand_natives.h"
 
 }  // namespace banjo::hand

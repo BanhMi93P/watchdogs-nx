@@ -145,6 +145,11 @@ struct HostTexture {
   std::unique_ptr<HostTexture> depth_backup;
   plume::RenderSampleCounts depth_backup_samples = plume::RenderSampleCount::COUNT_1;
   uint64_t depth_backup_seq = 0;
+  uint64_t depth_backup_src_va = 0;
+  uint64_t depth_backup_src_gen = 0;
+  uint64_t depth_backup_src_write_seq = 0;
+  int32_t depth_backup_src_x1 = 0;
+  int32_t depth_backup_src_y1 = 0;
   bool depth_backup_wanted = false;
   uint32_t depth_backup_valid_w = 0;
   uint32_t depth_backup_valid_h = 0;

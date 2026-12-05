@@ -371,7 +371,7 @@ def parse_capture(cap_path: str, lines: list[str], seen: set[str]) -> tuple[int,
             else:
                 sib909[909] = 1
             add_variant(lines, seen, vs_h, ps_h, sib909)
-            if spec.get(901) == 61440:
+            if spec.get(901) in (61440, 65280):
                 for g924 in (0, 1):
                     for d909 in (False, True):
                         sg = {k: v for k, v in spec.items() if k not in (909, 924)}
@@ -774,6 +774,23 @@ def main() -> int:
                 if 924 in sp or 925 in sp:
                     base = tuple(sorted((k, sp[k]) for k in (924, 925, 927) if k in sp))
                     ps_fallbacks.add((sh_h, base))
+    n_fam = emit_family_ps_specs(glsl_dir, a.list, lines, seen)
+    n_list = load_pipeline_list(a.list, lines, seen)
+    for line in list(lines):
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        if parts[1] != Z:
+            vs_seen.add(parts[1])
+        if parts[3] != Z:
+            kv = {int(p.partition('=')[0]): int(p.partition('=')[2]) for p in parts[4:] if '=' in p and p.partition('=')[0] != '-2'}
+            base924 = tuple(sorted((k, kv[k]) for k in (924, 925, 927) if k in kv))
+            ps_fallbacks.add((parts[3], base924))
+            ps_fallbacks.add((parts[3], ((924, 1),)))
+            # Mid-tier fallback keeping alpha/trim/early-Z/gamma (pipeline.cpp ClearPsFetchSpecFieldsKeepAlpha)
+            mid_base = tuple(sorted((k, kv[k]) for k in (901, 903, 909, 924, 925, 927, 928, 977, 1403) if k in kv))
+            if mid_base:
+                ps_fallbacks.add((parts[3], mid_base))
     for vs_h in sorted(vs_seen):
         add_variant(lines, seen, vs_h, Z, {904: 1, 929: 0, 932: 5, 1377: 1, 1403: 1, -2: 1})
         add_variant(lines, seen, vs_h, Z, {904: 1, 929: 0, 932: 5, 1403: 1, -2: 1})
@@ -784,9 +801,6 @@ def main() -> int:
         d[-2] = 1
         add_variant(lines, seen, Z, ps_h, d)
         fallback_added += 1
-
-    n_fam = emit_family_ps_specs(glsl_dir, a.list, lines, seen)
-    n_list = load_pipeline_list(a.list, lines, seen)
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     with open(a.out, 'w', encoding='utf-8', newline='\n') as f:

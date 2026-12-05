@@ -81,7 +81,9 @@ GOTO = re.compile(r'^goto (loc_[0-9A-Fa-f]+);$')
 IFGOTO = re.compile(r'^if \(.*\) goto (loc_[0-9A-Fa-f]+);$')
 # Also the return of a leaf function after tools/leaf_locals.py: `{ REX_LEAF_STORE(l_r3, r3); return; }`.
 RETURN = re.compile(r'^(?:\{ (?:REX_LEAF_STORE\(\w+, \w+\); )+)?return\b[^;]*;(?: \})?$')
-DIRECT_CALL = re.compile(r'^__imp__(sub_[0-9A-F]{8})\(ctx, base\);$')
+DIRECT_CALL = re.compile(
+    r'^(?:REX_MUSTTAIL return )?__imp__(sub_[0-9A-F]{8})\(ctx, base\);(?:\s+REX_R1_(?:KEEP|ASSUMED)\(\);)?$')
+TAIL_EXIT = re.compile(r'^REX_MUSTTAIL return .*\(ctx, base\);(?:\s+REX_R1_(?:KEEP|ASSUMED)\(\);)?$')
 TRAILING_COMMENT = re.compile(r'^(.*?[;{}:])\s*//.*$')
 # Hands ctx to other code, or touches the mode word some other way.
 RESET = re.compile(r'\bctx\s*[,)]|REX_CALL_INDIRECT_FUNC|fpscr|setjmp|longjmp|FlushMode|REX_FLUSH_')
@@ -183,7 +185,7 @@ class Flow:
                 self.succ[k] = [labels[m.group(1)]]
             elif mi:
                 self.succ[k] = nxt + [labels[mi.group(1)]]
-            elif RETURN.match(s):
+            elif RETURN.match(s) or TAIL_EXIT.match(s):
                 self.succ[k] = []
                 self.exits.append(k)
             else:

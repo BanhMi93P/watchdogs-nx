@@ -215,7 +215,25 @@ REXCVAR_DEFINE_BOOL(banjo_hand_xaudio_mix, true, "Banjo/Enhancements",
                     "(one for the range); checked by the guard of the router's hook")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-// Watch Dogs: game-specific hand-written natives will be added after profiling.
+// Watch Dogs: game-specific hand-written natives.
+REXCVAR_DEFINE_BOOL(banjo_hand_wd_memset_fill, true, "Banjo/Enhancements",
+                    "Hand-written native of Watch Dogs alloc+fill (sub_82525948): bulk fill with one store card")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_hand_wd_stricmp, true, "Banjo/Enhancements",
+                    "Hand-written native of Watch Dogs ASCII _stricmp (sub_838CB050): page-chunked comparison")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_hand_wd_lockfree_pool, true, "Banjo/Enhancements",
+                    "Hand-written native of Watch Dogs lock-free pool pop/push (sub_824246A8, sub_8251FD50): "
+                    "direct atomic load/store/CAS without stack struct bounce")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_hand_wd_hash_lookup, true, "Banjo/Enhancements",
+                    "Hand-written native of Watch Dogs Lehmer hash bucket lookup (sub_83507AE0): "
+                    "single integer division with one output store card")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_hand_wd_audio_deint, true, "Banjo/Enhancements",
+                    "Hand-written native of Watch Dogs audio interleave/deinterleave (sub_8398BAB8, sub_8398BB80): "
+                    "fast float bit transpose with batch store card and memcpy")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // Port 438 (2026-11-30; Theft4-NX's theft4_merged_loads_verify, its U31 c2a5bf5): the PC test of the copies' merged
 // vector loads (tools/localize_native.py, merge_vector_loads; cpu/hot/banjo_merged_loads.h, Check). The guard compares a
@@ -251,17 +269,26 @@ uint8_t g_state[kNatives] = {};
 
 namespace {
 constexpr const char* kNames[kNatives] = {"memcpy", "memset", "constant writers", "state flush writers",
-                                          "XAudio voice filter", "XAudio channel mix"};
+                                          "XAudio voice filter", "XAudio channel mix",
+                                          "Watch Dogs alloc+fill", "Watch Dogs stricmp", "Watch Dogs lock-free pool",
+                                          "Watch Dogs hash lookup", "Watch Dogs audio transpose"};
 constexpr const char* kKeys[kNatives] = {"banjo_hand_memcpy", "banjo_hand_memset", "banjo_hand_constants",
                                          "banjo_hand_state_flush", "banjo_hand_audio_filter",
-                                         "banjo_hand_xaudio_mix"};
+                                         "banjo_hand_xaudio_mix", "banjo_hand_wd_memset_fill",
+                                         "banjo_hand_wd_stricmp", "banjo_hand_wd_lockfree_pool",
+                                         "banjo_hand_wd_hash_lookup", "banjo_hand_wd_audio_deint"};
 bool Own(uint32_t which) {
-  return which == kMemcpy        ? bool(REXCVAR_GET(banjo_hand_memcpy))
-         : which == kMemset      ? bool(REXCVAR_GET(banjo_hand_memset))
-         : which == kConstants   ? bool(REXCVAR_GET(banjo_hand_constants))
-         : which == kFlush       ? bool(REXCVAR_GET(banjo_hand_state_flush))
-         : which == kAudioFilter ? bool(REXCVAR_GET(banjo_hand_audio_filter))
-                                 : bool(REXCVAR_GET(banjo_hand_xaudio_mix));
+  return which == kMemcpy           ? bool(REXCVAR_GET(banjo_hand_memcpy))
+         : which == kMemset         ? bool(REXCVAR_GET(banjo_hand_memset))
+         : which == kConstants      ? bool(REXCVAR_GET(banjo_hand_constants))
+         : which == kFlush          ? bool(REXCVAR_GET(banjo_hand_state_flush))
+         : which == kAudioFilter    ? bool(REXCVAR_GET(banjo_hand_audio_filter))
+         : which == kXAudioMix      ? bool(REXCVAR_GET(banjo_hand_xaudio_mix))
+         : which == kWdMemsetFill   ? bool(REXCVAR_GET(banjo_hand_wd_memset_fill))
+         : which == kWdStricmp      ? bool(REXCVAR_GET(banjo_hand_wd_stricmp))
+         : which == kWdLockFreePool ? bool(REXCVAR_GET(banjo_hand_wd_lockfree_pool))
+         : which == kWdHashLookup   ? bool(REXCVAR_GET(banjo_hand_wd_hash_lookup))
+                                    : bool(REXCVAR_GET(banjo_hand_wd_audio_deint));
 }
 // banjo_hot_count: calls by size, bucket 0 = size 0, bucket k = sizes [2^(k-1), 2^k).
 std::atomic<uint64_t> g_sizes[kNatives][34];
@@ -705,6 +732,17 @@ void StartVmxFuzzOnce() {
 // sasrt-nx (2026-11-12, banjo_hot_poison_dead; port 121).
 std::atomic<bool> g_poison_dead{false};
 
+#if BANJO_HOT_GUARD_FORMS
+namespace {
+thread_local uint32_t t_guard_attempt_depth = 0;
+struct GuardAttemptScope {
+  GuardAttemptScope() { ++t_guard_attempt_depth; }
+  ~GuardAttemptScope() { --t_guard_attempt_depth; }
+};
+}  // namespace
+bool InGuardAttempt() { return t_guard_attempt_depth != 0; }
+#endif
+
 void PoisonDead(PPCContext& ctx, const RegSkip& skip) {
   // Cheap per call (it runs after every unguarded copy call): only the set bits are visited, and the one-time log line
   // uses a plain flag (a shared counter bumped on every call slowed sasrt-nx's first Ryujinx run about 4x).
@@ -955,6 +993,9 @@ Outcome Attempt(Hook& h, PPCContext& ctx, uint8_t* base, Scratch& t, std::string
   }
 
   // 3: the compare set, saved; the real copy on a copy of the registers; its bytes out, the saved ones back.
+#if BANJO_HOT_GUARD_FORMS
+  GuardAttemptScope guard_attempt_scope;
+#endif
   Merge(t.ranges);
   size_t total = 0;
   for (const Region& r : t.ranges) total += r.len;

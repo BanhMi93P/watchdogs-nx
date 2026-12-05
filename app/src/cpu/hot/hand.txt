@@ -1,1 +1,11 @@
-# Watch Dogs hand-written natives (none yet)
+# Watch Dogs hand-written natives
+838C7210 id=82C111C0 exact=r3
+838C7698 id=838C7698
+838C7770 id=82C116F0
+838CB050 id=838CB050 exact=r3
+83507AE0 id=83507AE0
+82525948 id=82525948 exact=r3,r30,r31 calls=82522F00
+824246A8 id=824246A8 exact=r3 inexact
+8251FD50 id=8251FD50 exact=r3 inexact
+8398BAB8 id=8398BAB8 exact=r3,r28,r29,r30,r31 calls=839863F0,83A64520
+8398BB80 id=8398BB80 exact=r3,r28,r29,r30,r31 calls=839863F0,83A64520

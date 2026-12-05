@@ -1051,20 +1051,27 @@ def main():
             shader = glsl_of(prefix, h)
             if shader is None:
                 continue
-            for sspec in config_specs(prefix, shader[1], {}):
-                defines = variant_defines(shader[1], sspec)
-                if (prefix, h, defines) in seen:
-                    continue
-                seen.add((prefix, h, defines))
-                mk = f'{name}|{signature[name]}|{defines}'
-                key = memo.get(mk)
-                if key is None:
-                    key = fnv1a64(variant_text(shader[0], defines).encode('utf-8'))
-                memo_new[mk] = key
-                todo.setdefault(key, (key, 'vert' if prefix == 'vs' else 'frag',
-                                      lambda g=shader[0], d=defines: variant_text(g, d).encode('utf-8')))
-                names.setdefault(key, f'{name} {defines} (generic)')
-                gen_added += 1
+            base_list = ({}, {924: 1}) if (a.game_precision_924 and prefix == 'ps' and 924 in shader[1]) else ({},)
+            if a.game_precision_924 and prefix == 'vs' and 904 in shader[1]:
+                vs_g = {904: 1}
+                if 929 in shader[1]:
+                    vs_g[929] = 0
+                base_list = ({}, vs_g)
+            for gbase in base_list:
+                for sspec in config_specs(prefix, shader[1], gbase):
+                    defines = variant_defines(shader[1], sspec)
+                    if (prefix, h, defines) in seen:
+                        continue
+                    seen.add((prefix, h, defines))
+                    mk = f'{name}|{signature[name]}|{defines}'
+                    key = memo.get(mk)
+                    if key is None:
+                        key = fnv1a64(variant_text(shader[0], defines).encode('utf-8'))
+                    memo_new[mk] = key
+                    todo.setdefault(key, (key, 'vert' if prefix == 'vs' else 'frag',
+                                          lambda g=shader[0], d=defines: variant_text(g, d).encode('utf-8')))
+                    names.setdefault(key, f'{name} {defines} (generic)')
+                    gen_added += 1
         print(f'deko3d_variant_cache: generic variants: {gen_added} the lists did not have')
     # 2026-10-20: the variants a console compiled in play, from its renut logs ("uam: run-time variant (stage S, N bytes,
     # base M bytes HASH): defines"): the shader is the GLSL file of M bytes whose FNV-1a 64 is HASH, the variant's

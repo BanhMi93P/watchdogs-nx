@@ -154,6 +154,8 @@ def main():
     # first, so every analysis sees the text it was written for. On a fresh codegen these find nothing.
     # blur-nx (2026-11-11, CPU batch 1): the DC ZVA pairs come out before the cards (store_cards.py finds a dcbz by its
     # memset, and tools/localize_native.py knows the memset's store, not REX_DCBZ128).
+    run(tool('tail_calls.py'), '--gen', gen, '--restore')
+    run(tool('inline_save_rest.py'), '--gen', gen, '--restore')
     run(tool('vec_dcbz_zva.py'), '--gen', gen, '--restore')
     # banjo-nx (2026-10-19): the store cards were the last step: out first.
     run(tool('store_cards.py'), '--gen', gen, '--restore')
@@ -368,6 +370,8 @@ def main():
     # REX_SSASR_LOOSE_BARRIERS), on the final text of the generated files and the copies.
     run(tool('ssasr_loose_barriers.py'), '--gen', gen)
     run(tool('ssasr_stale_census.py'), '--gen', gen)
+    # Inline __save*/__rest* register save/restore stubs via PCH header (after store_cards/lr_preserve/stale_census).
+    run(tool('inline_save_rest.py'), '--gen', gen)
     # Port 469 (upstream ReXGlue SDK v0.12): a guest call in tail position as a guaranteed tail call; last of all, on the
     # final text, so no step above sees the new form (BANJO_GEN_TAIL_CALLS=0: none).
     run(tool('tail_calls.py'), '--gen', gen)
