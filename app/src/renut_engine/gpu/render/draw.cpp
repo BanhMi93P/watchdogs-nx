@@ -9959,7 +9959,7 @@ inline bool AsuraSpecWrittenTargetsOn() {
   return on;
 }
 struct SpecKeep {
-  bool valid = false;
+  u32 gen = 0;
   const ShaderCacheEntry *vs_entry = nullptr, *ps_entry = nullptr;
   bool bound_fetches = false;
   bool per_instance = false;
@@ -9976,9 +9976,26 @@ struct SpecKeep {
   u32 tex0[32] = {}, tex1[32] = {}, tex2[32] = {}, sampler[32] = {}, slots[32] = {};
   uint64_t dims_epoch = 0;  // ssasr-nx (2026-12-01): Video::TextureSlotDimsEpochLocked when made
 };
-SpecKeep g_spec_keep;
+constexpr u32 kSpecKeepSlots = 64;
+SpecKeep g_spec_keep[kSpecKeepSlots];
+SpecKeep g_spec_keep_uncached;
+u32 g_spec_keep_gen = 1;
+u32 g_spec_keep_last = kSpecKeepSlots;
 uint64_t g_spec_kept = 0, g_spec_by_words = 0, g_spec_made = 0, g_spec_verify_differ = 0;
-void ForgetSpecKeepLocked() { g_spec_keep.valid = false; }
+void ForgetSpecKeepLocked() {
+  g_spec_keep_last = kSpecKeepSlots;
+  if (++g_spec_keep_gen == 0) {
+    for (SpecKeep &k : g_spec_keep)
+      k.gen = 0;
+    g_spec_keep_gen = 1;
+  }
+}
+inline u32 SpecKeepSlot(const ShaderCacheEntry *vs_entry, const ShaderCacheEntry *ps_entry, u32 color_count) {
+  const uint64_t h = (uintptr_t(vs_entry) * 0x9E3779B97F4A7C15ull) ^
+                     (uintptr_t(ps_entry) * 0xBF58476D1CE4E5B9ull) ^
+                     (uint64_t(color_count) * 0x94D049BB133111EBull);
+  return u32(h >> 58);
+}
 [[gnu::always_inline]] inline void SpecScalarsOf(const SharedConstants &sc, u32 out[kSpecScalars]) {
   out[0] = sc.tessellation[0];
   for (u32 k = 0; k < 9; ++k)  // port 450: every slot FetchSpecWords reads (renut_fetch_spec_slots at most 9)
@@ -15264,12 +15281,13 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const u32 misc = call.primitive | u32(geometry.per_instance) << 8 | alpha_test_func << 9 | u32(ab_off) << 16;
   const ShaderCacheEntry *const ps_entry = ps ? ps->entry : nullptr;
   // banjo-nx (2026-11-21, A/B 172): the spec answers kept (SpecKeep) or made.
-  SpecKeep &sk = g_spec_keep;
   const u32 sk_mask = AsuraSpecWrittenTargetsOn() ? (u32(dev.m_ValuesPacket.ColorMask) & 0xFFFFu) : 0xFFFFu;  // asura-nx
   const u32 sk_colors = std::min<u32>(targets.color_count, 4u);
   const bool sk_cacheable = !(vs->entry && vs->entry->memExportConstants[0]) && ab_off != 172;
+  const u32 sk_slot = SpecKeepSlot(vs->entry, ps_entry, targets.color_count);
+  SpecKeep &sk = sk_cacheable ? g_spec_keep[sk_slot] : g_spec_keep_uncached;
   const bool sk_bound = DrawSummaryOf(*vs).bound_fetches;
-  bool sk_hit = sk_cacheable && sk.valid && sk.bound_fetches == sk_bound &&
+  bool sk_hit = sk_cacheable && sk.gen == g_spec_keep_gen && sk.bound_fetches == sk_bound &&
                 sk.vs_entry == vs->entry && sk.ps_entry == ps_entry && sk.per_instance == geometry.per_instance &&
                 sk.ab == ab_off && sk.color_count == targets.color_count &&
                 sk.color_mask == sk_mask &&  // asura-nx
@@ -15277,10 +15295,12 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   for (u32 i = 0; i < sk_colors && sk_hit; ++i)
     sk_hit = sk.color_info[i] == (targets.colors[i] ? targets.colors[i]->color_info_word : 0u);
   bool sk_by_words = false;
-  if (sk_hit && (g_spec_lines_seen & kSpecLines) != 0) {
-    sk_hit = sk_by_words = SpecInputsSame(sk, sc);  // a line they read was written: the words they read
-    if (sk_hit)
+  if (sk_hit && (sk_slot != g_spec_keep_last || (g_spec_lines_seen & kSpecLines) != 0)) {
+    sk_hit = sk_by_words = SpecInputsSame(sk, sc);  // another slot or a line they read was written: verify words read
+    if (sk_hit) {
+      g_spec_keep_last = sk_slot;
       g_spec_lines_seen = 0;  // the words kept are the block's again
+    }
   }
   if (sk_hit && verify) [[unlikely]] {
     const FetchSpec vf = FetchSpecWords(sc, *vs, geometry.per_instance, ab_off);
@@ -15307,7 +15327,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     sk.words = SasrtSpecWordsOf(sc, vs->entry, ps_entry, &vs_constants, &targets, sk_mask);  // sasrt-nx (third round)
     sk.color_mask = sk_mask;  // asura-nx
     sk.dims_epoch = Video::TextureSlotDimsEpochLocked();  // ssasr-nx (2026-12-01)
-    sk.valid = sk_cacheable;
+    sk.gen = sk_cacheable ? g_spec_keep_gen : 0u;
     sk.bound_fetches = sk_bound;
     sk.vs_entry = vs->entry;
     sk.ps_entry = ps_entry;
@@ -15320,8 +15340,12 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       sk.fetches = (ps_entry ? ps_entry->textureFetchMask : 0u) | (vs->entry ? vs->entry->textureFetchMask : 0u);
       sk.memory_fetches = vs->entry ? vs->entry->vertexFetchMemoryMask : 0u;
       SpecKeepInputs(sk, sc);
+      g_spec_keep_last = sk_slot;
+      g_spec_lines_seen = 0;
+    } else {
+      g_spec_keep_last = kSpecKeepSlots;
+      g_spec_lines_seen = ~0u;
     }
-    g_spec_lines_seen = 0;
   }
   const FetchSpec &fetch_spec = sk.fetch;
   // banjo-nx (2026-10-27, shadow sort): the key reads the shaders through their cache entries and the declaration

@@ -1923,7 +1923,7 @@ struct ResourceMemo {
     GeometryObject *obj = nullptr;
   };
   struct L2 {
-    static constexpr u32 kTexL2 = 256, kStreamL2 = 256, kIbL2 = 128;
+    static constexpr u32 kTexL2 = 1024, kStreamL2 = 1024, kIbL2 = 256;
     Tex tex[kTexL2];
     Geo stream[kStreamL2];
     Ib ib[kIbL2];
@@ -1939,13 +1939,16 @@ struct ResourceMemo {
     return *l2;
   }
   static inline u32 TexL2Idx(u32 va, const u32 h[6]) {
-    return ((va * 0x9E3779B1u) ^ (h[0] * 0x85EBCA6Bu) ^ (h[2] * 0xC2B2AE35u)) >> 24;
+    static_assert(L2::kTexL2 == 1024);
+    return ((va * 0x9E3779B1u) ^ (h[0] * 0x85EBCA6Bu) ^ (h[2] * 0xC2B2AE35u)) >> 22;
   }
   static inline u32 StreamL2Idx(const u32 k[6]) {
-    return ((k[0] * 0x9E3779B1u) ^ (k[1] * 0x85EBCA6Bu) ^ (k[2] * 0xC2B2AE35u) ^ (k[3] * 0x27D4EB2Fu)) >> 24;
+    static_assert(L2::kStreamL2 == 1024);
+    return ((k[0] * 0x9E3779B1u) ^ (k[1] * 0x85EBCA6Bu) ^ (k[2] * 0xC2B2AE35u) ^ (k[3] * 0x27D4EB2Fu)) >> 22;
   }
   static inline u32 IbL2Idx(const u32 k[3]) {
-    return ((k[0] * 0x9E3779B1u) ^ (k[1] * 0x85EBCA6Bu) ^ (k[2] * 0xC2B2AE35u)) >> 25;
+    static_assert(L2::kIbL2 == 256);
+    return ((k[0] * 0x9E3779B1u) ^ (k[1] * 0x85EBCA6Bu) ^ (k[2] * 0xC2B2AE35u)) >> 24;
   }
   // banjo-nx (2026-10-28, ARM audit): the 10 s line's counts, the device's thread's alone (a load and a store; shared
   // counters took an exclusive-access loop and moved their line between the two recording threads' cores at every op).
