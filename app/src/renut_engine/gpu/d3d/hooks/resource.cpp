@@ -1808,12 +1808,14 @@ u32 AddRefResource(u32 resource) {
 // Watch Dogs TU1 (XDK 2.0.21256.16384): D3DResource_Destroy releases host resource tracking.
 WD_RENUT_HOOK_RAW(sub_82414BC0) {  // D3DResource_Destroy
   const u32 resource = ctx.r3.u32;
+  ReleaseCommandBuffer(resource);
   render_thread::Queue([resource] {
     ReleaseHostSurfaceLocked(resource);
     ReleaseHostTextureLocked(resource);
     ReleaseGuestShaderLocked(resource);
     ReleaseGuestDeclarationLocked(resource);
   });
+  ForgetInPlaceShader(resource);
   ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
   __imp__sub_82414BC0(ctx, base);
 }

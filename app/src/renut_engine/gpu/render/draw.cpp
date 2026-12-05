@@ -1265,17 +1265,44 @@ FetchCopy &FetchCopyFor(const u8 *src, u32 size) {
 }
 
 constexpr u32 kFetchChunkSpans = 512;
-FetchCopy g_fetch_chunk_spans[kFetchChunkSpans];
-u32 g_fetch_chunk_span_head = 0;
+std::vector<FetchCopy> g_fetch_chunk_spans_vec;
+std::vector<const u8 *> g_fetch_chunk_spans_max_end;
+const plume::RenderBuffer *g_fetch_chunk_spans_chunk = nullptr;
+uint64_t g_fetch_chunk_spans_resets = UINT64_MAX;
+bool g_fetch_chunk_spans_dirty = false;
 
 void RecordFetchChunkSpan(const FetchCopy &entry) {
-  for (FetchCopy &s : g_fetch_chunk_spans) {
-    if (s.buffer == entry.buffer && s.src == entry.src && s.size == entry.size) {
-      s = entry;
+  if (entry.buffer != g_fetch_chunk_spans_chunk || entry.ring_resets != g_fetch_chunk_spans_resets) {
+    g_fetch_chunk_spans_vec.clear();
+    g_fetch_chunk_spans_max_end.clear();
+    g_fetch_chunk_spans_chunk = entry.buffer;
+    g_fetch_chunk_spans_resets = entry.ring_resets;
+    g_fetch_chunk_spans_dirty = false;
+  }
+  auto it = std::lower_bound(g_fetch_chunk_spans_vec.begin(), g_fetch_chunk_spans_vec.end(), entry.src,
+                             [](const FetchCopy &a, const u8 *src) { return a.src < src; });
+  for (auto scan = it; scan != g_fetch_chunk_spans_vec.end() && scan->src == entry.src; ++scan) {
+    if (scan->size == entry.size) {
+      *scan = entry;
       return;
     }
   }
-  g_fetch_chunk_spans[g_fetch_chunk_span_head++ & (kFetchChunkSpans - 1)] = entry;
+  if (g_fetch_chunk_spans_vec.size() >= kFetchChunkSpans) {
+    size_t evict = 0;
+    for (size_t i = 1; i < g_fetch_chunk_spans_vec.size(); ++i) {
+      if (!g_fetch_chunk_spans_vec[i].src) {
+        evict = i;
+        break;
+      }
+      if (g_fetch_chunk_spans_vec[i].made_serial < g_fetch_chunk_spans_vec[evict].made_serial)
+        evict = i;
+    }
+    g_fetch_chunk_spans_vec.erase(g_fetch_chunk_spans_vec.begin() + std::ptrdiff_t(evict));
+    it = std::lower_bound(g_fetch_chunk_spans_vec.begin(), g_fetch_chunk_spans_vec.end(), entry.src,
+                          [](const FetchCopy &a, const u8 *src) { return a.src < src; });
+  }
+  g_fetch_chunk_spans_vec.insert(it, entry);
+  g_fetch_chunk_spans_dirty = true;
 }
 
 // Streams queued in g_stream_fills since the last flush. The fills all read
@@ -2177,18 +2204,46 @@ bool FetchCopyHeld(FetchCopy &known, const u8 *src, u32 size, const plume::Rende
 }
 
 bool FindContainingFetchCopy(const u8 *src, u32 size, const plume::RenderBuffer *chunk, u32 &out_offset) {
-  if (!src || !size || !chunk)
+  if (!src || !size || !chunk || chunk != g_fetch_chunk_spans_chunk ||
+      UploadRing::Resets() != g_fetch_chunk_spans_resets || g_fetch_chunk_spans_vec.empty())
     return false;
-  for (FetchCopy &s : g_fetch_chunk_spans) {
-    if (s.buffer == chunk && s.src && src >= s.src && uint64_t(src - s.src) + size <= s.size) {
-      if (FetchCopyHeld(s, s.src, s.size, chunk)) {
-        out_offset = s.offset + u32(src - s.src);
-        return true;
+  const u8 *const need_end = src + size;
+  for (;;) {
+    if (g_fetch_chunk_spans_dirty) {
+      g_fetch_chunk_spans_max_end.resize(g_fetch_chunk_spans_vec.size());
+      const u8 *cur_max = nullptr;
+      for (size_t i = 0; i < g_fetch_chunk_spans_vec.size(); ++i) {
+        const FetchCopy &s = g_fetch_chunk_spans_vec[i];
+        const u8 *end = s.src ? (s.src + s.size) : nullptr;
+        if (end > cur_max)
+          cur_max = end;
+        g_fetch_chunk_spans_max_end[i] = cur_max;
       }
-      s.src = nullptr;
+      g_fetch_chunk_spans_dirty = false;
     }
+    const auto hi = std::upper_bound(g_fetch_chunk_spans_vec.begin(), g_fetch_chunk_spans_vec.end(), src,
+                                     [](const u8 *p, const FetchCopy &s) { return p < s.src; });
+    size_t idx = size_t(hi - g_fetch_chunk_spans_vec.begin());
+    bool retry = false;
+    while (idx > 0) {
+      --idx;
+      if (g_fetch_chunk_spans_max_end[idx] < need_end)
+        break;
+      FetchCopy &s = g_fetch_chunk_spans_vec[idx];
+      if (s.src && src >= s.src && uint64_t(src - s.src) + size <= s.size) {
+        if (FetchCopyHeld(s, s.src, s.size, chunk)) {
+          out_offset = s.offset + u32(src - s.src);
+          return true;
+        }
+        g_fetch_chunk_spans_vec.erase(g_fetch_chunk_spans_vec.begin() + std::ptrdiff_t(idx));
+        g_fetch_chunk_spans_dirty = true;
+        retry = true;
+        break;
+      }
+    }
+    if (!retry)
+      return false;
   }
-  return false;
 }
 
 bool QueuedStillHeld(QueuedStream &q) {
@@ -7573,6 +7628,8 @@ struct FetchPoolEntry {
 constexpr u32 kFetchPoolBits = 14;
 FetchPoolEntry g_fetch_pool[1u << kFetchPoolBits];
 std::vector<FetchPoolEntry *> g_fetch_pool_live;
+std::vector<const u8 *> g_fetch_pool_max_end;
+bool g_fetch_pool_max_end_dirty = false;
 uint64_t g_fetch_pool_draws = 0, g_fetch_pool_bytes_used = 0, g_fetch_pool_made = 0, g_fetch_pool_dropped = 0;
 uint64_t g_fetch_pool_differ = 0, g_fetch_pool_held_bytes = 0;  // (held: the pool bytes now, the 10 s line's)
 uint64_t g_fetch_contain_pool_hits = 0, g_fetch_contain_ring_hits = 0, g_fetch_contain_bytes_saved = 0;
@@ -7606,12 +7663,15 @@ inline FetchPoolEntry *FetchPoolLookup(const u8 *src, u32 size) {
 
 void DropFetchCopy(FetchPoolEntry &e) {
   if (e.live_index >= 0) {
-    const size_t idx = size_t(e.live_index);
-    if (idx < g_fetch_pool_live.size() && g_fetch_pool_live[idx] == &e) {
-      FetchPoolEntry *back = g_fetch_pool_live.back();
-      g_fetch_pool_live[idx] = back;
-      back->live_index = int32_t(idx);
-      g_fetch_pool_live.pop_back();
+    auto it = std::lower_bound(g_fetch_pool_live.begin(), g_fetch_pool_live.end(), e.src,
+                               [](const FetchPoolEntry *a, const u8 *src) { return a->src < src; });
+    while (it != g_fetch_pool_live.end() && (*it)->src == e.src) {
+      if (*it == &e) {
+        g_fetch_pool_live.erase(it);
+        g_fetch_pool_max_end_dirty = true;
+        break;
+      }
+      ++it;
     }
     e.live_index = -1;
   }
@@ -7693,8 +7753,11 @@ const FetchPoolEntry *FetchPoolCopy(const u8 *src, u32 size) {
   std::memcpy(copy.cpu, src, size);
   e.copy = copy;
   if (e.size >= 4096) {
-    e.live_index = int32_t(g_fetch_pool_live.size());
-    g_fetch_pool_live.push_back(&e);
+    auto pos = std::lower_bound(g_fetch_pool_live.begin(), g_fetch_pool_live.end(), e.src,
+                                [](const FetchPoolEntry *a, const u8 *src) { return a->src < src; });
+    g_fetch_pool_live.insert(pos, &e);
+    e.live_index = 1;
+    g_fetch_pool_max_end_dirty = true;
   }
   e.base = copy.buffer->getDeviceAddress();
   e.chunk_bytes = g_copy_pool.ChunkBytes(copy.chunk);
@@ -7731,32 +7794,59 @@ const FetchPoolEntry *ProveFetchPoolEntry(FetchPoolEntry &e) {
 }
 
 const FetchPoolEntry *FindContainingFetchPool(const u8 *src, u32 size, u32 preferred_chunk, u32 &out_sub_offset) {
-  if (!src || !size)
+  if (!src || !size || g_fetch_pool_live.empty())
     return nullptr;
-  for (int pass = (preferred_chunk != UINT32_MAX) ? 0 : 1; pass < 2; ++pass) {
-    for (size_t i = 0; i < g_fetch_pool_live.size();) {
-      FetchPoolEntry *e = g_fetch_pool_live[i];
-      if (!e || !e->copy) {
-        ++i;
-        continue;
+  const u8 *const need_end = src + size;
+  for (;;) {
+    if (g_fetch_pool_max_end_dirty) {
+      g_fetch_pool_max_end.resize(g_fetch_pool_live.size());
+      const u8 *cur_max = nullptr;
+      for (size_t i = 0; i < g_fetch_pool_live.size(); ++i) {
+        const FetchPoolEntry *e = g_fetch_pool_live[i];
+        const u8 *end = (e && e->copy) ? (e->src + e->size) : nullptr;
+        if (end > cur_max)
+          cur_max = end;
+        g_fetch_pool_max_end[i] = cur_max;
       }
-      if (pass == 0 && e->copy.chunk != preferred_chunk) {
-        ++i;
+      g_fetch_pool_max_end_dirty = false;
+    }
+    const auto hi = std::upper_bound(g_fetch_pool_live.begin(), g_fetch_pool_live.end(), src,
+                                     [](const u8 *p, const FetchPoolEntry *e) { return p < e->src; });
+    size_t idx = size_t(hi - g_fetch_pool_live.begin());
+    FetchPoolEntry *fallback = nullptr;
+    bool retry = false;
+    while (idx > 0) {
+      --idx;
+      if (g_fetch_pool_max_end[idx] < need_end)
+        break;
+      FetchPoolEntry *e = g_fetch_pool_live[idx];
+      if (!e || !e->copy || src < e->src || uint64_t(src - e->src) + size > e->size)
         continue;
-      }
-      if (src >= e->src && uint64_t(src - e->src) + size <= e->size) {
+      if (preferred_chunk == UINT32_MAX || e->copy.chunk == preferred_chunk) {
         const FetchPoolEntry *proven = ProveFetchPoolEntry(*e);
         if (proven) {
           out_sub_offset = u32(src - proven->src);
           return proven;
         }
-        // Dropped via swap-and-pop; retry current index i.
-        continue;
+        // Dropped via DropFetchCopy; re-search cleanly after vector mutation.
+        retry = true;
+        break;
       }
-      ++i;
+      if (!fallback)
+        fallback = e;
     }
+    if (retry)
+      continue;
+    if (fallback) {
+      const FetchPoolEntry *proven = ProveFetchPoolEntry(*fallback);
+      if (proven) {
+        out_sub_offset = u32(src - proven->src);
+        return proven;
+      }
+      continue;
+    }
+    return nullptr;
   }
-  return nullptr;
 }
 
 bool BoundStreamHostRange(const GuestDevice &device, u32 fetch_index, const u8 *src, u32 size, bool fetch_lead,
@@ -20495,10 +20585,13 @@ void DropReplacedRanges() {
   if (g_whole_spans.empty() || g_stream_cache_frame - g_whole_spans.front().frame < kWholeReplaceFrames)
     return;
   // kameo-nx (2026-11-04): every frame while past the limit (WholeCopyFits): 16 frames are 5 s at the 3 fps it is for.
-  const bool over_limit = g_stream_cache_bytes > banjo::renut_gpu::StreamCacheMaxBytes(kStreamCacheMaxBytes);
-  if (!over_limit && g_stream_cache_frame % kWholeReplacePeriod &&
-      banjo::renut_gpu::g_ab_off_plain != 54)
-    return;  // banjo-nx (2026-10-28): kWholeReplacePeriod (A/B 54: every frame, as before)
+  const uint64_t cap = banjo::renut_gpu::StreamCacheMaxBytes(kStreamCacheMaxBytes);
+  const bool over_limit = g_stream_cache_bytes > cap;
+  if (!over_limit && banjo::renut_gpu::g_ab_off_plain != 54) {
+    const uint64_t period = (g_stream_cache_bytes * 4 < cap * 3 && g_whole_spans.size() < 2048) ? 256u : kWholeReplacePeriod;
+    if (g_stream_cache_frame % period != 0)
+      return;  // banjo-nx (2026-10-28): kWholeReplacePeriod (A/B 54: every frame, as before)
+  }
   // sasrt-nx (2026-11-20, sasrt_rt2_drop_throttle): over the limit, every 4th frame (Sonic Transformed's 4-player race
   // sat over it).
   if (over_limit && g_stream_cache_frame % 4u != 0 && sasrt::gpu_round::On(sasrt::gpu_round::kRt2DropThrottle)) {
@@ -20513,6 +20606,12 @@ void DropReplacedRanges() {
   std::vector<WholeSpan> spans(g_whole_spans.begin(), ready);
   g_whole_spans.erase(g_whole_spans.begin(), ready);
   std::sort(spans.begin(), spans.end(), [](const WholeSpan &a, const WholeSpan &b) { return a.lo < b.lo; });
+  const u8 *const min_lo = spans.front().lo;
+  const u8 *max_hi = spans.front().hi;
+  for (const WholeSpan &w : spans) {
+    if (w.hi > max_hi)
+      max_hi = w.hi;
+  }
   // The spans whose range holds [lo, hi) with the same layout, stream and stride (a whole copy itself excluded).
   const auto held = [&spans](const u8 *lo, const u8 *hi, uint64_t layout_hash, u32 stream, u32 stride) {
     auto it = std::upper_bound(spans.begin(), spans.end(), lo, [](const u8 *v, const WholeSpan &w) { return v < w.lo; });
@@ -20529,7 +20628,8 @@ void DropReplacedRanges() {
   bool whole_gone = false;  // banjo-nx (2026-10-28): a whole entry among them (index ones never are: excluded below)
   const size_t streams = std::erase_if(g_stream_cache, [&](auto &entry) {
     const StreamKey &k = entry.first;
-    if (frame - entry.second.last_used < kWholeReplaceFrames ||
+    if (k.guest < min_lo || k.guest > max_hi ||
+        frame - entry.second.last_used < kWholeReplaceFrames ||
         !held(k.guest, k.guest + size_t(k.count) * k.stride, k.layout_hash, k.stream, k.stride))
       return false;
     dropped += entry.second.bytes;
@@ -20540,7 +20640,8 @@ void DropReplacedRanges() {
   const size_t indices = std::erase_if(g_index_cache, [&](auto &entry) {
     const IndexKey &k = entry.first;
     const u32 size = k.is32 ? 4u : 2u;
-    if (k.primitive == kWholeIndexPrimitive || frame - entry.second.last_used < kWholeReplaceFrames ||
+    if (k.src < min_lo || k.src > max_hi ||
+        k.primitive == kWholeIndexPrimitive || frame - entry.second.last_used < kWholeReplaceFrames ||
         !held(k.src, k.src + size_t(k.count) * size, 0, 0x100u | k.endian, size))
       return false;
     dropped += entry.second.bytes;

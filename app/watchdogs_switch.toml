@@ -71,7 +71,7 @@ audio_xma_kick_wake_idle_only = true
 audio_xma_kick_without_lock = true
 kernel_handle_lookup_striped = true
 kernel_critsec_direct_futex = true
-kernel_critsec_spin = 512
+kernel_critsec_spin = 128
 thread_mutant_acquire_fast = true
 thread_semaphore_address_wait = true
 clock_no_scaling = true
@@ -98,6 +98,7 @@ watchdogs_renut_depth_backup_copy = true
 gears_fused_fp10_resolve = true
 banjo_renut_all_surface_headers = true
 watchdogs_renut_spec_cached_sync = true
+watchdogs_renut_srgb_spec_async = true
 watchdogs_deko3d_direct_cache_read = true
 watchdogs_deko3d_upload_no_full_barrier = true
 watchdogs_deko3d_preamble_uploads = true
@@ -109,8 +110,8 @@ watchdogs_gpu_wave9_shaders = true
 blur_small_alloc_mb = 32
 banjo_renut_anisotropy_cap = 2
 watchdogs_shadow_cull_alpha = true
-watchdogs_shadow_cull_max_verts = 240
-watchdogs_cubemap_cull_max_verts = 360
+watchdogs_shadow_cull_max_verts = 360
+watchdogs_cubemap_cull_max_verts = 480
 
 [input_p1]
 a = ""

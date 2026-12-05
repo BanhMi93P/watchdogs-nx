@@ -1459,8 +1459,19 @@ inline uint32_t AsuraGenericKeptWord7() {
   return keep;
 }
 
+REXCVAR_DEFINE_BOOL(watchdogs_renut_srgb_spec_async, true, "WatchDogs/GPU",
+                    "Treat sRGB gamma-encode spec constant 924 as an async specialisation when uncached, "
+                    "drawing provisionally with the cached 924=0 variant while 924 compiles in the background")
+    .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
+inline bool SrgbSpecAsyncOn() {
+  static const bool on = REXCVAR_GET(watchdogs_renut_srgb_spec_async);
+  return on;
+}
+
 bool Specialised(const PipelineKey &key) {
   if (key.alpha_func || key.tess_kind || key.fetch_pad)  // port 44: fetch_pad, constant 926
+    return true;
+  if (SrgbSpecAsyncOn() && key.pixel_shader && ((key.reserved >> 4) & 0xFu) != 0u)
     return true;
   const uint32_t kept7 = AsuraGenericKeptWord7();  // asura-nx: 0 with the key off
   for (uint32_t i = 0; i < uint32_t(std::size(key.sasrt_words)); ++i) {  // all words including Wave 9 [35] bits 8..12
@@ -1916,6 +1927,8 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
       if (const uint32_t kept7 = AsuraGenericKeptWord7())  // asura-nx: keep 990 clamp7e3 & 927 fixed16
         generic.sasrt_words[7] = key.sasrt_words[7] & kept7;
       std::memset(generic.bound_fetch_words, 0, sizeof(generic.bound_fetch_words));  // ssasr-nx (2026-11-30)
+      if (SrgbSpecAsyncOn())
+        generic.reserved &= ~0xF0u;
       pipeline = GetPipelineLocked(generic, inputs);
     }
     if (state == SpecState::Pending) {
