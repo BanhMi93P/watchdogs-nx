@@ -7956,6 +7956,14 @@ void ClearWholeLast() {
   ++g_mesh_gen;  // banjo-nx (2026-10-27): entries may be erased next; mesh objects name them
   ++g_geometry_gen;  // (and geometry objects' answers)
 }
+// Copies dropped without erasing map entries (EvictForRoomLocked): ProveCopyRange checks !c.copy,
+// so existing GeometryObject answers remain structurally valid and only g_mesh_gen needs bumping.
+void ClearWholeLastCopiesDropped() {
+  for (WholeLastStream &l : g_whole_last_stream)
+    l.c = nullptr;
+  g_whole_last_index = nullptr;
+  ++g_mesh_gen;
+}
 
 // kameo-nx (2026-11-04, console rc16 run, 3 fps in the big level): range copies reach the cache's limit first, because a
 // buffer written by the load can't have a whole copy yet, and a range copy needs only kStableFlushes kicks, which a split
@@ -12514,12 +12522,27 @@ uint64_t GeometryHash(GeometrySlot<kWords> *table, u32 slots, const u32 *key, ui
   __builtin_prefetch(&table[h & (slots - 1)]);
   return h;
 }
+// Lock-free 2-hit sighting filter prevents one-shot dynamic ring-buffer offsets from saturating
+// g_geometry_objects[kGeometryObjects]; static buffers require kWholeStableFlushes kicks anyway.
+constexpr u32 kGeoSightingSlots = 65536;
+std::atomic<u32> g_stream_geo_sightings[kGeoSightingSlots];
+std::atomic<u32> g_index_geo_sightings[kGeoSightingSlots];
+
 template <u32 kWords>
-GeometryObject *FindGeometryObject(GeometrySlot<kWords> *table, u32 slots, const u32 *key, uint64_t h) {
+GeometryObject *FindGeometryObject(GeometrySlot<kWords> *table, u32 slots, std::atomic<u32> *sightings,
+                                   const u32 *key, uint64_t h) {
   for (u32 probe = 0; probe < 16; ++probe) {
     GeometrySlot<kWords> &slot = table[(h + probe) & (slots - 1)];
     u32 id = slot.id.load(std::memory_order_acquire);
     if (id == 0) {
+      if (sightings) {
+        const u32 tag = uint32_t(h >> 32) | 1u;
+        std::atomic<u32> &seen = sightings[h & (kGeoSightingSlots - 1)];
+        if (seen.load(std::memory_order_relaxed) != tag) {
+          seen.store(tag, std::memory_order_relaxed);
+          return nullptr;
+        }
+      }
       if (slot.id.compare_exchange_strong(id, kSlotBusy, std::memory_order_acquire, std::memory_order_acquire)) {
         const u32 n = g_geometry_objects_made.fetch_add(1, std::memory_order_relaxed);
         if (n >= kGeometryObjects) {
@@ -12546,13 +12569,13 @@ uint64_t StreamObjectHash(const u32 key[6]) {
   return GeometryHash<6>(g_stream_slots, kStreamObjectSlots, key, 0x9E3779B97F4A7C15ull);
 }
 GeometryObject *FindStreamObjectAt(uint64_t hash, const u32 key[6]) {
-  return FindGeometryObject<6>(g_stream_slots, kStreamObjectSlots, key, hash);
+  return FindGeometryObject<6>(g_stream_slots, kStreamObjectSlots, g_stream_geo_sightings, key, hash);
 }
 uint64_t IndexObjectHash(const u32 key[3]) {
   return GeometryHash<3>(g_index_slots, kIndexObjectSlots, key, 0xC2B2AE3D27D4EB4Full);
 }
 GeometryObject *FindIndexObjectAt(uint64_t hash, const u32 key[3]) {
-  return FindGeometryObject<3>(g_index_slots, kIndexObjectSlots, key, hash);
+  return FindGeometryObject<3>(g_index_slots, kIndexObjectSlots, g_index_geo_sightings, key, hash);
 }
 GeometryObject *FindStreamObject(const u32 key[6]) { return FindStreamObjectAt(StreamObjectHash(key), key); }
 GeometryObject *FindIndexObject(const u32 key[3]) { return FindIndexObjectAt(IndexObjectHash(key), key); }
@@ -20926,7 +20949,7 @@ void EvictForRoomLocked() {
     ++g_evict_copies;
   }
   if (whole_gone)
-    ClearWholeLast();
+    ClearWholeLastCopiesDropped();
 }
 
 // sasrt-nx (2026-12-02, sasrt_diag_whole_census): every 10 s, on the render thread (the caches are its own).

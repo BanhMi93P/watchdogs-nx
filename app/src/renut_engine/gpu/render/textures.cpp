@@ -2409,7 +2409,7 @@ constexpr uint64_t kColdFrames = 120;
 // banjo-nx (2026-10-22): with less than half the reserve left the check comes every second of wall time whatever the
 // frame rate (the town's load ran at 0.5-4 fps on the console: 32 frames were 8-60 s, and the heap ran out first), and
 // a texture is cold after kColdFramesUrgent frames (still more than the 2 frames in flight).
-constexpr uint64_t kColdFramesUrgent = 8;
+constexpr uint64_t kColdFramesUrgent = 30;
 bool g_memory_pressure = false;  // the last check found less than the reserve left
 
 // Port 506 (dmc_devil-nx v1.0.1, 546fed5; dmc_upload_ring_reclaim): 'force', from ReclaimUploadMemoryLocked when an

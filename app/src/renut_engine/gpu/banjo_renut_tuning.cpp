@@ -2376,9 +2376,9 @@ uint32_t MemoryLowMarkMb() {
 uint64_t StreamCacheMaxBytes(uint64_t renut_max) {
   uint64_t cap = REXCVAR_GET(banjo_renut_memory_policy) ? uint64_t(REXCVAR_GET(banjo_renut_stream_cache_mb)) << 20 : renut_max;
   if (MemoryCritical())  // sasrt-nx (2026-11-09, sasrt_memory_governor; port 58)
-    cap = std::min<uint64_t>(cap, uint64_t(48) << 20);
+    cap = std::min<uint64_t>(cap, uint64_t(64) << 20);
   else if (MemoryLow())
-    cap = std::min<uint64_t>(cap, uint64_t(96) << 20);
+    cap = std::min<uint64_t>(cap, uint64_t(112) << 20);
   return cap;
 }
 

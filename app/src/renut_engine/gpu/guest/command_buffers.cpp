@@ -3863,9 +3863,9 @@ void BeginRecording(u32 device_va, u32 command_buffer_va) {
   });
   // A queued run may still hold the old recording.
   auto &slot = g_buffers[command_buffer_va];
-  BumpRecordGeneration(command_buffer_va);  // banjo-nx: NewOp's per-thread lookups (blur-nx: and its buffer's own)
   if (!slot || slot.use_count() > 1) {
     slot = NewBuffer();
+    BumpRecordGeneration(command_buffer_va);  // only bump when replacing the HostCommandBuffer* pointer
   } else {
     ResetForRecording(slot->ops, kMaxKeptArena / 2);  // banjo-nx (2026-10-28)
     ResetForRecording(slot->arena, kMaxKeptArena);
@@ -3885,6 +3885,16 @@ void BeginRecording(u32 device_va, u32 command_buffer_va) {
     set.vs = u64(device->m_Pending[0]);
     set.ps = u64(device->m_Pending[1]);
     std::memcpy(set.begin_image, device, sizeof(set.begin_image));
+  }
+  if (banjo::renut_gpu::CpuMemosOn()) {
+    const u32 touch_slot = native::TouchSlotOf(device_va);
+    RecordCache &cache = touch_slot - 1 < native::kTouchSlots - 1 ? g_record_cache_slots[touch_slot].c : t_record_cache;
+    cache.device_va = device_va;
+    cache.command_buffer = command_buffer_va;
+    cache.generation = g_record_generation.load(std::memory_order_relaxed);
+    cache.cb_generation = CbGeneration(command_buffer_va).load(std::memory_order_relaxed);
+    cache.buffer = slot.get();
+    cache.set = &set;
   }
 }
 

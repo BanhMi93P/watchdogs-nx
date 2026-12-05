@@ -1799,6 +1799,19 @@ static void ClearPsFetchSpecFieldsKeepAlpha(PipelineKey &partial) {
   partial.sasrt_words[35] &= 0x00001FF3u;
 }
 
+static void ClearPsToCoreSpec(PipelineKey &partial) {
+  // Core PS specialization tier: keep output_trim (901), alpha_func (903), early-Z (909), sRGB (924),
+  // and clamp bits while dropping fetch/bool/round/wave9 specializations so uncached shaders still hit
+  // cached Early-Z + alpha-spec + output-trim variants instead of bare generic ubershaders.
+  std::memset(partial.bool_mask, 0, sizeof(partial.bool_mask));
+  std::memset(partial.bool_values, 0, sizeof(partial.bool_values));
+  partial.fetch_pad = 0;
+  partial.sasrt_words[1] = partial.sasrt_words[2] = partial.sasrt_words[3] = 0;
+  for (uint32_t i = 12; i < 36; ++i)
+    partial.sasrt_words[i] = 0;
+  partial.sasrt_words[7] &= (0xFCu | AsuraGenericKeptWord7());
+}
+
 static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const PipelineInputs &inputs, uint8_t &kind,
                                               uint64_t &memo_epoch) {
   const uint64_t hash = HashKey(key);
@@ -1898,6 +1911,14 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
         ClearPsFetchSpecFieldsKeepAlpha(mid);
         if (std::memcmp(&mid, &key, sizeof(key)) != 0 && PipelineVariantsCached(mid, inputs))
           pipeline = GetPipelineLocked(mid, inputs);
+      }
+      if (!pipeline && !ps_cached) {
+        PipelineKey core = key;
+        if (!vs_cached)
+          ClearVsSpecFields(core);
+        ClearPsToCoreSpec(core);
+        if (std::memcmp(&core, &key, sizeof(key)) != 0 && PipelineVariantsCached(core, inputs))
+          pipeline = GetPipelineLocked(core, inputs);
       }
       if (!pipeline && vs_cached && !ps_cached) {
         PipelineKey partial = key;
