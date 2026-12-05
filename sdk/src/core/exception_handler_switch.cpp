@@ -157,7 +157,11 @@ static_assert(REX_EXC_SLOTS == 8, "the assembly compares against 8 by hand");
  * the frame and the live registers to __nx_exceptiondump, and return from the kernel to
  * RexExceptionReturnEntry on the exception stack with x0 pointing to the dump.
  */
-__asm__(".text\n"
+// Place __libnx_exception_entry in .text.unlikely so it stays near .crt0 (_start+0x8c)
+// within the AArch64 +/-128 MB direct branch range even when .text exceeds 128 MB (LTO).
+// Otherwise GNU ld emits ____libnx_exception_entry_veneer, clobbering x16 (IP0) before
+// __libnx_exception_entry can save or resume the faulting thread's live x16.
+__asm__(".section .text.unlikely.rex_exception_entry,\"ax\",%progbits\n"
         ".balign 4\n"
         ".global __libnx_exception_entry\n"
         ".type __libnx_exception_entry, %function\n"
@@ -413,6 +417,7 @@ __asm__(".text\n"
         "    b    .\n"
         ".size __libnx_exception_entry, .-__libnx_exception_entry\n"
         "\n"
+        ".text\n"
         ".balign 4\n"
         ".type RexExceptionReturnEntry, %function\n"
         "RexExceptionReturnEntry:\n"
