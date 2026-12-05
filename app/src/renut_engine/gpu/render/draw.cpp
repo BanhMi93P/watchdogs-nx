@@ -5599,12 +5599,13 @@ struct alignas(64) GeometryAnswer {
   u32 proven = 0;  // banjo-nx (2026-10-28): g_flush_serial's low word when its copy was last proven through it
 };
 struct alignas(64) GeometryObject {
+  static constexpr u32 kGeometryAnswers = 4;
   u32 key[6] = {};
   u8 next = 0;  // the answer slot a new answer takes (streams)
   bool is32 = false;
-  GeometryAnswer answer[2];  // lines 1 and 2
+  GeometryAnswer answer[kGeometryAnswers];  // lines 1..4
 };
-static_assert(sizeof(GeometryAnswer) == 64 && sizeof(GeometryObject) == 192);
+static_assert(sizeof(GeometryAnswer) == 64 && sizeof(GeometryObject) == 320);
 namespace {
 // banjo-nx (2026-10-28, the heap): 32,768 (65,536): the d4 console run made 1,648 in twelve minutes of title and city,
 // and static tables come out of the heap a loader gives the NRO; the geometry objects below took the room.
@@ -5626,7 +5627,7 @@ static_assert(sizeof(TextureSlot) == 32);
 TextureSlot g_texture_slots[kTextureObjectSlots];
 // banjo-nx (2026-10-27, geometry objects): 12 MB of objects; the recording threads' tables (streams, index buffers).
 // Raised for Watch Dogs recording threads to prevent pool saturation (131k stream / 64k index slots).
-constexpr u32 kGeometryObjects = 196608, kStreamObjectSlots = 262144, kIndexObjectSlots = 131072;
+constexpr u32 kGeometryObjects = 131072, kStreamObjectSlots = 262144, kIndexObjectSlots = 131072;
 GeometryObject g_geometry_objects[kGeometryObjects];
 std::atomic<u32> g_geometry_objects_made{0};
 template <u32 kWords>
@@ -8770,7 +8771,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
         continue;
       // The slot answering for this shader, layout and strides (an older answer for them), else the next one.
       u32 slot = o->next;
-      for (u32 k = 0; k < 2; ++k) {
+      for (u32 k = 0; k < GeometryObject::kGeometryAnswers; ++k) {
         const GeometryAnswer &old = o->answer[k];
         if (old.vs == &vs && old.layout_hash == layout_hash && old.strides == shader_strides) {
           slot = k;
@@ -8778,7 +8779,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
         }
       }
       if (slot == o->next)
-        o->next ^= 1;
+        o->next = u8((o->next + 1u) & (GeometryObject::kGeometryAnswers - 1u));
       GeometryAnswer &a = o->answer[slot];
       a.copy = copies[stream];
       a.entry_gen = g_geometry_gen;
@@ -12485,7 +12486,7 @@ void PrefetchGeometryCopies(const GeometryObject *o, bool index) {
   const uint64_t gen = g_geometry_gen;
   const void *done = nullptr;
   bool cards = false;
-  for (u32 k = 0; k < (index ? 1u : 2u); ++k) {
+  for (u32 k = 0; k < (index ? 1u : GeometryObject::kGeometryAnswers); ++k) {
     const GeometryAnswer &a = o->answer[k];
     if (a.entry_gen != gen || !a.copy || a.copy == done)
       continue;  // (none, or the other answer's copy: fetched already)
@@ -13839,6 +13840,7 @@ uint64_t RenderStateIdLocked(const u32 rs[20], const Targets &t) {
   return e.id;
 }
 FastState g_fast;
+u32 g_skipped_chain_fields = 0;
 
 // banjo-nx (2026-10-28, host packets, banjo_renut_host_packets; the user's mandate): a replayed draw's derived state kept
 // by its packet key (ChainHint::packet_key: the device words these answers read, guest/command_buffers.cpp
@@ -13943,15 +13945,35 @@ static_assert(offsetof(FastPipeline, hot) == 64, "FastPipeline: line 0 the check
 // from one frame to the next, and they are more than 512.
 // banjo-nx (2026-10-28, per-draw night): 4,096 (1,024 kept evicting a city frame's ~3,200 pipelines: 7.5 % of the fast
 // draws made their key again in d4; 1.3 MB, kept at that for the heap's sake).
-constexpr u32 kFastPipelines = 16384;
+constexpr u32 kFastPipelines = 32768;
 FastPipeline g_fast_pipelines[kFastPipelines];
+inline uint64_t FastPipelineSpecHash(u32 plain_fetches, u32 clip_bit, const u32 sasrt_words[36],
+                                     const u32 fetch_types[4], u32 fetch_kind) {
+  uint64_t h = (uint64_t(plain_fetches) | (uint64_t(clip_bit) << 32)) * 0x9E3779B97F4A7C15ull;
+  for (int i = 0; i < 18; ++i) {
+    uint64_t w;
+    std::memcpy(&w, sasrt_words + i * 2, sizeof(w));
+    h ^= w * 0xFF51AFD7ED558CCDull;
+    h = std::rotl(h, 23);
+  }
+  uint64_t ft0, ft1;
+  std::memcpy(&ft0, fetch_types, sizeof(ft0));
+  std::memcpy(&ft1, fetch_types + 2, sizeof(ft1));
+  h ^= (ft0 ^ (ft1 * 0xC4CEB9FE1A85EC53ull) ^ (uint64_t(fetch_kind) << 40));
+  return h;
+}
 inline u32 FastPipelineIndex(uint64_t rs_epoch, const ShaderCacheEntry *vs, const ShaderCacheEntry *ps,
-                             uint64_t layout_hash, u32 misc) {
+                             uint64_t layout_hash, u32 misc, uint64_t spec_hash = 0ull) {
   uint64_t h = rs_epoch * 0x9E3779B97F4A7C15ull;
   h ^= (uint64_t(reinterpret_cast<uintptr_t>(vs)) >> 4) * 0xFF51AFD7ED558CCDull;
   h ^= (uint64_t(reinterpret_cast<uintptr_t>(ps)) >> 4) * 0xC4CEB9FE1A85EC53ull;
-  h ^= layout_hash + misc;
-  return u32(h ^ (h >> 29)) & (kFastPipelines - 1);
+  h ^= (layout_hash + (uint64_t(misc) << 32)) * 0x9E3779B97F4A7C15ull;
+  h ^= spec_hash * 0xBF58476D1CE4E5B9ull;
+  h ^= h >> 30;
+  h *= 0xBF58476D1CE4E5B9ull;
+  h ^= h >> 27;
+  h *= 0x94D049BB133111EBull;
+  return u32(h ^ (h >> 31)) & (kFastPipelines - 1);
 }
 // banjo-nx (2026-10-27, banjo_renut_diag_draw_kinds): the last draw's kind, fields and path, set by FastDrawLocked and
 // StoreFastStateLocked for NoteDrawKind.
@@ -14114,6 +14136,7 @@ void ForgetBoundGraphicsStateLocked() {
 void InvalidateFastDrawLocked() {
   ForgetSpecKeepLocked();
   g_fast.valid = false;
+  g_skipped_chain_fields = 0;
   ++g_fast_pipeline_generation;
   ++g_packet_epoch;  // banjo-nx (2026-10-28, host packets)
   for (LastStreamSource &l : g_last_stream_sources)  // banjo-nx (2026-10-27): they name the shader record
@@ -14126,8 +14149,10 @@ void InvalidateFastDrawLocked() {
 // the full path and made their pipeline keys again.
 void InvalidateFastDrawForRecordLocked(const void *record) {
   ForgetSpecKeepLocked();  // banjo-nx (2026-11-21): the kept spec answers read the vertex shader record's summary
-  if (g_fast.vs == record || g_fast.ps == record || g_fast.declaration == record)
+  if (g_fast.vs == record || g_fast.ps == record || g_fast.declaration == record) {
     g_fast.valid = false;
+    g_skipped_chain_fields = 0;
+  }
   for (LastStreamSource &l : g_last_stream_sources)
     l.valid = false;
   ++g_fast_record_drops;
@@ -14433,7 +14458,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const bool point = call.primitive == kPointList;
   if (call.tessellation || (point && !PointFastDrawOn()))
     return FastMiss(kFastCall);
-  const u32 fields = chain.fields | FastForceFields();  // culdcept-nx: banjo_renut_diag_fast_force
+  const u32 fields = chain.fields | g_skipped_chain_fields | FastForceFields();  // culdcept-nx: banjo_renut_diag_fast_force
+  g_skipped_chain_fields = 0;
   // banjo-nx (2026-10-28, per-draw night): the predication is one of the viewport's inputs below (the viewport is all
   // that reads it); A/B 61's off half sends the draw the full way as before.
   if ((fields & kFieldPredication) && ab == 61)
@@ -15369,7 +15395,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     // words set after it) in this generation and prebuild epoch (or not provisional); a miss fills the way with this
     // draw's inputs from an earlier epoch, else an empty one, else the one used longer ago. The race had 7,652
     // conflicts a 10 s (27 a frame), each a MakeKey and GetPipelineLocked.
-    const u32 fp_index = FastPipelineIndex(f.rs_epoch, vs->entry, ps_entry, declaration->layout_hash, misc);
+    const uint64_t fp_spec = FastPipelineSpecHash(plain_fetches, clip_bit, spec_words.w, fetch_spec.types,
+                                                  fetch_spec.kind);
+    const u32 fp_index = FastPipelineIndex(f.rs_epoch, vs->entry, ps_entry, declaration->layout_hash, misc, fp_spec);
     const auto same_inputs = [&](const FastPipeline &e) {
       return e.pipeline && e.rs_epoch == f.rs_epoch && e.vs == vs->entry && e.ps == ps_entry &&
              e.layout_hash == declaration->layout_hash && e.misc == misc &&
@@ -15386,15 +15414,30 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     FastPipeline *cp = &g_fast_pipelines[fp_index];
     bool hit = answers(*cp);
     if (!hit && ::renut::gpu::host_batch::On(::renut::gpu::host_batch::kPipelineTwoWay)) {
-      FastPipeline &other = g_fast_pipelines[fp_index ^ 1u];
-      if (answers(other)) {
-        cp = &other;
-        hit = true;
-      } else if (!same_inputs(*cp) &&
-                 (same_inputs(other) || !other.pipeline ||
-                  (cp->pipeline && uint8_t(g_fast_pipeline_stamp - other.stamp) > uint8_t(g_fast_pipeline_stamp - cp->stamp)))) {
-        cp = &other;
+      const u32 set_base = fp_index & ~3u;
+      FastPipeline *same_cand = nullptr;
+      FastPipeline *empty_cand = nullptr;
+      FastPipeline *lru_cand = cp;
+      uint8_t lru_age = 0;
+      for (u32 w = 0; w < 4u; ++w) {
+        FastPipeline &e = g_fast_pipelines[set_base + w];
+        if (answers(e)) {
+          cp = &e;
+          hit = true;
+          break;
+        }
+        if (!same_cand && same_inputs(e))
+          same_cand = &e;
+        if (!empty_cand && !e.pipeline)
+          empty_cand = &e;
+        const uint8_t age = uint8_t(g_fast_pipeline_stamp - e.stamp);
+        if (age >= lru_age) {
+          lru_age = age;
+          lru_cand = &e;
+        }
       }
+      if (!hit)
+        cp = same_cand ? same_cand : (empty_cand ? empty_cand : lru_cand);
     }
     FastPipeline &c = *cp;
     c.stamp = ++g_fast_pipeline_stamp;
@@ -15771,6 +15814,7 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
   g_last_draw_kind = DrawKindOf(targets, depth_only ? nullptr : device_ps);  // banjo-nx (2026-10-27): the census's
   g_last_draw_fields = g_chain_hint.fields;
   g_last_draw_fast = false;
+  g_skipped_chain_fields = 0;
   f.valid = usable;
   if (!usable)
     return;
@@ -16284,6 +16328,84 @@ extern bool g_occlusion_query_open;  // port 395 (Gears-NX): d3d/hooks/state.cpp
     const ShaderRecord *ps = FindShaderLocked(ps_va, RecordKind::PixelShader);
     if (!ps || exports(ps))
       return false;
+  }
+  return true;
+}
+
+REXCVAR_DEFINE_BOOL(watchdogs_shadow_cull_alpha, false, "Banjo/Enhancements",
+                    "Skip alpha-tested cutout draws (foliage/fences) in 720x720 depth-only shadow passes")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(watchdogs_shadow_cull_max_verts, 0, "Banjo/Enhancements",
+                     "Skip small props (count <= N) in 720x720 depth-only shadow passes (0: off)")
+    .range(0, 4096)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(watchdogs_cubemap_cull_max_verts, 0, "Banjo/Enhancements",
+                     "Skip small props (count <= N) in 256x256 RGB reflection cubemap passes (0: off)")
+    .range(0, 4096)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+[[gnu::noinline]] bool WatchdogsCullPassDrawLocked(const u8 *device_state, const DrawCall &call) {
+  struct Cfg {
+    bool cull_alpha;
+    int shadow_max, cube_max;
+  };
+  static const Cfg cfg = {
+      REXCVAR_GET(watchdogs_shadow_cull_alpha),
+      REXCVAR_GET(watchdogs_shadow_cull_max_verts),
+      REXCVAR_GET(watchdogs_cubemap_cull_max_verts),
+  };
+  if ((!cfg.cull_alpha && cfg.shadow_max <= 0 && cfg.cube_max <= 0) || call.tessellation ||
+      call.primitive == kRectangleList || call.count == 0 || native::g_occlusion_query_open)
+    return false;
+  const GuestDevice device(device_state);
+  if (!device.valid())
+    return false;
+  const d3d::Device &dev = device.dev();
+  const u32 br = u32(dev.m_WindowPacket.WindowScissorBR);
+  const u32 sw = br & 0xFFFFu;
+  const u32 sh = (br >> 16) & 0xFFFFu;
+  int kind = 0;  // 1=shadow alpha, 2=shadow small, 3=cubemap small
+  if (sw == 720u && sh == 720u) {
+    if ((u32(dev.m_ValuesPacket.ColorMask) & 0xFFFFu) == 0u &&
+        device.U32(d3d::kDeviceOffsetRenderTargets) == 0u &&
+        device.U32(d3d::kDeviceOffsetDepthStencil) != 0u) {
+      const u32 ps_va = device.U32(d3d::kDeviceOffsetPixelShader);
+      if (cfg.cull_alpha && ps_va != 0u)
+        kind = 1;
+      else if (cfg.shadow_max > 0 && call.count <= u32(cfg.shadow_max))
+        kind = 2;
+    }
+  } else if (sw == 256u && sh == 256u && cfg.cube_max > 0 && call.count <= u32(cfg.cube_max)) {
+    if ((u32(dev.m_ValuesPacket.ColorMask) & 0xFFFFu) == 0x7u &&
+        device.U32(d3d::kDeviceOffsetRenderTargets) != 0u &&
+        device.U32(d3d::kDeviceOffsetDepthStencil) != 0u)
+      kind = 3;
+  }
+  if (kind == 0)
+    return false;
+  const ShaderRecord *vs = FindShaderLocked(device.U32(d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
+  if (!vs || !vs->entry || vs->entry->memExportConstants[0])
+    return false;
+  if (g_fast.valid) {
+    if (g_chain_hint.seq && g_chain_hint.seq == g_fast.seq + 1) {
+      g_skipped_chain_fields |= g_chain_hint.fields;
+      g_fast.seq = g_chain_hint.seq;
+    } else {
+      g_fast.valid = false;
+      g_skipped_chain_fields = 0;
+    }
+  }
+  static uint64_t counts[3] = {};
+  ++counts[kind - 1];
+  static auto last_log = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last_log >= std::chrono::seconds(10)) {
+    last_log = now;
+    if (counts[0] | counts[1] | counts[2]) {
+      RGPU_INFO("[renut] pass cull (10s): {} shadow alpha, {} shadow small, {} cubemap small skipped",
+                counts[0], counts[1], counts[2]);
+      counts[0] = counts[1] = counts[2] = 0;
+    }
   }
   return true;
 }
@@ -18173,6 +18295,8 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
       return true;
     }
   }
+  if (!S4CaptureActive() && WatchdogsCullPassDrawLocked(device_state, call))
+    return true;
   static const size_t split_chunks = [] {
     const int mb = banjo::renut_gpu::SplitFrameMb();
     return mb > 0 && IsDeko3D() ? std::max<size_t>(size_t(mb) / 16, 1) : ~size_t(0);

@@ -38,7 +38,8 @@ if ($Reconfigure -or -not (Test-Path -LiteralPath (Join-Path $bdir 'CMakeCache.t
         -DKATAMARI_RENUT_HOOKS=OFF `
         -DBANJO_RENUT_RELEASE_SHADERS=ON `
         -DKATAMARI_BUILTIN_CONFIG=ON `
-        -DBANJO_SWITCH_LTO=OFF `
+        -DBANJO_SWITCH_LTO=ON `
+        -DBANJO_SWITCH_LTO_JOBS=4 `
         -DBANJO_SWITCH_RENUT_DEBUG_INFO=ON `
         "-DPYTHON_EXECUTABLE=$pyFwd" `
         "-DPython3_EXECUTABLE=$pyFwd"
