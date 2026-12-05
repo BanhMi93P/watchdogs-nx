@@ -12813,11 +12813,12 @@ static bool GuestBytesReadable(const u8 *p, size_t len) {
     uint32_t lo = 0, hi = 0;
     uint64_t generation = 0;
   };
-  static ReadableMemo memo[64];
+  static constexpr uint32_t kReadableMemoSlots = 4096;
+  static ReadableMemo memo[kReadableMemoSlots];
   const uint32_t lo = uint32_t(address), hi = uint32_t(address + len - 1);
   const bool memo_on = sasrt::gpu_round::On(sasrt::gpu_round::kRt2ReadableMemo);
   const uint64_t generation = rex::memory::g_page_access_generation.load(std::memory_order_acquire);
-  ReadableMemo &m = memo[(lo >> 16) & 63u];
+  ReadableMemo &m = memo[((lo >> 16) ^ (lo >> 28)) & (kReadableMemoSlots - 1u)];
   if (memo_on && m.heap == heap && m.generation == generation && m.lo <= lo && hi <= m.hi) {
     sasrt::gpu_round::Count(sasrt::gpu_round::kRt2ReadableMemo);
     return true;
@@ -23736,6 +23737,40 @@ bool DrawResolveLayerCopyLocked(HostSurface *surface, HostTexture *dest, uint32_
   return true;
 }
 
+// watchdogs-nx: colour resolve into a 2D mip level (>0), cube face (including mip chains), or stacked 2D layer
+// drawn on the 3D engine (ResolveSubresourceFramebufferLocked + DrawCopyFromSlotLocked) instead of the copy engine
+// (which emits 2x DkBarrier_Full full GPU stalls per copy). Bit-for-bit identical for ResolveCopyFormatExact.
+uint64_t g_watchdogs_subresource_draws = 0;
+bool DrawResolveSubresourceCopyLocked(HostSurface *surface, HostTexture *dest, uint32_t dest_level, uint32_t slice,
+                                      const plume::RenderRect &rect, uint32_t host_x, uint32_t host_y,
+                                      uint32_t dest_mip_w, uint32_t dest_mip_h) {
+  auto &s = State();
+  if (!s.resolve_copy_ps || surface->samples != plume::RenderSampleCount::COUNT_1 || !dest->texture ||
+      !dest->render_target || dest->host_format != surface->format || dest->extra_levels != 0 ||
+      (dest->dimension != TextureDimension::Tex2D && dest->dimension != TextureDimension::Cube) ||
+      dest_level >= dest->mip_levels || slice >= dest->depth || !ResolveCopyFormatExact(surface->format))
+    return false;
+  if (rect.right <= rect.left || rect.bottom <= rect.top)
+    return true;
+  plume::RenderFramebuffer *sub_fb = ResolveSubresourceFramebufferLocked(dest, dest_level, slice);
+  if (!sub_fb)
+    return false;
+  const uint32_t source_slot = SurfaceSampleSlotLocked(surface);
+  if (source_slot == kInvalidDescriptor)
+    return false;
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
+  if (!DrawCopyFromSlotLocked(source_slot, dest, rect, host_x, host_y, 1.0f, nullptr, sub_fb, dest_mip_w, dest_mip_h))
+    return false;
+  ++g_watchdogs_subresource_draws;
+  static uint32_t logged = 0;
+  if (LogLimited(logged, 4))
+    RGPU_INFO("[renut] subresource colour resolve {:08X} ({}x{}) -> {:08X} level {} slice {} ({}x{}) drawn "
+              "({} so far)",
+              surface->guest_va, surface->width, surface->height, dest->guest_va, dest_level, slice, dest_mip_w,
+              dest_mip_h, g_watchdogs_subresource_draws);
+  return true;
+}
+
 // halo3-nx (2026-11-03): a resolve about to read 'surface', when another format's target over the same EDRAM view was drawn to
 // after it. On the console both are the same memory; here each host format has its own target (surfaces.cpp, TargetKey). Halo
 // 3's last pass draws to a 2_10_10_10_FLOAT view and resolves through a 2_10_10_10 one, which was the black frame: the resolve
@@ -25649,6 +25684,10 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
         } else if (IsDeko3D() && banjo::renut_gpu::DrawResolvesOn() && z == 0 && dest_level == 0 && exp_bias == 0 &&
                    DrawResolveLayerCopyLocked(surface, dest, slice, rect, host_x, host_y)) {
           // pgr3-nx (2026-12-02, pgr3_resolve_layer_draw): a cube face, drawn into the face.
+        } else if (IsDeko3D() && banjo::renut_gpu::DrawResolvesOn() && z == 0 && exp_bias == 0 &&
+                   DrawResolveSubresourceCopyLocked(surface, dest, dest_level, slice, copy_rect, copy_x, copy_y,
+                                                    dest_mip_w, dest_mip_h)) {
+          // watchdogs-nx: 2D mip / cube face with mips / stacked 2D layer colour resolve drawn on 3D engine (deko3d).
         } else {
           if (S4CaptureActive()) [[unlikely]]  // S4ep2-XBLA-nx: the frame captures
             S4CaptureNote(fmt::format("path: plain copy, rect {} {} {} {} to {},{}", rect.left, rect.top, rect.right,
