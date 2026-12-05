@@ -1578,6 +1578,8 @@ void WatchDogsCreateDevice(PPCContext &ctx, uint8_t *base) {
     native::RewindRing(d);
     bytes[kDeviceOffsetFlags2] &= u8(~kDeviceFlagImmediateFences);
     Video::SetGuestDevice(device_va);
+  } else {
+    native::TrackDeviceTouches(device_va);
   }
   RGPU_INFO("Guest D3D device (type {}) created at {:#010x}", device_type, device_va);
   ctx.r3.u64 = 0;  // S_OK

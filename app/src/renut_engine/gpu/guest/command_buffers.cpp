@@ -2422,7 +2422,8 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
     auto &slot = g_buffers[command_buffer];
     if (!slot) {
       slot = NewBuffer();
-      BumpRecordGeneration(command_buffer);
+      // Inserting a new entry in g_buffers never invalidates cached HostCommandBuffer* pointers of other threads.
+      CbGeneration(command_buffer).fetch_add(1, std::memory_order_acq_rel);
     }
     found = slot.get();
     found_set = &g_recording_devices[device_va];
@@ -2492,7 +2493,9 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   uint64_t marked = kAllChunks;
   const bool tracked = config.tags && native::TakeTouches(device_va, &marked);
   const uint64_t setter_marked = marked;  // banjo-nx (2026-10-26): before the inline writes' tags (the census)
-  marked |= tag_chunks;
+  // XDK 21256 inline SetSamplerState / SetPredication paths can write m_MaxAnisotropy (+0x2A70)
+  // and TilePredication/RunPredication (+0x2B34) without dirty tags; always check both chunks.
+  marked |= tag_chunks | native::TouchBits(0x2A70, 26) | native::TouchBits(0x2B34, 8);
   const bool from_marks = tracked && set.primed && fast_chunks && !g_tags_failed.load(std::memory_order_relaxed) &&
                           banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 21;
   set.primed = tracked;
