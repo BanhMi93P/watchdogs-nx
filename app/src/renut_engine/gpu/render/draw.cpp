@@ -1255,7 +1255,7 @@ struct FetchCopy {
   uint64_t checked_serial = 0;
   const u8 *host = nullptr;
 };
-constexpr u32 kFetchCopyBits = 10;  // banjo-nx (2026-10-23): 1,024 (256 before: the city's skinned draws conflicted)
+constexpr u32 kFetchCopyBits = 12;
 FetchCopy g_fetch_copies[1u << kFetchCopyBits];
 uint64_t g_fetch_copy_generation = 1;
 
@@ -1264,7 +1264,7 @@ FetchCopy &FetchCopyFor(const u8 *src, u32 size) {
   return g_fetch_copies[(key * 0x9E3779B97F4A7C15ull) >> (64 - kFetchCopyBits)];
 }
 
-constexpr u32 kFetchChunkSpans = 128;
+constexpr u32 kFetchChunkSpans = 512;
 FetchCopy g_fetch_chunk_spans[kFetchChunkSpans];
 u32 g_fetch_chunk_span_head = 0;
 
@@ -7569,7 +7569,7 @@ struct FetchPoolEntry {
   uint64_t last_used = 0;  // g_stream_cache_frame
   int32_t live_index = -1;
 };
-constexpr u32 kFetchPoolBits = 12;
+constexpr u32 kFetchPoolBits = 14;
 FetchPoolEntry g_fetch_pool[1u << kFetchPoolBits];
 std::vector<FetchPoolEntry *> g_fetch_pool_live;
 uint64_t g_fetch_pool_draws = 0, g_fetch_pool_bytes_used = 0, g_fetch_pool_made = 0, g_fetch_pool_dropped = 0;
@@ -7587,9 +7587,20 @@ bool FetchContainmentOn() {
   return on;
 }
 
-FetchPoolEntry &FetchPoolFor(const u8 *src, u32 size) {
+inline u32 FetchPoolSetIndex(const u8 *src, u32 size) {
   const uint64_t key = uint64_t(reinterpret_cast<uintptr_t>(src)) ^ (uint64_t(size) << 40);
-  return g_fetch_pool[(key * 0x9E3779B97F4A7C15ull) >> (64 - kFetchPoolBits)];
+  return u32((key * 0x9E3779B97F4A7C15ull) >> (64 - kFetchPoolBits)) & ~1u;
+}
+
+inline FetchPoolEntry *FetchPoolLookup(const u8 *src, u32 size) {
+  const u32 idx = FetchPoolSetIndex(src, size);
+  FetchPoolEntry &w0 = g_fetch_pool[idx];
+  if (w0.src == src && w0.size == size)
+    return &w0;
+  FetchPoolEntry &w1 = g_fetch_pool[idx + 1];
+  if (w1.src == src && w1.size == size)
+    return &w1;
+  return nullptr;
 }
 
 void DropFetchCopy(FetchPoolEntry &e) {
@@ -7614,13 +7625,34 @@ void DropFetchCopy(FetchPoolEntry &e) {
 
 // The kept copy of [src, src + size) for this interval: proven (ProveStreamCopy's rule) or made now; null for none.
 const FetchPoolEntry *FetchPoolCopy(const u8 *src, u32 size) {
-  FetchPoolEntry &e = FetchPoolFor(src, size);
-  if (e.src != src || e.size != size) {
-    DropFetchCopy(e);
-    e = {};
-    e.src = src;
-    e.size = size;
+  const u32 idx = FetchPoolSetIndex(src, size);
+  FetchPoolEntry *ep = nullptr;
+  FetchPoolEntry &w0 = g_fetch_pool[idx];
+  FetchPoolEntry &w1 = g_fetch_pool[idx + 1];
+  if (w0.src == src && w0.size == size) {
+    ep = &w0;
+  } else if (w1.src == src && w1.size == size) {
+    ep = &w1;
+  } else {
+    // Prefer an empty/uncached way; never evict a live copy already used in the current frame.
+    if (!w0.copy && !w1.copy) {
+      ep = (w0.last_used <= w1.last_used) ? &w0 : &w1;
+    } else if (!w0.copy) {
+      ep = &w0;
+    } else if (!w1.copy) {
+      ep = &w1;
+    } else {
+      FetchPoolEntry *older = (w0.last_used <= w1.last_used) ? &w0 : &w1;
+      if (older->last_used == g_stream_cache_frame)
+        return nullptr;
+      DropFetchCopy(*older);
+      ep = older;
+    }
+    *ep = {};
+    ep->src = src;
+    ep->size = size;
   }
+  FetchPoolEntry &e = *ep;
   if (e.last_used != g_stream_cache_frame)  // banjo-nx (2026-10-28, render-thread round): only when it changes
     e.last_used = g_stream_cache_frame;
   if (e.copy) {
@@ -9279,7 +9311,7 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
     // banjo-nx (2026-10-28, cache-miss audit 2): the fetch cache's entry for it (FetchPoolCopy's first load was a miss
     // at most fetch draws) and the cards its proof reads, while the other copies are gathered.
     if (c.size && !(index == up_fetch_index && call.up_vertices)) {
-      const char *pe = reinterpret_cast<const char *>(&FetchPoolFor(c.src, c.size));
+      const char *pe = reinterpret_cast<const char *>(&g_fetch_pool[FetchPoolSetIndex(c.src, c.size)]);
       __builtin_prefetch(pe);
       __builtin_prefetch(pe + 64);  // (its cards no longer: trimmed after the d4 profile)
     }
@@ -9344,9 +9376,8 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
         }
       }
       if (!e) {
-        FetchPoolEntry &exact = FetchPoolFor(c.src, c.size);
-        if (exact.copy && exact.src == c.src && exact.size == c.size)
-          e = ProveFetchPoolEntry(exact);
+        if (FetchPoolEntry *exact = FetchPoolLookup(c.src, c.size); exact && exact->copy)
+          e = ProveFetchPoolEntry(*exact);
       }
       if (!e && contain && !g_fetch_pool_live.empty())
         e = FindContainingFetchPool(c.src, c.size, chunk, sub_offset);
