@@ -98,6 +98,10 @@ REXCVAR_DEFINE_INT32(banjo_renut_dynamic_test_s, 0, "Nuts&Bolts/Graphics",
                      "(0: by the GPU's time)")
     .range(0, 600)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(watchdogs_renut_keep_720p_ui, false, "WatchDogs/GPU",
+                    "Keep 1280x720 surfaces at 1x native scale while 3D (1152x648) uses dynamic resolution, "
+                    "preserving razor-sharp 720p HUD and menus without an extra UI upscale pass")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(banjo_renut_anisotropy_cap, 0, "Nuts&Bolts/Graphics",
                      "NOT pixel-identical (2026-10-28, GPU block, the user's call): the most anisotropic filtering any "
                      "texture gets: 0 the game's own (as on the Xbox 360), 1 none, 2/4/8 at most that ratio. The "
@@ -213,6 +217,9 @@ RenderScale SurfaceRenderScale(const d3d::SurfaceDesc &desc, RenderScale resolut
     return resolution;  // multisampled: the scene's
   const u32 width = d3d::SurfaceWidth(desc.Size);
   const u32 height = d3d::SurfaceHeight(desc.Size);
+  static const bool keep_720p_ui = REXCVAR_GET(watchdogs_renut_keep_720p_ui);
+  if (keep_720p_ui && width == 1280u && height == 720u)
+    return {};
   if (IsShadowMap(desc, width, height))
     return g_latched.shadow_follows_resolution ? resolution : g_latched.shadow_scale;
   if (g_latched.full_ambient_occlusion && IsAmbientOcclusion(desc, width, height))

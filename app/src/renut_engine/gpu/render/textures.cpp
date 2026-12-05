@@ -239,6 +239,11 @@ std::vector<u32> g_unlocked;
 constexpr uint64_t kEvictCheckFrames = 120;
 constexpr uint64_t kEvictIdleFrames = 600;
 constexpr uint64_t kEvictIdleGpuFrames = 3600;
+REXCVAR_DEFINE_INT32(watchdogs_evict_gpu_cold_frames, 0, "WatchDogs/GPU",
+                     "Under memory pressure (EvictColdTexturesLocked, with banjo_renut_keep_gpu_written false), "
+                     "evict gpu-written resolve targets unused for this many frames (0: default 3600)")
+    .range(0, 100000)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 constexpr uint32_t kEvictPressureSlots = kTextureDescriptorCount * 3 / 4;
 constexpr double kEvictMemoryShare = 0.85;
 // sasrt-nx (2026-11-09 night; port 58): EvictIdleTexturesLocked. OFF by default: with it on (1800) every docked race of
@@ -2426,12 +2431,16 @@ void EvictColdTexturesLocked(uint64_t reserve, bool force = false) {
     }
   }
   const uint64_t cold_frames = urgent_pressure ? kColdFramesUrgent : kColdFrames;
+  static const int32_t wd_gpu_cold = REXCVAR_GET(watchdogs_evict_gpu_cold_frames);
+  const uint64_t gpu_cold_frames =
+      wd_gpu_cold > 0 ? (urgent_pressure ? std::min<uint64_t>(uint64_t(wd_gpu_cold), 120u) : uint64_t(wd_gpu_cold))
+                      : kEvictIdleGpuFrames;
   const bool keep_gpu_written = banjo::renut_gpu::KeepGpuWritten();
   std::vector<u32> cold;
   for (const auto &[va, t] : g_textures) {
     if (t && t->gpu_written && keep_gpu_written)
       continue;
-    const uint64_t limit = t && t->gpu_written ? kEvictIdleGpuFrames : cold_frames;
+    const uint64_t limit = t && t->gpu_written ? gpu_cold_frames : cold_frames;
     if (!t || g_frame - t->used_frame >= limit)
       cold.push_back(va);
   }
