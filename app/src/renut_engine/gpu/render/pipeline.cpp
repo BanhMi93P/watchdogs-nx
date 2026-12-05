@@ -2068,7 +2068,9 @@ void ReleaseIdlePrebuiltPipelines() {
   {
     const char *top = static_cast<const char *>(sbrk(0));
     const uint64_t room = (top && fake_heap_end > top) ? uint64_t(fake_heap_end - top) : 0;
-    if (room >= (uint64_t(256) << 20) && !low)  // port 58: the governor's figure counts the GPU region too
+    const uint64_t low_mark =
+        banjo::renut_gpu::TextureReserveBytes() ? banjo::renut_gpu::TextureReserveBytes() : (uint64_t(256) << 20);
+    if (room >= low_mark && !low)  // port 58: the governor's figure counts the GPU region too
       return;
   }
 #else

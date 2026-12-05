@@ -1218,6 +1218,7 @@ struct PendingStreamFill {
   u8 *host = nullptr;
   StreamKey key{};   // cacheable: the g_stream_cache entry
   bool cacheable = false;
+  bool dynamic_entry = false;
 };
 struct PendingCopy {
   const u8 *src = nullptr;
@@ -1317,6 +1318,7 @@ void RecordFetchChunkSpan(const FetchCopy &entry) {
 struct QueuedStream {
   StreamKey key{};
   UploadAllocation alloc;
+  u32 host_stride = 0;
   uint64_t generation = 0;
   uint64_t made_serial = 0;
   uint64_t ring_resets = 0;
@@ -1325,7 +1327,19 @@ struct QueuedStream {
 constexpr uint32_t kQueuedStreamSlots = 4096;  // a power of two
 constexpr uint32_t kQueuedProbe = 16;
 std::vector<QueuedStream> g_queued_streams(kQueuedStreamSlots);
+// 4-way per-(layout, stream, stride, endian) subrange reuse table: lets draws reading aligned slices of an
+// already-converted stream in the same frame reuse its upload ring allocation without reconverting.
+constexpr uint32_t kQueuedSubrangeSets = 256;
+constexpr uint32_t kQueuedSubrangeWays = 4;
+QueuedStream g_queued_subranges[kQueuedSubrangeSets * kQueuedSubrangeWays];
 uint64_t g_queued_generation = 1;
+
+inline uint32_t QueuedSubrangeSet(const StreamKey &key) {
+  uint64_t h = key.layout_hash ^ (uint64_t(key.stream) << 32) ^ (uint64_t(key.stride) << 16) ^ key.endian;
+  h ^= h >> 33;
+  h *= 0xFF51AFD7ED558CCDull;
+  return uint32_t((h >> 32) & (kQueuedSubrangeSets - 1));
+}
 
 bool KickReuseOn() {
   static const bool on = REXCVAR_GET(banjo_renut_kick_reuse);
@@ -1341,35 +1355,100 @@ bool QueuedStillHeld(QueuedStream &q);  // below PagesClean
 
 // The upload holding the key's converted vertices: queued since the last flush, or (kick reuse) converted by an earlier
 // flush of this frame and proven unchanged since; 'older' says which.
-const UploadAllocation *FindQueuedStream(const StreamKey &key, bool *older = nullptr) {
+bool FindQueuedStream(const StreamKey &key, u32 host_stride, UploadAllocation &out, bool *older = nullptr) {
   const size_t h = StreamKeyHash{}(key);
   for (uint32_t i = 0; i < kQueuedProbe; ++i) {
     QueuedStream &q = g_queued_streams[(h + i) & (kQueuedStreamSlots - 1)];
     if (!QueuedLive(q))
-      return nullptr;
+      break;
     if (q.key == key) {
       const bool earlier = q.generation != g_queued_generation;
       if (older)
         *older = earlier;
-      return !earlier || QueuedStillHeld(q) ? &q.alloc : nullptr;
+      if (!earlier || QueuedStillHeld(q)) {
+        out = q.alloc;
+        return true;
+      }
+      return false;
     }
   }
-  return nullptr;
+  if (key.guest && key.stride && key.count && host_stride) {
+    QueuedStream *const set = &g_queued_subranges[QueuedSubrangeSet(key) * kQueuedSubrangeWays];
+    for (uint32_t w = 0; w < kQueuedSubrangeWays; ++w) {
+      QueuedStream &q = set[w];
+      if (!QueuedLive(q) || q.host_stride != host_stride || q.key.layout_hash != key.layout_hash ||
+          q.key.stream != key.stream || q.key.stride != key.stride || q.key.endian != key.endian ||
+          !q.key.guest || key.guest < q.key.guest)
+        continue;
+      const size_t diff = size_t(key.guest - q.key.guest);
+      if (diff % key.stride != 0)
+        continue;
+      const size_t voff = diff / key.stride;
+      if (voff + key.count > q.key.count)
+        continue;
+      const uint64_t byte_off = uint64_t(voff) * host_stride;
+      const uint64_t need_bytes = uint64_t(key.count) * host_stride;
+      if (byte_off + need_bytes > q.alloc.size)
+        continue;
+      const bool earlier = q.generation != g_queued_generation;
+      if (earlier && !QueuedStillHeld(q))
+        continue;
+      if (older)
+        *older = earlier;
+      out = q.alloc;
+      out.ref.offset += byte_off;
+      out.cpu = static_cast<u8 *>(q.alloc.cpu) + byte_off;
+      if (out.gpu_address)
+        out.gpu_address += byte_off;
+      out.size = u32(need_bytes);
+      return true;
+    }
+  }
+  return false;
 }
 
-void AddQueuedStream(const StreamKey &key, const UploadAllocation &alloc) {
+void AddQueuedStream(const StreamKey &key, const UploadAllocation &alloc, u32 host_stride) {
+  const uint64_t resets = UploadRing::Resets();
   const size_t h = StreamKeyHash{}(key);
   for (uint32_t i = 0; i < kQueuedProbe; ++i) {
     QueuedStream &q = g_queued_streams[(h + i) & (kQueuedStreamSlots - 1)];
     if (!QueuedLive(q) || q.key == key) {
       q.key = key;
       q.alloc = alloc;
+      q.host_stride = host_stride;
       q.generation = g_queued_generation;
       q.made_serial = g_flush_serial + 1;  // the flush that converts it starts that interval
-      q.ring_resets = UploadRing::Resets();
+      q.ring_resets = resets;
       q.checked_serial = 0;
-      return;
+      break;
     }
+  }
+  if (key.guest && key.stride && key.count >= 4 && host_stride) {
+    QueuedStream *const set = &g_queued_subranges[QueuedSubrangeSet(key) * kQueuedSubrangeWays];
+    uint32_t victim = 0;
+    uint32_t min_count = UINT32_MAX;
+    for (uint32_t w = 0; w < kQueuedSubrangeWays; ++w) {
+      if (!QueuedLive(set[w])) {
+        victim = w;
+        break;
+      }
+      if (set[w].key == key) {
+        victim = w;
+        break;
+      }
+      if (set[w].key.count < min_count) {
+        min_count = set[w].key.count;
+        victim = w;
+      }
+    }
+    QueuedStream &dst = set[victim];
+    dst.key = key;
+    dst.alloc = alloc;
+    dst.host_stride = host_stride;
+    dst.generation = g_queued_generation;
+    dst.made_serial = g_flush_serial + 1;
+    dst.ring_resets = resets;
+    dst.checked_serial = 0;
   }
 }
 
@@ -8056,10 +8135,42 @@ bool WholeOverlapsLive(const StreamKey &key, const u8 *lo, const u8 *hi) {
   return false;
 }
 
+// Direct-mapped sighting filter for WholeStreamCopy: keeps dynamic/ring-buffer streams out of g_stream_cache
+// until they have stayed unwritten across kWholeStableFlushes kicks (zero delay for static buffers, avoids
+// bloating g_stream_cache past 65K dead nodes and forcing 16-frame DropReplacedRanges walks).
+struct WholeSighting {
+  uint64_t hash = 0;
+  uint64_t seen = UINT64_MAX;
+};
+constexpr u32 kWholeSightingSlots = 16384;
+WholeSighting g_whole_sightings[kWholeSightingSlots];
+
 CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs) {
   WholeLastStream &last = g_whole_last_stream[key.stream % kMaxVertexStreams];
-  if (!last.c || !(last.key == key))
-    last = {key, &g_stream_memo.Get(g_stream_cache, key, true)->second};
+  if (!last.c || !(last.key == key)) {
+    const size_t kh = StreamKeyHash{}(key);
+    StreamCache::value_type *existing = g_stream_memo.Get(g_stream_cache, key, kh, false);
+    if (!existing) {
+      if (!banjo::renut_gpu::StoreCardsOn() || !banjo::renut_gpu::ExactStreamsOn())
+        return WholeMiss<CachedStream>(kWhyStreamDynamic);
+      const uint64_t tag = uint64_t(kh) | 1ull;
+      WholeSighting &ws = g_whole_sightings[kh & (kWholeSightingSlots - 1)];
+      if (ws.hash != tag) {
+        ws.hash = tag;
+        ws.seen = g_flush_serial;
+        return WholeMiss<CachedStream>(kWhyStreamWritten);
+      }
+      if (!PagesClean(key.guest, size_t(key.count) * key.stride, ws.seen)) {
+        ws.seen = g_flush_serial;
+        return WholeMiss<CachedStream>(kWhyStreamWritten);
+      }
+      if (g_flush_serial < ws.seen + kWholeStableFlushes)
+        return WholeMiss<CachedStream>(kWhyStreamWritten);
+      existing = g_stream_memo.Make(g_stream_cache, key, kh);
+      existing->second.whole_seen = ws.seen;
+    }
+    last = {key, &existing->second};
+  }
   CachedStream &c = *last.c;
   c.last_used = g_stream_cache_frame;
   c.whole = true;  // banjo-nx (2026-10-28): the answers, mesh objects and last pointers that may hold it
@@ -9172,19 +9283,19 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
       }
     }
     bool older = false;
-    const UploadAllocation *queued_alloc = queued ? FindQueuedStream(key, &older) : nullptr;
+    UploadAllocation queued_alloc{};
+    bool reused = queued && FindQueuedStream(key, hs.host_stride, queued_alloc, &older);
     // banjo-nx (2026-10-23, batch 6, banjo_renut_kick_reuse): verify mode converts a kept stream again and compares.
-    if (queued_alloc && older && banjo::renut_gpu::StoreCardsVerifyOn()) {
+    if (reused && older && banjo::renut_gpu::StoreCardsVerifyOn()) {
       static std::vector<u8> fresh;
       fresh.resize(bytes);
       ConvertVertices(hs, guest, src.stride, count, src.endian, fresh.data());
-      if (queued_alloc->size < bytes || std::memcmp(fresh.data(), queued_alloc->cpu, bytes) != 0) {
+      if (queued_alloc.size < bytes || std::memcmp(fresh.data(), queued_alloc.cpu, bytes) != 0) {
         banjo::renut_gpu::CountKickReuse(2, bytes);
-        queued_alloc = nullptr;
+        reused = false;
       }
     }
-    const bool reused = queued_alloc != nullptr;
-    UploadAllocation alloc = reused ? *queued_alloc : Video::UploadsLocked().Allocate(bytes, 16);
+    UploadAllocation alloc = reused ? queued_alloc : Video::UploadsLocked().Allocate(bytes, 16);
     if (!alloc)
       return false;
     // Conversion writes every vertex; only an unfilled buffer needs zeros.
@@ -9209,8 +9320,9 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
         fill.host = static_cast<u8 *>(alloc.cpu);
         fill.key = key;
         fill.cacheable = cached && !cached->dynamic;
+        fill.dynamic_entry = cached && cached->dynamic;
         g_stream_fills.push_back(fill);
-        AddQueuedStream(key, alloc);
+        AddQueuedStream(key, alloc, hs.host_stride);
       }
     }
     const plume::RenderVertexBufferView view(alloc.ref, bytes);
@@ -12536,10 +12648,16 @@ GeometryObject *FindGeometryObject(GeometrySlot<kWords> *table, u32 slots, std::
     u32 id = slot.id.load(std::memory_order_acquire);
     if (id == 0) {
       if (sightings) {
-        const u32 tag = uint32_t(h >> 32) | 1u;
+        const u32 tag = (uint32_t(h >> 32) & ~3u) | 4u;
         std::atomic<u32> &seen = sightings[h & (kGeoSightingSlots - 1)];
-        if (seen.load(std::memory_order_relaxed) != tag) {
-          seen.store(tag, std::memory_order_relaxed);
+        const u32 cur = seen.load(std::memory_order_relaxed);
+        if ((cur & ~3u) != tag) {
+          seen.store(tag | 1u, std::memory_order_relaxed);
+          return nullptr;
+        }
+        const u32 hits = cur & 3u;
+        if (hits < 3u) {
+          seen.store(tag | (hits + 1u), std::memory_order_relaxed);
           return nullptr;
         }
       }
@@ -12996,7 +13114,7 @@ void FlushVertexFillsLocked() {
                         f.count, f.endian, f.host);
         if (f.cacheable)
           TrackConvertedStream(f, copy);
-        else if (redeem && f.stride)
+        else if (redeem && f.dynamic_entry && f.stride)
           RedeemQuietStream(f);
         continue;
       }
@@ -13031,7 +13149,7 @@ void FlushVertexFillsLocked() {
                     f.count, f.endian, f.host);
     if (f.cacheable)
       TrackConvertedStream(f);
-    else if (redeem && f.stride)
+    else if (redeem && f.dynamic_entry && f.stride)
       RedeemQuietStream(f);
   }
   g_stream_fills.clear();
@@ -21170,7 +21288,9 @@ void AdvanceStreamCacheFrameLocked() {
   {
     const char *top = static_cast<const char *>(sbrk(0));
     const uint64_t room = (top && fake_heap_end > top) ? uint64_t(fake_heap_end - top) : 0;
-    heap_short = room < (uint64_t(256) << 20);
+    const uint64_t low_mark =
+        banjo::renut_gpu::TextureReserveBytes() ? banjo::renut_gpu::TextureReserveBytes() : (uint64_t(256) << 20);
+    heap_short = banjo::renut_gpu::MemoryLow() || room < low_mark;
   }
 #endif
   const bool pressure =

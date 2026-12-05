@@ -43,7 +43,7 @@ banjo_prewarm_threads = 1
 ssasr_gpu_round_urgent = true
 banjo_deko3d_async_variants = true
 banjo_deko3d_fast_first_compile = true
-banjo_deko3d_background_compile_share = 20
+banjo_deko3d_background_compile_share = 50
 banjo_deko3d_uam_pressure = false
 dmc_deko3d_uam_shared_barrier = false
 dmc_deko3d_uam_uniform_phi = false
@@ -79,7 +79,7 @@ renut_gpu_profile = 0.0
 renut_gpu_profile_counters = false
 banjo_renut_diag_gpu_shaders = false
 sasrt_deko3d_diag_barriers = false
-banjo_deko3d_log_misses = false
+banjo_deko3d_log_misses = true
 banjo_deko3d_variant_log = false
 banjo_cpu_profiler = false
 banjo_slow_frame_profile_ms = 150
@@ -93,13 +93,13 @@ s4ep2_capture_auto_s = 0
 # Switch memory budget & open-world CPU/GPU balance (prevents Windy City OOM & upload-ring reclaim thrashing)
 banjo_renut_memory_policy = true
 sasrt_region_cpu_reserve_mb = 128
-banjo_renut_textures_reserve_mb = 224
+banjo_renut_textures_reserve_mb = 160
 sasrt_memory_governor = true
-sasrt_memory_low_mb = 224
-sasrt_memory_critical_mb = 168
+sasrt_memory_low_mb = 192
+sasrt_memory_critical_mb = 144
 sasrt_memory_cpu_governor = true
-sasrt_memory_cpu_low_mb = 224
-sasrt_memory_cpu_critical_mb = 168
+sasrt_memory_cpu_low_mb = 160
+sasrt_memory_cpu_critical_mb = 112
 sasrt_target_block_cache_mb = 64
 renut_deko3d_image_pool_mb = 64
 banjo_deko3d_image_chunk_mb = 16
@@ -117,8 +117,8 @@ masseffect_io_ranges_min_kb = 32
 switch_guest_stack_mb = 2
 switch_thread_stack_pool = 1
 heap_used_bitmap = true
-# Wave 12: Maxwell hardware tiled caching (safe with preamble uploads + list-end Flush)
-sasrt_gpu_tiled_cache = true
+# Maxwell tiled caching disabled: frequent full barriers flush the binner repeatedly on Switch
+sasrt_gpu_tiled_cache = false
 
 # Loading-screen / EDRAM overlap flicker fixes
 blur_renut_wipe_overwritten = true
