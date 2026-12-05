@@ -406,7 +406,10 @@ __asm__(".text\n"
         ".Lrex_exc_abort:\n"
         "    mov  w0, #0xf801\n"
         ".Lrex_exc_end:\n"
-        "    bl   svcReturnFromException\n"
+        // Issue SVC #0x28 (svcReturnFromException) inline instead of `bl svcReturnFromException`:
+        // when .text exceeds +/-128 MB, GNU ld emits a long-branch veneer using x16 (IP0),
+        // corrupting the restored x16 of the resumed thread right before returning to user code.
+        "    svc  #0x28\n"
         "    b    .\n"
         ".size __libnx_exception_entry, .-__libnx_exception_entry\n"
         "\n"
