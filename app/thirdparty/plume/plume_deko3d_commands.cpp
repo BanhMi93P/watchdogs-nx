@@ -2364,7 +2364,47 @@ namespace plume {
 
     void Deko3DCommandList::buildBottomLevelAS(const RenderAccelerationStructure *, RenderBufferReference, const RenderBottomLevelASBuildInfo &) {}
     void Deko3DCommandList::buildTopLevelAS(const RenderAccelerationStructure *, RenderBufferReference, RenderBufferReference, const RenderTopLevelASBuildInfo &) {}
-    void Deko3DCommandList::discardTexture(const RenderTexture *) {}
+    void Deko3DCommandList::discardTexture(const RenderTexture *texture) {
+        const Deko3DTexture *t = static_cast<const Deko3DTexture *>(texture);
+        if (!t || !t->valid || (t->type != DkImageType_2D && t->type != DkImageType_2DMS))
+            return;
+        const bool depth = (t->desc.flags & RenderTextureFlag::DEPTH_TARGET) != 0;
+        if (!depth && !(t->desc.flags & RenderTextureFlag::RENDER_TARGET))
+            return;
+        if (depthDirty)
+            resolveBoundDepth(false);
+        DkImageView view = t->defaultView();
+        flushBarriers();
+        markUsed(t);
+        if (depth) {
+            dkCmdBufBindRenderTargets(cmd, nullptr, 0, &view);
+        } else {
+            const DkImageView *colors[1] = {&view};
+            dkCmdBufBindRenderTargets(cmd, colors, 1, nullptr);
+        }
+        boundTargetsSerial = 0;
+        workSinceFragmentWait = true;
+        const DkScissor all = {0, 0, 16384, 16384};
+        dkCmdBufSetScissors(cmd, 0, &all, 1);
+        if (depth) {
+            dkCmdBufClearDepthStencil(cmd, true, 1.0f, 0xFF, 0);
+            t->depthUnresolved = false;
+            t->depthPending = false;
+        } else {
+            dkCmdBufClearColorFloat(cmd, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        restoreScissors();
+        if (framebuffer) {
+            const DkImageView *colors[8];
+            for (uint32_t i = 0; i < framebuffer->colorCount; i++)
+                colors[i] = &framebuffer->colors[i];
+            dkCmdBufBindRenderTargets(cmd, colors, framebuffer->colorCount,
+                                      framebuffer->hasDepth ? &framebuffer->depth : nullptr);
+            boundTargetsSerial = framebuffer->serial;
+        } else {
+            dkCmdBufBindRenderTargets(cmd, nullptr, 0, nullptr);
+        }
+    }
     void Deko3DCommandList::resetQueryPool(const RenderQueryPool *, uint32_t, uint32_t) {}
 
     void Deko3DCommandList::writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) {

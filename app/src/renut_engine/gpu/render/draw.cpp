@@ -5682,7 +5682,7 @@ static_assert(sizeof(TextureSlot) == 32);
 TextureSlot g_texture_slots[kTextureObjectSlots];
 // banjo-nx (2026-10-27, geometry objects): 12 MB of objects; the recording threads' tables (streams, index buffers).
 // Raised for Watch Dogs recording threads to prevent pool saturation (131k stream / 64k index slots).
-constexpr u32 kGeometryObjects = 131072, kStreamObjectSlots = 262144, kIndexObjectSlots = 131072;
+constexpr u32 kGeometryObjects = 196608, kStreamObjectSlots = 524288, kIndexObjectSlots = 131072;
 GeometryObject g_geometry_objects[kGeometryObjects];
 std::atomic<u32> g_geometry_objects_made{0};
 template <u32 kWords>
@@ -19932,8 +19932,83 @@ void ReleaseCacheCopiesLocked(uint32_t slot) {
 struct ResolveReadback {
   u32 guest_pa;
   u32 offset;
+  plume::RenderFormat host_format;
+  u32 guest_format;
 };
 constexpr u32 kReadbackStride = 512, kReadbackCount = 16;  // D3D12: 512-byte placement, 256-byte rows
+
+static u32 ReadbackHalfToFloatBits(uint16_t h) {
+  const u32 sign = u32(h & 0x8000u) << 16;
+  const u32 exp = (h >> 10) & 0x1Fu;
+  const u32 mant = h & 0x3FFu;
+  if (exp == 0u) {
+    if (mant == 0u)
+      return sign;
+    u32 e = 127u - 14u;
+    u32 m = mant;
+    while ((m & 0x400u) == 0u) {
+      m <<= 1;
+      --e;
+    }
+    return sign | (e << 23) | ((m & 0x3FFu) << 13);
+  }
+  if (exp == 31u)
+    return sign | 0x7F800000u | (mant << 13);
+  return sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+}
+
+static uint16_t ReadbackFloatBitsToHalf(u32 f) {
+  const u32 sign = (f >> 16) & 0x8000u;
+  const i32 exp = i32((f >> 23) & 0xFFu) - 127 + 15;
+  const u32 mant = f & 0x7FFFFFu;
+  if (exp <= 0) {
+    if (exp < -10)
+      return uint16_t(sign);
+    const u32 m = (mant | 0x800000u) >> u32(1 - exp);
+    return uint16_t(sign | ((m + 0x1000u) >> 13));
+  }
+  if (exp >= 31)
+    return uint16_t(sign | 0x7C00u | (mant ? 1u : 0u));
+  return uint16_t(sign | (u32(exp) << 10) | ((mant + 0x1000u) >> 13));
+}
+
+static u32 ReadbackHostTexelBytes(plume::RenderFormat host) {
+  switch (host) {
+  case plume::RenderFormat::R16_FLOAT:
+    return 2u;
+  case plume::RenderFormat::R32_FLOAT:
+  case plume::RenderFormat::R16G16_FLOAT:
+    return 4u;
+  case plume::RenderFormat::R32G32_FLOAT:
+  case plume::RenderFormat::R16G16B16A16_FLOAT:
+    return 8u;
+  case plume::RenderFormat::R32G32B32A32_FLOAT:
+    return 16u;
+  default:
+    return 0u;
+  }
+}
+
+static u32 ReadbackGuestTexelBytes(plume::RenderFormat host, u32 guest_fmt) {
+  if (!ReadbackHostTexelBytes(host))
+    return 0u;
+  switch (guest_fmt) {
+  case 30u:
+  case 36u:  // k_32_FLOAT
+    return 4u;
+  case 29u:  // k_32_32_FLOAT
+    return 8u;
+  case 31u:  // k_16_16_FLOAT
+    return 4u;
+  case 32u:  // k_16_16_16_16_FLOAT
+    return 8u;
+  case 37u:
+  case 38u:  // k_32_32_32_32_FLOAT
+    return 16u;
+  default:
+    return host == plume::RenderFormat::R32_FLOAT ? 4u : 0u;
+  }
+}
 std::vector<ResolveReadback> g_resolve_readbacks[kFramesInFlight];
 plume::RenderBuffer *g_resolve_readback_buffer[kFramesInFlight] = {};  // kept until exit
 uint64_t g_resolve_readbacks_done = 0;
@@ -19999,6 +20074,7 @@ void CompleteSmallReadbacksLocked(uint32_t slot) {
       const u32 pitch = std::max<u32>(((r.desc0 >> 22) & 0x1FFu) * 32u, r.width);
       const bool tiled = (r.desc0 >> 31) != 0;
       const u32 endian = (r.desc1 >> 6) & 3u;
+      u32 min_off = UINT32_MAX, max_off = 0;
       for (u32 y = 0; guest && y < r.height; ++y) {
         for (u32 x = 0; x < r.width; ++x) {
           u32 v;
@@ -20011,8 +20087,13 @@ void CompleteSmallReadbacksLocked(uint32_t slot) {
           }
           const u32 at = tiled ? TiledOffset2D(x, y, pitch, 2) : (y * pitch + x) * 4u;
           std::memcpy(guest + at, &v, 4);
+          min_off = std::min(min_off, at);
+          max_off = std::max(max_off, at + 4u);
         }
       }
+      if (guest && min_off < max_off && StoreCards())
+        rex::memory::MarkStoreCardsAt(StoreCards(), 0xA0000000u + ((r.guest_pa + min_off) & 0x1FFFFFFFu),
+                                      max_off - min_off);
       if (g_small_readbacks_done++ < 4 || (g_small_readbacks_done & 0x7FF) == 0) {
         u32 first;
         std::memcpy(&first, data + r.offset, 4);
@@ -20027,8 +20108,9 @@ void CompleteSmallReadbacksLocked(uint32_t slot) {
 }
 
 bool ReadbackDestination(const HostTexture *dest) {
-  return banjo::renut_gpu::ResolveReadbackOn() && dest && dest->width == 1 && dest->height == 1 &&
-         dest->host_format == plume::RenderFormat::R32_FLOAT;
+  return banjo::renut_gpu::ResolveReadbackOn() && dest && dest->dimension == TextureDimension::Tex2D &&
+         !dest->stacked && dest->width == 1 && dest->height == 1 &&
+         ReadbackGuestTexelBytes(dest->host_format, u32(dest->guest_format)) != 0u;
 }
 
 void QueueResolveReadbackLocked(VideoState &s, HostTexture *dest, uint32_t slice, uint32_t z, u32 level) {
@@ -20047,12 +20129,15 @@ void QueueResolveReadbackLocked(VideoState &s, HostTexture *dest, uint32_t slice
   if (!buffer)
     return;
   const u32 offset = u32(list.size()) * kReadbackStride;
+  const u32 guest_fmt = u32(dest->guest_format);
+  const u32 guest_pa = dest->base_page << 12;
 #if defined(PLUME_DEKO3D)
   // sasrt-nx (2026-11-08, sasrt_gpu_texel_readback_compute; the GPU round): the texel by texel_readback_cs on the 3D
   // engine, from the texture as the resolve left it (in the read layout): a wait for the 3D engine and the L2 written back
   // for the CPU (Deko3DFlushL2) instead of the copy layout's full barriers on both sides of a copy-engine copy. The
   // same 32 bits land at the same place.
-  if (IsDeko3D() && s.texel_readback_pipeline && dest->slot != UINT32_MAX && dest->texture &&
+  if (IsDeko3D() && dest->host_format == plume::RenderFormat::R32_FLOAT && (guest_fmt == 30u || guest_fmt == 36u) &&
+      s.texel_readback_pipeline && dest->slot != UINT32_MAX && dest->texture &&
       sasrt::gpu_round::On(sasrt::gpu_round::kTexelReadback)) {
     std::unique_ptr<plume::RenderDescriptorSet> &set = s.texel_readback_set[s.frame];
     if (!set || s.texel_readback_set_buffer[s.frame] != buffer) {
@@ -20082,7 +20167,7 @@ void QueueResolveReadbackLocked(VideoState &s, HostTexture *dest, uint32_t slice
         sasrt::gpu_round::Count(sasrt::gpu_round::kFenceFlush);
       else
         banjo::renut_gpu::record::FlushL2(cmd);
-      list.push_back({dest->base_page << 12, offset});
+      list.push_back({guest_pa, offset, dest->host_format, guest_fmt});
       sasrt::gpu_round::Count(sasrt::gpu_round::kTexelReadback);
       g_bound.pipeline = nullptr;
       g_bound.framebuffer = nullptr;
@@ -20090,13 +20175,15 @@ void QueueResolveReadbackLocked(VideoState &s, HostTexture *dest, uint32_t slice
     }
   }
 #endif
+  const u32 host_bytes = ReadbackHostTexelBytes(dest->host_format);
+  const u32 row_texels = std::max<u32>(1u, 256u / std::max<u32>(host_bytes, 1u));
   TransitionTextureLocked(dest, plume::RenderTextureLayout::COPY_SOURCE);
   const plume::RenderBox box(0, 0, 1, 1);
   s.command_list->copyTextureRegion(
-      plume::RenderTextureCopyLocation::PlacedFootprint(buffer, plume::RenderFormat::R32_FLOAT, 1, 1, 1, 64, offset),
+      plume::RenderTextureCopyLocation::PlacedFootprint(buffer, dest->host_format, 1, 1, 1, row_texels, offset),
       plume::RenderTextureCopyLocation::Subresource(dest->texture.get()), 0, 0, 0, &box);
   TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
-  list.push_back({dest->base_page << 12, offset});
+  list.push_back({guest_pa, offset, dest->host_format, guest_fmt});
   g_bound.framebuffer = nullptr;  // the copy ends any render pass
 }
 
@@ -20109,19 +20196,79 @@ void CompleteResolveReadbacksLocked(uint32_t slot) {
   const plume::RenderRange range(0, uint64_t(kReadbackStride) * kReadbackCount);
   if (const auto *data = buffer ? static_cast<const u8 *>(buffer->map(0, &range)) : nullptr) {
     for (const ResolveReadback &r : list) {
-      u32 bits;
-      std::memcpy(&bits, data + r.offset, 4);
+      u32 fbits[4] = {};
+      switch (r.host_format) {
+      case plume::RenderFormat::R32_FLOAT:
+        std::memcpy(&fbits[0], data + r.offset, 4);
+        break;
+      case plume::RenderFormat::R32G32_FLOAT:
+        std::memcpy(fbits, data + r.offset, 8);
+        break;
+      case plume::RenderFormat::R32G32B32A32_FLOAT:
+        std::memcpy(fbits, data + r.offset, 16);
+        break;
+      case plume::RenderFormat::R16_FLOAT: {
+        uint16_t h = 0;
+        std::memcpy(&h, data + r.offset, 2);
+        fbits[0] = ReadbackHalfToFloatBits(h);
+        break;
+      }
+      case plume::RenderFormat::R16G16_FLOAT: {
+        uint16_t h[2] = {};
+        std::memcpy(h, data + r.offset, 4);
+        fbits[0] = ReadbackHalfToFloatBits(h[0]);
+        fbits[1] = ReadbackHalfToFloatBits(h[1]);
+        break;
+      }
+      case plume::RenderFormat::R16G16B16A16_FLOAT: {
+        uint16_t h[4] = {};
+        std::memcpy(h, data + r.offset, 8);
+        for (int i = 0; i < 4; ++i)
+          fbits[i] = ReadbackHalfToFloatBits(h[i]);
+        break;
+      }
+      default:
+        break;
+      }
       if (u8 *guest = GuestPhysicalPtr<u8>(r.guest_pa)) {
-        const u32 big = __builtin_bswap32(bits);
-        std::memcpy(guest, &big, 4);
+        u32 written_bytes = 0;
+        if (r.guest_format == 29u) {  // k_32_32_FLOAT
+          const u32 big[2] = {__builtin_bswap32(fbits[0]), __builtin_bswap32(fbits[1])};
+          std::memcpy(guest, big, 8);
+          written_bytes = 8u;
+        } else if (r.guest_format == 37u || r.guest_format == 38u) {  // k_32_32_32_32_FLOAT
+          const u32 big[4] = {__builtin_bswap32(fbits[0]), __builtin_bswap32(fbits[1]),
+                              __builtin_bswap32(fbits[2]), __builtin_bswap32(fbits[3])};
+          std::memcpy(guest, big, 16);
+          written_bytes = 16u;
+        } else if (r.guest_format == 31u) {  // k_16_16_FLOAT
+          const uint16_t big[2] = {__builtin_bswap16(ReadbackFloatBitsToHalf(fbits[0])),
+                                   __builtin_bswap16(ReadbackFloatBitsToHalf(fbits[1]))};
+          std::memcpy(guest, big, 4);
+          written_bytes = 4u;
+        } else if (r.guest_format == 32u) {  // k_16_16_16_16_FLOAT
+          const uint16_t big[4] = {__builtin_bswap16(ReadbackFloatBitsToHalf(fbits[0])),
+                                   __builtin_bswap16(ReadbackFloatBitsToHalf(fbits[1])),
+                                   __builtin_bswap16(ReadbackFloatBitsToHalf(fbits[2])),
+                                   __builtin_bswap16(ReadbackFloatBitsToHalf(fbits[3]))};
+          std::memcpy(guest, big, 8);
+          written_bytes = 8u;
+        } else {
+          const u32 big = __builtin_bswap32(fbits[0]);
+          std::memcpy(guest, &big, 4);
+          written_bytes = 4u;
+        }
+        if (written_bytes && StoreCards())
+          rex::memory::MarkStoreCardsAt(StoreCards(), 0xA0000000u + (r.guest_pa & 0x1FFFFFFFu), written_bytes);
       }
       // S4ep2-XBLA-nx: every one in and after a capture frame (the value the CPU gets, by guest address).
-      if (g_resolve_readbacks_done++ < 4 || (g_resolve_readbacks_done & 0x3FF) == 0 || s4cap::g_active ||
+      if (g_resolve_readbacks_done++ < 8 || (g_resolve_readbacks_done & 0x3FF) == 0 || s4cap::g_active ||
           s4cap::g_readback_log_frames > 0) {
-        float v;
-        std::memcpy(&v, &bits, 4);
-        RGPU_INFO("[renut] resolve readback {}: {} to guest {:08X} (sasrt_renut_resolve_readback)", g_resolve_readbacks_done, v,
-                  r.guest_pa);
+        float v0 = 0.0f, v1 = 0.0f;
+        std::memcpy(&v0, &fbits[0], 4);
+        std::memcpy(&v1, &fbits[1], 4);
+        RGPU_INFO("[renut] resolve readback {}: {}/{} (guest fmt {}, host fmt {}) to guest {:08X}",
+                  g_resolve_readbacks_done, v0, v1, r.guest_format, u32(r.host_format), r.guest_pa);
       }
     }
     buffer->unmap();
@@ -20588,7 +20735,10 @@ void DropReplacedRanges() {
   const uint64_t cap = banjo::renut_gpu::StreamCacheMaxBytes(kStreamCacheMaxBytes);
   const bool over_limit = g_stream_cache_bytes > cap;
   if (!over_limit && banjo::renut_gpu::g_ab_off_plain != 54) {
-    const uint64_t period = (g_stream_cache_bytes * 4 < cap * 3 && g_whole_spans.size() < 2048) ? 256u : kWholeReplacePeriod;
+    const uint64_t period =
+        (g_stream_cache_bytes * 4 < cap * 3 && g_whole_spans.size() < 2048 && g_stream_cache.size() < 65536)
+            ? 256u
+            : kWholeReplacePeriod;
     if (g_stream_cache_frame % period != 0)
       return;  // banjo-nx (2026-10-28): kWholeReplacePeriod (A/B 54: every frame, as before)
   }
@@ -21516,6 +21666,9 @@ void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, co
     NoteSiblingClear(*alias, alias_host);  // vivapinata-nx (2026-11-11, vivapinata_resolve_from_sibling)
     alias->clear_known = false;  // banjo-nx (banjo_renut_clear_repeat): not followed through aliases
     if (!aliases_32bpp) {
+      alias->write_seq = ++g_surface_write_seq;
+      alias->synced_view = nullptr;
+      alias->synced_writes = 0;
       cmd->clearColor(0, clear_color, &alias_host, 1);
     } else {
       // asura-nx: between the 32bpp layouts the alias gets the clear's bits as its own layout reads them.
@@ -23132,7 +23285,8 @@ bool DrawSampleGridResolveLocked(HostSurface *grid, HostTexture *dest, const plu
 // to draw into instead of dest->copy_framebuffer; null for dest's own.
 bool DrawCopyFromSlotLocked(uint32_t source_slot, HostTexture *dest, const plume::RenderRect &rect, uint32_t host_x,
                             uint32_t host_y, float color_scale, const HostSurface *split_surface = nullptr,
-                            plume::RenderFramebuffer *layer_framebuffer = nullptr) {
+                            plume::RenderFramebuffer *layer_framebuffer = nullptr, uint32_t vp_width = 0,
+                            uint32_t vp_height = 0) {
   auto &s = State();
   if (source_slot == kInvalidDescriptor || !s.resolve_copy_ps || !dest->texture || !dest->render_target)
     return false;
@@ -23168,7 +23322,9 @@ bool DrawCopyFromSlotLocked(uint32_t source_slot, HostTexture *dest, const plume
     gpu_profile::CountDraw(s, SasrtResolvePartLabel(surface, 1));  // its resolves a frame
   }
   cmd->setFramebuffer(layer_framebuffer ? layer_framebuffer : dest->copy_framebuffer.get());
-  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dest->alloc_width), float(dest->alloc_height)));
+  const uint32_t vw = vp_width ? vp_width : dest->alloc_width;
+  const uint32_t vh = vp_height ? vp_height : dest->alloc_height;
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(vw), float(vh)));
   cmd->setScissors(plume::RenderRect(int32_t(host_x), int32_t(host_y), int32_t(host_x) + (rect.right - rect.left),
                                      int32_t(host_y) + (rect.bottom - rect.top)));
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
@@ -23193,6 +23349,35 @@ bool DrawCopyFromSlotLocked(uint32_t source_slot, HostTexture *dest, const plume
   g_bound.layout = false;
   g_bound.viewport_set = false;
   return true;
+}
+
+plume::RenderFramebuffer *ResolveSubresourceFramebufferLocked(HostTexture *dest, uint32_t level, uint32_t slice) {
+  if (!dest || !dest->texture || !dest->render_target || level >= dest->mip_levels || slice >= dest->depth)
+    return nullptr;
+  const uint32_t key = (level << 16) | (slice & 0xFFFFu);
+  auto it = dest->resolve_sub_framebuffers.find(key);
+  if (it != dest->resolve_sub_framebuffers.end())
+    return it->second.second.get();
+  plume::RenderTextureViewDesc vd = plume::RenderTextureViewDesc::Texture2D(dest->host_format);
+  vd.mipSlice = level;
+  vd.mipLevels = 1;
+  vd.arrayIndex = slice;
+  vd.arraySize = 1;
+  auto lv = dest->texture->createTextureView(vd);
+  if (!lv)
+    return nullptr;
+  const plume::RenderTexture *att = dest->texture.get();
+  const plume::RenderTextureView *att_view = lv.get();
+  plume::RenderFramebufferDesc fbd(&att, 1);
+  fbd.colorAttachmentViews = &att_view;
+  auto fb = State().device->createFramebuffer(fbd);
+  if (!fb) {
+    Video::RetireLocked(std::move(lv));
+    return nullptr;
+  }
+  plume::RenderFramebuffer *out = fb.get();
+  dest->resolve_sub_framebuffers.emplace(key, std::make_pair(std::move(lv), std::move(fb)));
+  return out;
 }
 
 // ssasr-nx (2026-11-26, the user's GPU goal; A/B 302): a colour resolve of a target nothing has written since its last
@@ -23741,8 +23926,9 @@ HostSurface *FusedEncodeSourceLocked(HostSurface *surface, const HostTexture *de
       !dest->render_target || dest->dimension != TextureDimension::Tex2D || dest->stacked || surface->handed ||
       surface->samples != plume::RenderSampleCount::COUNT_1)
     return nullptr;
-  constexpr u32 kFormat2_10_10_10_Float_Edram = 0x3F, kFormat2_10_10_10_As_16 = 0x36;
-  if ((surface->format_word & 0x3F) != kFormat2_10_10_10_As_16)
+  constexpr u32 kFormat2_10_10_10_Float_Edram = 0x3F, kFormat2_10_10_10_As_16 = 0x36, kFormat2_10_10_10 = 0x07;
+  const u32 surf_fmt = surface->format_word & 0x3F;
+  if (surf_fmt != kFormat2_10_10_10_As_16 && surf_fmt != kFormat2_10_10_10)
     return nullptr;
   static std::vector<HostSurface *> aliases;
   ColorAliasesLocked(surface, aliases);
@@ -23753,9 +23939,11 @@ HostSurface *FusedEncodeSourceLocked(HostSurface *surface, const HostTexture *de
   }
   if (!latest || (surface->synced_view == latest && surface->synced_writes == latest->writes))
     return nullptr;
-  if ((latest->format_word & 0x3F) != kFormat2_10_10_10_Float_Edram || !latest->texture ||
-      latest->samples != plume::RenderSampleCount::COUNT_1 || latest->scale.Factor() != surface->scale.Factor() ||
-      latest->width < surface->width || latest->height < surface->height)
+  const u32 latest_edram = (u32(latest->color_info_word) >> 16) & 0xFu;
+  if (((latest->format_word & 0x3F) != kFormat2_10_10_10_Float_Edram && latest_edram != 3u && latest_edram != 12u) ||
+      !latest->texture || latest->samples != plume::RenderSampleCount::COUNT_1 ||
+      latest->scale.Factor() != surface->scale.Factor() || latest->width < surface->width ||
+      latest->height < surface->height)
     return nullptr;
   return latest;
 }
@@ -25027,10 +25215,17 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
             ScaleRect(plume::RenderRect(src.x1, src.y1, src.x2, src.y2), surface->scale);
         const uint32_t host_x = uint32_t(surface->scale.Coord(dest_x));
         const uint32_t host_y = uint32_t(surface->scale.Coord(dest_y));
+        const uint32_t dest_mip_w = std::max(1u, dest->alloc_width >> dest_level);
+        const uint32_t dest_mip_h = std::max(1u, dest->alloc_height >> dest_level);
         // At a fractional scale the source rect, rounded at its own edges, can
         // pass the destination's host size by a texel.
-        rect.right = std::min(rect.right, rect.left + int32_t(dest->alloc_width - host_x));
-        rect.bottom = std::min(rect.bottom, rect.top + int32_t(dest->alloc_height - host_y));
+        if (host_x < dest_mip_w && host_y < dest_mip_h) {
+          rect.right = std::min(rect.right, rect.left + int32_t(dest_mip_w - host_x));
+          rect.bottom = std::min(rect.bottom, rect.top + int32_t(dest_mip_h - host_y));
+        } else {
+          rect.right = rect.left;
+          rect.bottom = rect.top;
+        }
         // Port 466: nor read past the source's own image (a drawn resolve sampled its clamped edge there, a copy read
         // outside the image).
         rect.right = std::min(rect.right, int32_t(surface->scale.Size(surface->width)));
@@ -25106,7 +25301,8 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
           }
         }
         uint32_t biased_slot = kInvalidDescriptor;
-        if (exp_bias != 0 && !grid_alias && !fused_from && slice == 0 && z == 0 && dest_level == 0) {  // port 507
+        if (exp_bias != 0 && !grid_alias && !fused_from &&
+            dest_level < dest->mip_levels && slice < dest->depth) {  // port 507
           if (!multisampled) {
             biased_slot = SurfaceSampleSlotLocked(surface);
             if (biased_slot != kInvalidDescriptor)
@@ -25147,7 +25343,34 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
                    ResolveFixed16Locked(surface, dest, rect, host_x, host_y, exp_scale)) {
           // asura-nx: k_16_16 / k_16_16_16_16 fixed-point target: always clamp to [-32, 32] before applying exp_scale.
         } else if (biased_slot != kInvalidDescriptor &&
-                   DrawCopyFromSlotLocked(biased_slot, dest, rect, host_x, host_y, exp_scale)) {
+                   [&]() {
+                     if (rect.right <= rect.left || rect.bottom <= rect.top)
+                       return true;
+                     if (z == 0) {
+                       plume::RenderFramebuffer *sub_fb =
+                           (slice != 0 || dest_level != 0)
+                               ? ResolveSubresourceFramebufferLocked(dest, dest_level, slice)
+                               : nullptr;
+                       if ((slice == 0 && dest_level == 0) || sub_fb) {
+                         if (DrawCopyFromSlotLocked(biased_slot, dest, rect, host_x, host_y, exp_scale,
+                                                    nullptr, sub_fb, dest_mip_w, dest_mip_h))
+                           return true;
+                       }
+                     }
+                     const uint32_t bw = uint32_t(rect.right - rect.left);
+                     const uint32_t bh = uint32_t(rect.bottom - rect.top);
+                     HostTexture *stage = ResolveSourceStagingLocked(dest->host_format, bw, bh);
+                     if (!stage || !stage->texture ||
+                         !DrawCopyFromSlotLocked(biased_slot, stage, rect, 0, 0, exp_scale))
+                       return false;
+                     TransitionTextureLocked(stage, plume::RenderTextureLayout::COPY_SOURCE);
+                     TransitionTextureLocked(dest, plume::RenderTextureLayout::COPY_DEST);
+                     const plume::RenderBox box(0, 0, int32_t(bw), int32_t(bh));
+                     cmd->copyTextureRegion(
+                         plume::RenderTextureCopyLocation::Subresource(dest->texture.get(), dest_level, slice),
+                         plume::RenderTextureCopyLocation::Subresource(stage->texture.get()), host_x, host_y, z, &box);
+                     return true;
+                   }()) {
           // blur-nx (2026-11-10, port 76; its key 219): drawn with the bias (into the destination's own format)
         } else if (dest->host_format != surface->format) {
           // blur-nx (2026-11-10, port 76; its key 212: blur_renut_resolve_keep_dest): a destination kept in another format
@@ -25277,6 +25500,7 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
         } else if (copy_none) {
           // ssasr-nx (2026-12-01, ssasr_resolve_dirty_rect): nothing the target's writes changed reaches this rect
         } else if (IsDeko3D() && banjo::renut_gpu::DrawResolvesOn() && slice == 0 && z == 0 &&
+                   dest_level == 0 && exp_bias == 0 &&
                    DrawResolveCopy(surface, dest, copy_rect, copy_x, copy_y)) {
           // banjo-nx (2026-10-18): drawn, not copied (deko3d).
         } else if (IsDeko3D() && banjo::renut_gpu::DrawResolvesOn() && z == 0 && dest_level == 0 && exp_bias == 0 &&
@@ -25286,13 +25510,15 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
           if (S4CaptureActive()) [[unlikely]]  // S4ep2-XBLA-nx: the frame captures
             S4CaptureNote(fmt::format("path: plain copy, rect {} {} {} {} to {},{}", rect.left, rect.top, rect.right,
                                       rect.bottom, host_x, host_y));
-          TransitionSurfaceLocked(surface, plume::RenderTextureLayout::COPY_SOURCE);
-          TransitionTextureLocked(dest, plume::RenderTextureLayout::COPY_DEST);
-          const plume::RenderBox box(copy_rect.left, copy_rect.top, copy_rect.right, copy_rect.bottom);
-          cmd->copyTextureRegion(
-              plume::RenderTextureCopyLocation::Subresource(dest->texture.get(), 0, slice),
-              plume::RenderTextureCopyLocation::Subresource(surface->texture.get()), copy_x,
-              copy_y, z, &box);
+          if (dest_level < dest->mip_levels && slice < dest->depth) {
+            TransitionSurfaceLocked(surface, plume::RenderTextureLayout::COPY_SOURCE);
+            TransitionTextureLocked(dest, plume::RenderTextureLayout::COPY_DEST);
+            const plume::RenderBox box(copy_rect.left, copy_rect.top, copy_rect.right, copy_rect.bottom);
+            cmd->copyTextureRegion(
+                plume::RenderTextureCopyLocation::Subresource(dest->texture.get(), dest_level, slice),
+                plume::RenderTextureCopyLocation::Subresource(surface->texture.get()), copy_x,
+                copy_y, z, &box);
+          }
         }
         // ssasr-nx (2026-12-01, ssasr_resolve_dirty_rect): this resolve recorded for the next one into dest
         if (rr_kind) {

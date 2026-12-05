@@ -99,8 +99,12 @@ REXCVAR_DEFINE_INT32(banjo_renut_dynamic_test_s, 0, "Nuts&Bolts/Graphics",
     .range(0, 600)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(watchdogs_renut_keep_720p_ui, false, "WatchDogs/GPU",
-                    "Keep 1280x720 surfaces at 1x native scale while 3D (1152x648) uses dynamic resolution, "
+                    "Keep 1280x720 surfaces at 1x native scale while 3D (1152x648) uses scaled resolution, "
                     "preserving razor-sharp 720p HUD and menus without an extra UI upscale pass")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_renut_scale_by_pitch, true, "WatchDogs/GPU",
+                    "Use max(width, pitch) when testing post-process and quarter-screen target sizes so "
+                    "pitch-only stencil-marking surfaces scale identically to their depth buffer")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(banjo_renut_anisotropy_cap, 0, "Nuts&Bolts/Graphics",
                      "NOT pixel-identical (2026-10-28, GPU block, the user's call): the most anisotropic filtering any "
@@ -217,6 +221,9 @@ RenderScale SurfaceRenderScale(const d3d::SurfaceDesc &desc, RenderScale resolut
     return resolution;  // multisampled: the scene's
   const u32 width = d3d::SurfaceWidth(desc.Size);
   const u32 height = d3d::SurfaceHeight(desc.Size);
+  const u32 pitch = u32(desc.SurfaceInfo) & 0x3FFFu;
+  static const bool scale_by_pitch = REXCVAR_GET(banjo_renut_scale_by_pitch);
+  const u32 eff_width = scale_by_pitch ? std::max(width, pitch) : width;
   static const bool keep_720p_ui = REXCVAR_GET(watchdogs_renut_keep_720p_ui);
   if (keep_720p_ui && width == 1280u && height == 720u)
     return {};
@@ -224,17 +231,18 @@ RenderScale SurfaceRenderScale(const d3d::SurfaceDesc &desc, RenderScale resolut
     return g_latched.shadow_follows_resolution ? resolution : g_latched.shadow_scale;
   if (g_latched.full_ambient_occlusion && IsAmbientOcclusion(desc, width, height))
     return resolution.Times(2);
-  if (IsPostProcessBuffer(desc, width, height))
+  if (IsPostProcessBuffer(desc, eff_width, height))
     return {};  // the console's
-  // asura-nx (asura_renut_stacked_resolve_alias, textures.cpp): colour-grading LUT targets (e.g. UE3 16x512 tiled
-  // stacked-slice resolve target) kept at exact 1x guest texels so the stacked 2D array slice copies align 1:1.
+  // Stacked 2D-array resolve sources (e.g. 16x512 LUTs, 120x2176 volumetric slice strips) stay at 1x guest
+  // texels so layer-by-layer slice copies align 1:1 with the stacked 2D array texture.
   static const bool lut_targets_1x = REXCVAR_QUERY(bool, asura_renut_stacked_resolve_alias);
-  if (lut_targets_1x && !d3d::IsDepthFormat(desc.Format) && width <= 32 && height >= 256)
+  if (lut_targets_1x && !d3d::IsDepthFormat(desc.Format) && width <= 128u && height >= 256u &&
+      height >= width * 4u)
     return {};
   // banjo-nx (2026-10-21, package 36z2): a depth target of a quarter of the screen or less goes with the colour targets
   // of that size (the post-processing buffers' rule, which takes colour only): a 128x128 one at 0.9x under its 128x128
   // colour target at 1x cut its draws to 115x115 (console log of 36z: ten draws a frame).
-  if (IsDeko3D() && d3d::IsDepthFormat(desc.Format) && width * 4 <= GuestScreenWidth() &&
+  if (IsDeko3D() && d3d::IsDepthFormat(desc.Format) && eff_width * 4 <= GuestScreenWidth() &&
       height * 4 <= kGuestScreenHeight)
     return {};
   return resolution;

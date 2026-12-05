@@ -198,10 +198,17 @@ uint32_t g_msaa_latched = 0;
 uint64_t TargetKey(const d3d::SurfaceDesc &desc, bool depth, plume::RenderFormat format,
                    RenderScale scale) {
   const u32 info = desc.SurfaceInfo;
-  const uint64_t msaa = ((info >> 16) & 3) == 0 ? 0 : g_msaa_latched >= 4 ? 2 : g_msaa_latched >= 2 ? 1 : 0;
-  return uint64_t(u32(desc.ColorInfo) & 0xFFF) | uint64_t(info & 0x3FFF) << 12 |
-         uint64_t((info >> 16) & 3) << 26 | uint64_t(depth) << 28 |
-         uint64_t(scale.code & 7) << 29 | uint64_t(u32(format) & 0xFFFFFF) << 32 | msaa << 56;
+  const u32 guest_msaa = (info >> 16) & 3u;
+  const u32 samples_x = guest_msaa >= 2u ? 2u : 1u;
+  const u32 edram_fmt = (u32(desc.ColorInfo) >> 16) & 0xFu;
+  // Xbox 360 EDRAM tiles are 80x16 samples for 32bpp formats and 40x16 for 64bpp color formats (5, 7, 15).
+  // Keying by EDRAM tile columns unifies equivalent pitches (e.g. 1152 and 1200 -> 15 columns) onto one target.
+  const u32 tile_samples_x = (!depth && (edram_fmt == 5u || edram_fmt == 7u || edram_fmt == 15u)) ? 40u : 80u;
+  const u32 tile_cols = ((info & 0x3FFFu) * samples_x + tile_samples_x - 1u) / tile_samples_x;
+  const uint64_t msaa = guest_msaa == 0 ? 0 : g_msaa_latched >= 4 ? 2 : g_msaa_latched >= 2 ? 1 : 0;
+  return uint64_t(u32(desc.ColorInfo) & 0xFFFu) | uint64_t(tile_cols & 0x3FFFu) << 12 |
+         uint64_t(guest_msaa) << 26 | uint64_t(depth) << 28 |
+         uint64_t(scale.code & 7u) << 29 | uint64_t(u32(format) & 0xFFFFFFu) << 32 | msaa << 56;
 }
 
 std::unordered_map<uint64_t, std::unique_ptr<HostSurface>> g_targets;
@@ -1525,9 +1532,12 @@ HostSurface *SampleGridAliasLocked(const HostSurface *s) {
   const u32 pitch = u32(s->info_word) & 0x3FFF;
   if (!pitch || pitch * across > 0x3FFF)
     return nullptr;
-  // TargetKey's layout: the base tile, the pitch, the samples (0: 1), not depth, the scale code, the host format.
-  const uint64_t key = uint64_t(u32(s->color_info_word) & 0xFFF) | uint64_t(pitch * across) << 12 |
-                       uint64_t(s->scale.code & 7) << 29 | uint64_t(u32(s->format)) << 32;
+  // TargetKey's layout: the base tile, EDRAM tile columns, samples (0: 1), not depth, scale code, host format.
+  const u32 edram_fmt = (u32(s->color_info_word) >> 16) & 0xFu;
+  const u32 tile_samples_x = (edram_fmt == 5u || edram_fmt == 7u || edram_fmt == 15u) ? 40u : 80u;
+  const u32 tile_cols = (pitch * across + tile_samples_x - 1u) / tile_samples_x;
+  const uint64_t key = uint64_t(u32(s->color_info_word) & 0xFFFu) | uint64_t(tile_cols & 0x3FFFu) << 12 |
+                       uint64_t(s->scale.code & 7u) << 29 | uint64_t(u32(s->format) & 0xFFFFFFu) << 32;
   const auto it = g_targets.find(key);
   if (it == g_targets.end() || !it->second || !it->second->texture ||
       it->second->samples != plume::RenderSampleCount::COUNT_1)

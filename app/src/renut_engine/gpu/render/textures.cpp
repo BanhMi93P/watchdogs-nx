@@ -244,6 +244,10 @@ REXCVAR_DEFINE_INT32(watchdogs_evict_gpu_cold_frames, 0, "WatchDogs/GPU",
                      "evict gpu-written resolve targets unused for this many frames (0: default 3600)")
     .range(0, 100000)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(watchdogs_renut_cube_resolve_mips, true, "WatchDogs/GPU",
+                    "Allocate full guest mip chain on cubemap resolve destinations so biased/mip resolves draw "
+                    "into their exact mip level instead of mip 0.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 constexpr uint32_t kEvictPressureSlots = kTextureDescriptorCount * 3 / 4;
 constexpr double kEvictMemoryShare = 0.85;
 // sasrt-nx (2026-11-09 night; port 58): EvictIdleTexturesLocked. OFF by default: with it on (1800) every docked race of
@@ -1115,7 +1119,13 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   // No more levels than the size has (GetMaxMipLevels, 0x8263DC20).
   const u32 largest = std::max({width, height, fetch.Dimension() == TextureDimension::Tex3D ? depth : 1u});
   const u32 size_levels = 32 - u32(std::countl_zero(largest));
-  t.mip_levels = own_format ? 1 : std::min(fetch.MaxMipLevel() + 1, size_levels);
+  static const bool resolve_guest_mips = REXCVAR_GET(watchdogs_renut_cube_resolve_mips);
+  const bool keep_resolve_mips =
+      own_format && render_target && resolve_guest_mips &&
+      (fetch.Dimension() == TextureDimension::Tex2D || fetch.Dimension() == TextureDimension::Cube ||
+       fetch.Dimension() == TextureDimension::Tex3D) &&
+      !fetch.Stacked() && fetch.MaxMipLevel() > 0;
+  t.mip_levels = (own_format && !keep_resolve_mips) ? 1 : std::min(fetch.MaxMipLevel() + 1, size_levels);
   t.render_target = render_target;
   plume::RenderFormat format = own_format ? rt_format : t.info.host;
   if (format == plume::RenderFormat::UNKNOWN)
@@ -1262,6 +1272,13 @@ void Retire(HostTexture &t) {
     for (auto &lv : t.stacked_layer_views)
       Video::RetireLocked(std::move(lv));
     t.stacked_layer_views.clear();
+  }
+  if (!t.resolve_sub_framebuffers.empty()) [[unlikely]] {
+    for (auto &[key, pair] : t.resolve_sub_framebuffers) {
+      Video::RetireLocked(std::move(pair.second));
+      Video::RetireLocked(std::move(pair.first));
+    }
+    t.resolve_sub_framebuffers.clear();
   }
   Video::RetireLocked(std::move(t.view));
   // blur-nx (2026-11-17, audit #4, blur_renut_texture_pool): the image Create made for it, back to the pool.
@@ -1844,7 +1861,8 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
   // image, every frame before the image's own resolve, made the image again (empty) for the pass that reads last
   // frame's. A resolve of the whole destination still makes it again in its source's format.
   const bool keep_other_format =
-      slot && !depth && cover_pixels != 0 && slot->render_target && slot->texture && slot->host_format != format &&
+      slot && !depth && cover_pixels != 0 && slot->mip_levels <= 1 && slot->render_target && slot->texture &&
+      slot->host_format != format &&
       std::memcmp(slot->desc, desc, sizeof(desc)) == 0 && slot->scale == scale &&
       slot->alloc_width == scale.Size(slot->width) && slot->alloc_height == scale.Size(slot->height) &&
       cover_pixels < slot->width * slot->height && slot->dimension == TextureDimension::Tex2D && !slot->stacked &&
@@ -3459,6 +3477,7 @@ ScratchTarget *GetScratchTarget(plume::RenderFormat format, uint32_t width, uint
   }
   t.texture->setName("renut scratch target");
   t.host_format = format;
+  t.render_target = true;
   t.width = t.alloc_width = width;
   t.height = t.alloc_height = height;
   const plume::RenderTexture *targets[] = {t.texture.get()};

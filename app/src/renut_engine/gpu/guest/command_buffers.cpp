@@ -2575,28 +2575,36 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
                           banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 21;
   set.primed = tracked;
   uint64_t changed;
-  // banjo-nx (2026-10-28, per-draw night): the marked chunks' shadow lines asked for together (the device's lines the
-  // game has just written; the shadow's were the compare's misses, 1.6 % of the recording threads in the d4 profile).
-  if (from_marks) {
-    for (uint64_t bits = marked & kAllChunks; bits; bits &= bits - 1)
-      __builtin_prefetch(set.shadow + ChunkOffset(u32(std::countr_zero(bits))));
-  }
-  // banjo-nx (2026-10-26, Unleashed-style step 1): the mixed chunks' changed words, before the shadow takes them.
-  u32 fields = MixedChunkFields(bytes, set.shadow, from_marks ? marked & kAllChunks : kAllChunks);
-  if (from_marks) {
-    changed = ChangedChunksMarked(bytes, set.shadow, marked & kAllChunks);
-    if (check_period && ++set.unchecked >= check_period) {
-      set.unchecked = 0;
-      ++set.counts.checks;
-      if (const uint64_t unmarked = DifferingChunks(bytes, set.shadow)) {
-        NoteUnmarked(bytes, set.shadow, unmarked, kind, check_period == 1, tags);
-        CopyChunks(bytes, set.shadow, unmarked);
-        changed |= unmarked;
-        fields |= WholeChunkFields(unmarked);  // banjo-nx (2026-10-26): as a whole (its words are gone)
-      }
-    }
+  u32 fields;
+  if (first) {
+    // The first op of a command buffer always records all chunks and fields; prime shadow directly.
+    CopyChunks(bytes, set.shadow, kAllChunks);
+    changed = kAllChunks;
+    fields = kFieldsAll;
   } else {
-    changed = fast_chunks ? ChangedChunks(bytes, set.shadow) : (ChangedChunksReference(bytes, set.shadow), kAllChunks);
+    // banjo-nx (2026-10-28, per-draw night): the marked chunks' shadow lines asked for together (the device's lines the
+    // game has just written; the shadow's were the compare's misses, 1.6 % of the recording threads in the d4 profile).
+    if (from_marks) {
+      for (uint64_t bits = marked & kAllChunks; bits; bits &= bits - 1)
+        __builtin_prefetch(set.shadow + ChunkOffset(u32(std::countr_zero(bits))));
+    }
+    // banjo-nx (2026-10-26, Unleashed-style step 1): the mixed chunks' changed words, before the shadow takes them.
+    fields = MixedChunkFields(bytes, set.shadow, from_marks ? marked & kAllChunks : kAllChunks);
+    if (from_marks) {
+      changed = ChangedChunksMarked(bytes, set.shadow, marked & kAllChunks);
+      if (check_period && ++set.unchecked >= check_period) {
+        set.unchecked = 0;
+        ++set.counts.checks;
+        if (const uint64_t unmarked = DifferingChunks(bytes, set.shadow)) {
+          NoteUnmarked(bytes, set.shadow, unmarked, kind, check_period == 1, tags);
+          CopyChunks(bytes, set.shadow, unmarked);
+          changed |= unmarked;
+          fields |= WholeChunkFields(unmarked);  // banjo-nx (2026-10-26): as a whole (its words are gone)
+        }
+      }
+    } else {
+      changed = fast_chunks ? ChangedChunks(bytes, set.shadow) : (ChangedChunksReference(bytes, set.shadow), kAllChunks);
+    }
   }
   NoteSetWordsOf(buffer, set, bytes, first ? kAllChunks : changed);  // blur-nx (2026-11-13): the changed chunks' blocks
   TagCounts &counts = set.counts;

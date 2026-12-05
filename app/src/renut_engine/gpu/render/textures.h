@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>  // blur-nx (2026-11-17): ResolveRemakeReport
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <plume_render_interface.h>
@@ -170,6 +172,10 @@ struct HostTexture {
   bool has_tiled_alias = false;
   std::vector<std::unique_ptr<plume::RenderTextureView>> stacked_layer_views;
   std::vector<std::unique_ptr<plume::RenderFramebuffer>> stacked_layer_framebuffers;
+  // Cached per-(mip, slice) 2D views + framebuffers for drawn resolves into cubemap faces and mip levels.
+  std::unordered_map<uint32_t, std::pair<std::unique_ptr<plume::RenderTextureView>,
+                                         std::unique_ptr<plume::RenderFramebuffer>>>
+      resolve_sub_framebuffers;
   // banjo-nx (2026-10-19, banjo_renut_resolve_skip): the signature of the last resolve into it (render/draw.cpp), 0 once
   // anything else wrote it (an upload, a words copy).
   uint64_t resolve_signature = 0;

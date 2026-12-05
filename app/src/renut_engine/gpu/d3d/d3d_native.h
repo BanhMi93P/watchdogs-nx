@@ -80,9 +80,11 @@ constexpr uint64_t TouchBits(u32 offset, u32 size) {
 // (word 3, bit 31 - n) is its chunks, its texture word and the stream words; any other tag the render state's chunks: the
 // bool and integer constants and the register packets (0x2780-0x2A7F) and the private render state (0x2E00-0x2EFF; on
 // title update 3 0x2E04-0x2F07, its CDevice 4 bytes longer from 0x2AC0 and 8 from 0x2E30).
-// Include TilePredication/RunPredication (+0x2B34, 8 bytes, chunk 26) for XDK 21256 inline predication paths.
+// Include TilePredication/RunPredication (+0x2B34, chunk 26) and the full private state block
+// (0x2FD0..kDeviceSnapshotSize, covering viewport +0x32E0, shaders, and predication) for XDK 21256.
 constexpr uint64_t kStateTagChunks =
-    TouchBits(0x2780, 0x300) | TouchBits(0x2B34, 8) | TouchBits(0x2FD0, 0x108);  // Watch Dogs XDK 21256
+    TouchBits(0x2780, 0x300) | TouchBits(0x2B34, 8) |
+    TouchBits(d3d::kDeviceOffsetVertexDeclaration, d3d::kDeviceSnapshotSize - d3d::kDeviceOffsetVertexDeclaration);
 struct FetchTagTable {
   uint64_t chunks[32];
 };
