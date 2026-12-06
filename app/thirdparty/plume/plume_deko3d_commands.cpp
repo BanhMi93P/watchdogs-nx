@@ -327,6 +327,8 @@ namespace plume {
         framebuffer = nullptr;
         depthDirty = false;  // sasrt-nx (2026-10-21)
         viewportCount = scissorCount = 0;
+        viewportFlippedMask = 0;
+        viewportValid = scissorValid = false;
         indexAddress = 0;
         boundIndexFormat = DkIdxFormat_Uint16;
         boundRestart = 1;  // sasrt-nx (2026-10-30)
@@ -1601,16 +1603,23 @@ namespace plume {
         // The strides are the pipeline's (as the Vulkan back end, which ignores inputSlots); a missing buffer reads the
         // device's zero buffer, as Vulkan's null buffer. asura-nx (Deko3DOptions::vtxStateChecked): inputSlots' strides.
         const bool checked = Deko3DGetOptions().vtxStateChecked;
+        bool strideChanged = false;
         DkBufExtents extents[16];
         const uint32_t count = std::min<uint32_t>(viewCount, 16 - std::min<uint32_t>(startSlot, 16));
         for (uint32_t i = 0; i < count; i++) {
             if (checked) {
                 const uint32_t slot = startSlot + i;
+                const uint32_t bit = 1u << slot;
                 if (inputSlots != nullptr) {
-                    drawVtxStride[slot] = inputSlots[i].stride;
-                    drawVtxStrideMask |= (1u << slot);
-                } else {
-                    drawVtxStrideMask &= ~(1u << slot);
+                    const uint32_t st = inputSlots[i].stride;
+                    if (!(drawVtxStrideMask & bit) || drawVtxStride[slot] != st) {
+                        drawVtxStride[slot] = st;
+                        drawVtxStrideMask |= bit;
+                        strideChanged = true;
+                    }
+                } else if (drawVtxStrideMask & bit) {
+                    drawVtxStrideMask &= ~bit;
+                    strideChanged = true;
                 }
             }
             const Deko3DBuffer *b = static_cast<const Deko3DBuffer *>(views[i].buffer.ref);
@@ -1622,7 +1631,7 @@ namespace plume {
         if (!g_vtxDedupe) {
             if (count)
                 dkCmdBufBindVtxBuffers(cmd, startSlot, extents, count);
-            if (checked && graphicsPipeline && graphicsPipeline->vtxBufferCount)  // asura-nx
+            if (checked && (strideChanged || !boundVtxBufStateValid) && graphicsPipeline && graphicsPipeline->vtxBufferCount)  // asura-nx
                 bindVtxBufferStateChecked(graphicsPipeline->vtxBuffers, graphicsPipeline->vtxBufferCount);
             return;
         }
@@ -1644,7 +1653,7 @@ namespace plume {
             dkCmdBufBindVtxBuffers(cmd, slot, extents + i, n);
             i += n;
         }
-        if (checked && graphicsPipeline && graphicsPipeline->vtxBufferCount)  // asura-nx
+        if (checked && (strideChanged || !boundVtxBufStateValid) && graphicsPipeline && graphicsPipeline->vtxBufferCount)  // asura-nx
             bindVtxBufferStateChecked(graphicsPipeline->vtxBuffers, graphicsPipeline->vtxBufferCount);
     }
 
@@ -1657,10 +1666,11 @@ namespace plume {
 
     void Deko3DCommandList::setViewports(const RenderViewport *vps, uint32_t count) {
         count = std::min<uint32_t>(count, 16);
-        bool flipped = false;
+        DkViewport next[16];
+        uint16_t flippedMask = 0;
         for (uint32_t i = 0; i < count; i++) {
             const RenderViewport &v = vps[i];
-            DkViewport &d = viewports[i];
+            DkViewport &d = next[i];
             // A negative height is a flipped viewport (D3D's and Vulkan's); deko3d derives its clip rectangle from the
             // height, so it gets the positive one and the transform's y is written after (below).
             d.x = v.x;
@@ -1669,13 +1679,21 @@ namespace plume {
             d.height = std::fabs(v.height);
             d.near = v.minDepth;
             d.far = v.maxDepth;
-            flipped = flipped || v.height < 0.0f;
+            if (v.height < 0.0f)
+                flippedMask |= uint16_t(1u << i);
         }
+        if (viewportValid && viewportCount == count && viewportFlippedMask == flippedMask &&
+            (count == 0 || memcmp(viewports, next, count * sizeof(DkViewport)) == 0))
+            return;
+        if (count)
+            memcpy(viewports, next, count * sizeof(DkViewport));
         viewportCount = count;
+        viewportFlippedMask = flippedMask;
+        viewportValid = true;
         dkCmdBufSetViewports(cmd, 0, viewports, count);
-        if (flipped) {
+        if (flippedMask) {
             for (uint32_t i = 0; i < count; i++) {
-                if (vps[i].height >= 0.0f)
+                if (!(flippedMask & (1u << i)))
                     continue;
                 // deko3d's transform with the upper-left origin: scaleY = -h/2, translateY = y + h/2 (y and h of the
                 // positive viewport). The flipped one mirrors it: +h/2 around the same centre.
@@ -1688,15 +1706,22 @@ namespace plume {
 
     void Deko3DCommandList::setScissors(const RenderRect *rects, uint32_t count) {
         count = std::min<uint32_t>(count, 16);
+        DkScissor next[16];
         for (uint32_t i = 0; i < count; i++) {
             const RenderRect &r = rects[i];
-            DkScissor &s = scissors[i];
+            DkScissor &s = next[i];
             s.x = uint32_t(std::max(r.left, 0));
             s.y = uint32_t(std::max(r.top, 0));
             s.width = uint32_t(std::max(r.right - std::max(r.left, 0), 0));
             s.height = uint32_t(std::max(r.bottom - std::max(r.top, 0), 0));
         }
+        if (scissorValid && scissorCount == count &&
+            (count == 0 || memcmp(scissors, next, count * sizeof(DkScissor)) == 0))
+            return;
+        if (count)
+            memcpy(scissors, next, count * sizeof(DkScissor));
         scissorCount = count;
+        scissorValid = true;
         dkCmdBufSetScissors(cmd, 0, scissors, count);
     }
 

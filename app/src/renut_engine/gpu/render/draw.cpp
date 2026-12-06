@@ -5761,7 +5761,7 @@ static_assert(sizeof(TextureSlot) == 32);
 TextureSlot g_texture_slots[kTextureObjectSlots];
 // banjo-nx (2026-10-27, geometry objects): 12 MB of objects; the recording threads' tables (streams, index buffers).
 // Raised for Watch Dogs recording threads to prevent pool saturation (131k stream / 64k index slots).
-constexpr u32 kGeometryObjects = 196608, kStreamObjectSlots = 524288, kIndexObjectSlots = 131072;
+constexpr u32 kGeometryObjects = 262144, kStreamObjectSlots = 524288, kIndexObjectSlots = 131072;
 GeometryObject g_geometry_objects[kGeometryObjects];
 std::atomic<u32> g_geometry_objects_made{0};
 template <u32 kWords>
@@ -7614,7 +7614,7 @@ uint64_t BoundStreamsHash() {
 // Unleashed census), so a whole buffer's copy is made once the store cards show it unwritten for kWholeStableFlushes
 // kicks, and proven at each kick's first use as the range copies are (or dropped, and the draw takes the ranges).
 // ---------------------------------------------------------------------------
-constexpr uint64_t kWholeStableFlushes = 3;
+constexpr uint64_t kWholeStableFlushes = 2;
 constexpr u32 kWholeIndexPrimitive = 0x80000000u;  // a whole index buffer's key (not a draw's range)
 
 // A copy proven for this kick (the range copies' rule: the cards, or the exact hash); false when it is gone.
@@ -7957,7 +7957,7 @@ bool BoundStreamHostRange(const GuestDevice &device, u32 fetch_index, const u8 *
     return false;
   const u32 cpu_base = vb_words[0] & ~3u;
   const u32 vb_size = vb_words[1] & 0x3FFFFFCu;
-  if (cpu_base < 0x20000000u || !vb_size || vb_size > (8u << 20))
+  if (cpu_base < 0x20000000u || !vb_size || vb_size > (32u << 20))
     return false;
   const u32 gpu_base = d3d::CpuToGpuAddress(cpu_base);
   const u32 vb_lead = (fetch_lead && gpu_base >= 256 && vb_size + 256u <= kMaxFetchCopyBytes) ? 256u : 0u;
@@ -10334,7 +10334,7 @@ struct SpecKeep {
   u32 tex0[32] = {}, tex1[32] = {}, tex2[32] = {}, sampler[32] = {}, slots[32] = {};
   uint64_t dims_epoch = 0;  // ssasr-nx (2026-12-01): Video::TextureSlotDimsEpochLocked when made
 };
-constexpr u32 kSpecKeepSets = 128;
+constexpr u32 kSpecKeepSets = 256;
 constexpr u32 kSpecKeepWays = 4;
 constexpr u32 kSpecKeepSlots = kSpecKeepSets * kSpecKeepWays;
 SpecKeep g_spec_keep[kSpecKeepSlots];
@@ -15811,7 +15811,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     u32 empty_slot = kSpecKeepSlots;
     for (u32 w = 0; w < kSpecKeepWays; ++w) {
       const u32 cand_slot = base_slot + w;
-      const SpecKeep &cand = g_spec_keep[cand_slot];
+      SpecKeep &cand = g_spec_keep[cand_slot];
       if (cand.gen != g_spec_keep_gen) {
         if (empty_slot == kSpecKeepSlots)
           empty_slot = cand_slot;
@@ -15819,7 +15819,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       }
       if (cand.vs_entry != vs->entry || cand.ps_entry != ps_entry || cand.color_count != targets.color_count ||
           cand.bound_fetches != sk_bound || cand.per_instance != geometry.per_instance || cand.ab != ab_off ||
-          cand.color_mask != sk_mask || (cand.fetches != 0 && cand.dims_epoch != cur_dims_epoch))
+          cand.color_mask != sk_mask)
         continue;
       bool ci_ok = true;
       for (u32 i = 0; i < sk_colors; ++i) {
@@ -15830,18 +15830,39 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       }
       if (!ci_ok)
         continue;
-      if (cand_slot == g_spec_keep_last && (g_spec_lines_seen & kSpecLines) == 0) {
+      const bool dims_stale = cand.fetches != 0 && cand.dims_epoch != cur_dims_epoch;
+      if (!dims_stale && cand_slot == g_spec_keep_last && (g_spec_lines_seen & kSpecLines) == 0) {
         sk_slot = cand_slot;
         sk_hit = true;
         break;
       }
       if (SpecInputsSame(cand, sc)) {
-        sk_slot = cand_slot;
-        sk_hit = true;
-        sk_by_words = true;
-        g_spec_keep_last = cand_slot;
-        g_spec_lines_seen = 0;
-        break;
+        bool stack_ok = true;
+#if defined(PLUME_DEKO3D)
+        if (dims_stale && ps_entry && (ps_entry->textureFetchMask & 0xFF00u) && SsasrStackLayersOn()) {
+          u32 sl = 0;
+          for (u32 bits = ps_entry->textureFetchMask & 0xFF00u; bits; bits &= bits - 1) {
+            const u32 r = u32(std::countr_zero(bits));
+            const u32 word = sc.texture_indices[1][r];
+            if (word == kNullTexture3DSlot || !(word >> 31))
+              continue;
+            const u32 layers = Video::TextureSlotDimsLocked(word & 0xFFFFFu)[2];
+            if (layers && layers <= 64 && !(layers & (layers - 1)))
+              sl |= (u32(std::countr_zero(layers)) + 1u) << (8 + 3 * (r - 8));
+          }
+          stack_ok = ((cand.words.w[34] & 0xFFFFFF00u) == sl);
+        }
+#endif
+        if (stack_ok) {
+          if (dims_stale)
+            cand.dims_epoch = cur_dims_epoch;
+          sk_slot = cand_slot;
+          sk_hit = true;
+          sk_by_words = true;
+          g_spec_keep_last = cand_slot;
+          g_spec_lines_seen = 0;
+          break;
+        }
       }
     }
     if (!sk_hit) {
@@ -20591,15 +20612,28 @@ void QueueResolveReadbackLocked(VideoState &s, HostTexture *dest, uint32_t slice
   // engine, from the texture as the resolve left it (in the read layout): a wait for the 3D engine and the L2 written back
   // for the CPU (Deko3DFlushL2) instead of the copy layout's full barriers on both sides of a copy-engine copy. The
   // same 32 bits land at the same place.
+  // texel_readback_cs uses Texture2D::Load() which hardware-unpacks FP16/FP32 host formats (including
+  // R16G16B16A16_FLOAT) into float4 and writes FP32 words directly, eliminating copy-engine full barriers.
   u32 texel_words = 0u;
-  if (dest->host_format == plume::RenderFormat::R32_FLOAT && (guest_fmt == 30u || guest_fmt == 36u))
-    texel_words = 1u;
-  else if (dest->host_format == plume::RenderFormat::R32G32_FLOAT && guest_fmt == 29u)
-    texel_words = 2u;
-  else if (dest->host_format == plume::RenderFormat::R32G32B32A32_FLOAT && (guest_fmt == 37u || guest_fmt == 38u))
-    texel_words = 4u;
-  if (IsDeko3D() && texel_words != 0u && s.texel_readback_pipeline && dest->slot != UINT32_MAX && dest->texture &&
-      sasrt::gpu_round::On(sasrt::gpu_round::kTexelReadback)) {
+  plume::RenderFormat readback_fmt = dest->host_format;
+  if (ReadbackHostTexelBytes(dest->host_format) != 0u) {
+    if (guest_fmt == 29u || guest_fmt == 31u) {
+      texel_words = 2u;
+      readback_fmt = plume::RenderFormat::R32G32_FLOAT;
+    } else if (guest_fmt == 37u || guest_fmt == 38u || guest_fmt == 32u) {
+      texel_words = 4u;
+      readback_fmt = plume::RenderFormat::R32G32B32A32_FLOAT;
+    } else if (guest_fmt == 30u || guest_fmt == 36u) {
+      texel_words = 1u;
+      readback_fmt = plume::RenderFormat::R32_FLOAT;
+    }
+  }
+  const u32 read_slot =
+      (IsDeko3D() && texel_words != 0u && s.texel_readback_pipeline && dest->texture &&
+       sasrt::gpu_round::On(sasrt::gpu_round::kTexelReadback))
+          ? RawViewSlotLocked(*dest)
+          : UINT32_MAX;
+  if (read_slot != UINT32_MAX) {
     std::unique_ptr<plume::RenderDescriptorSet> &set = s.texel_readback_set[s.frame];
     if (!set || s.texel_readback_set_buffer[s.frame] != buffer) {
       if (set)
@@ -20619,7 +20653,7 @@ void QueueResolveReadbackLocked(VideoState &s, HostTexture *dest, uint32_t slice
       cmd->setPipeline(s.texel_readback_pipeline.get());
       cmd->setComputeDescriptorSet(s.texture_set.get(), 0);
       cmd->setComputeDescriptorSet(set.get(), 1);
-      u32 push[8] = {dest->slot, offset, texel_words, 0, 0, 0, 0, 0};  // TexelReadbackPush (texel_readback_cs.hlsl)
+      u32 push[8] = {read_slot, offset, texel_words, 0, 0, 0, 0, 0};  // TexelReadbackPush (texel_readback_cs.hlsl)
       static_assert(sizeof(push) == sizeof(TargetReadbackPush));
       cmd->setComputePushConstants(0, push, 0, sizeof(push));
       cmd->dispatch(1, 1, 1);
@@ -20628,7 +20662,7 @@ void QueueResolveReadbackLocked(VideoState &s, HostTexture *dest, uint32_t slice
         sasrt::gpu_round::Count(sasrt::gpu_round::kFenceFlush);
       else
         banjo::renut_gpu::record::FlushL2(cmd);
-      list.push_back({guest_pa, offset, dest->host_format, guest_fmt});
+      list.push_back({guest_pa, offset, readback_fmt, guest_fmt});
       sasrt::gpu_round::Count(sasrt::gpu_round::kTexelReadback);
       g_bound.pipeline = nullptr;
       g_bound.framebuffer = nullptr;

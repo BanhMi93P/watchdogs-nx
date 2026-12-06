@@ -42,6 +42,7 @@ if ($Reconfigure -or -not (Test-Path -LiteralPath (Join-Path $bdir 'CMakeCache.t
         -DBANJO_SWITCH_LTO=ON `
         -DBANJO_SWITCH_LTO_JOBS=4 `
         -DSSASR_NO_AB=ON `
+        -DSSASR_NO_THREADSAFE_STATICS_MORE=ON `
         -DBANJO_SWITCH_RENUT_DEBUG_INFO=ON `
         "-DPYTHON_EXECUTABLE=$pyFwd" `
         "-DPython3_EXECUTABLE=$pyFwd"

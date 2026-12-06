@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -393,19 +394,38 @@ bool ReadWithCache(FileHandle* fh, uint32_t id, std::span<uint8_t> buffer, size_
  * would serve another file's data.
  * ================================================================================================
  */
-struct RangeEntry {
+struct RangeKey {
   uint32_t id = 0;               // file (stable id per path, the same as IdOfPath)
-  uint64_t displacement = 0;   // where the read starts
-  uint32_t request = 0;           // how much the game asked for: part of the key, not a detail
+  uint64_t displacement = 0;     // where the read starts
+  uint32_t request = 0;          // how much the game asked for: part of the key, not a detail
+  bool operator==(const RangeKey& o) const {
+    return id == o.id && displacement == o.displacement && request == o.request;
+  }
+};
+
+struct RangeKeyHash {
+  size_t operator()(const RangeKey& k) const noexcept {
+    uint64_t h = (uint64_t(k.id) << 32) ^ uint64_t(k.request);
+    h ^= k.displacement + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebull;
+    h ^= h >> 31;
+    return static_cast<size_t>(h);
+  }
+};
+
+struct RangeEntry {
+  RangeKey key;
   // The bytes the disk returned. It can be shorter than `request` if the file ends earlier; it is
   // stored as is and returned as is, which is what the disk would have answered.
   std::shared_ptr<const std::vector<uint8_t>> data;
-  uint64_t usage = 0;              // for the LRU
 };
 
 std::mutex g_ranges_mutex;
-std::vector<RangeEntry> g_ranges;
-uint64_t g_ranges_usage = 0;
+std::list<RangeEntry> g_ranges_lru;  // front = most recently used, back = least recently used
+std::unordered_map<RangeKey, std::list<RangeEntry>::iterator, RangeKeyHash> g_ranges_map;
 uint64_t g_ranges_bytes = 0;
 bool g_ranges_no_memory = false;  // turned itself off for lack of RAM: not retried
 uint64_t g_ranges_stored = 0;     // sasrt-nx (2026-11-09 night): bytes that went in (rex_io_ranges_auto_off_mb)
@@ -485,13 +505,12 @@ bool IsSweepAndNote(uint32_t id, uint64_t displacement, uint32_t request) {
 std::shared_ptr<const std::vector<uint8_t>> SearchRange(uint32_t id, uint64_t displacement,
                                                         uint32_t request) {
   std::lock_guard lock(g_ranges_mutex);
-  for (auto& e : g_ranges) {
-    if (e.id == id && e.displacement == displacement && e.request == request) {
-      e.usage = ++g_ranges_usage;
-      return e.data;
-    }
+  auto it = g_ranges_map.find(RangeKey{id, displacement, request});
+  if (it == g_ranges_map.end()) {
+    return nullptr;
   }
-  return nullptr;
+  g_ranges_lru.splice(g_ranges_lru.begin(), g_ranges_lru, it->second);
+  return it->second->data;
 }
 
 /*
@@ -516,7 +535,8 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
     if (auto_off && g_ranges_stored >= auto_off && g_ranges_hits.load(std::memory_order_relaxed) == 0) {
       const uint64_t had = g_ranges_bytes >> 20;
       g_ranges_no_memory = true;
-      g_ranges.clear();
+      g_ranges_map.clear();
+      g_ranges_lru.clear();
       g_ranges_bytes = 0;
       g_ranges_inputs.store(0, std::memory_order_relaxed);
       g_ranges_bytes_live.store(0, std::memory_order_relaxed);
@@ -543,7 +563,8 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
       std::lock_guard lock(g_ranges_mutex);
       had = g_ranges_bytes >> 20;
       g_ranges_no_memory = true;
-      g_ranges.clear();
+      g_ranges_map.clear();
+      g_ranges_lru.clear();
       g_ranges_bytes = 0;
     }
     g_ranges_inputs.store(0, std::memory_order_relaxed);
@@ -555,36 +576,31 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
   }
 
   const size_t cap = size_t(REXCVAR_GET(masseffect_io_ranges_mb)) * 1024u * 1024u;
-  std::lock_guard lock(g_ranges_mutex);
-  for (const auto& e : g_ranges) {
-    if (e.id == id && e.displacement == displacement && e.request == request) {
+  std::vector<std::shared_ptr<const std::vector<uint8_t>>> evicted;
+  {
+    std::lock_guard lock(g_ranges_mutex);
+    const RangeKey key{id, displacement, request};
+    if (g_ranges_map.find(key) != g_ranges_map.end()) {
       return;  // another thread asked for the same range and got there first: its copy is just as good
     }
-  }
-  RangeEntry& new_entry = g_ranges.emplace_back();
-  new_entry.id = id;
-  new_entry.displacement = displacement;
-  new_entry.request = request;
-  new_entry.data = std::move(copy);
-  new_entry.usage = ++g_ranges_usage;
-  g_ranges_bytes += bytes;
-  g_ranges_stored += bytes;  // sasrt-nx (2026-11-09 night)
+    g_ranges_lru.push_front(RangeEntry{key, std::move(copy)});
+    g_ranges_map.emplace(key, g_ranges_lru.begin());
+    g_ranges_bytes += bytes;
+    g_ranges_stored += bytes;  // sasrt-nx (2026-11-09 night)
 
-  // LRU: evict the oldest until it fits. The entry just added has the highest use count, so it is
-  // never the one evicted.
-  while (g_ranges_bytes > cap && g_ranges.size() > 1) {
-    size_t old = 0;
-    for (size_t i = 1; i < g_ranges.size(); ++i) {
-      if (g_ranges[i].usage < g_ranges[old].usage) {
-        old = i;
-      }
+    // O(1) LRU eviction from tail while over cap (never evict the newly inserted front entry).
+    while (g_ranges_bytes > cap && g_ranges_lru.size() > 1) {
+      auto& oldest = g_ranges_lru.back();
+      const uint64_t old_bytes = oldest.data ? oldest.data->size() : 0;
+      g_ranges_bytes -= std::min<uint64_t>(old_bytes, g_ranges_bytes);
+      g_ranges_map.erase(oldest.key);
+      evicted.push_back(std::move(oldest.data));
+      g_ranges_lru.pop_back();
+      g_ranges_evictions.fetch_add(1, std::memory_order_relaxed);
     }
-    g_ranges_bytes -= g_ranges[old].data->size();
-    g_ranges.erase(g_ranges.begin() + static_cast<ptrdiff_t>(old));
-    g_ranges_evictions.fetch_add(1, std::memory_order_relaxed);
+    g_ranges_inputs.store(g_ranges_lru.size(), std::memory_order_relaxed);
+    g_ranges_bytes_live.store(g_ranges_bytes, std::memory_order_relaxed);
   }
-  g_ranges_inputs.store(g_ranges.size(), std::memory_order_relaxed);
-  g_ranges_bytes_live.store(g_ranges_bytes, std::memory_order_relaxed);
 }
 }  // namespace
 
@@ -593,17 +609,16 @@ uint64_t TrimRangeCache(uint64_t keep_bytes) {  // sasrt-nx (2026-11-09): host_p
   uint64_t freed = 0;
   {
     std::lock_guard lock(g_ranges_mutex);
-    while (g_ranges_bytes > keep_bytes && !g_ranges.empty()) {
-      size_t old = 0;
-      for (size_t i = 1; i < g_ranges.size(); ++i)
-        if (g_ranges[i].usage < g_ranges[old].usage) old = i;
-      const uint64_t bytes = g_ranges[old].data ? g_ranges[old].data->size() : 0;
+    while (g_ranges_bytes > keep_bytes && !g_ranges_lru.empty()) {
+      auto& oldest = g_ranges_lru.back();
+      const uint64_t bytes = oldest.data ? oldest.data->size() : 0;
       g_ranges_bytes -= std::min<uint64_t>(bytes, g_ranges_bytes);
       freed += bytes;
-      gone.push_back(std::move(g_ranges[old].data));
-      g_ranges.erase(g_ranges.begin() + long(old));
+      g_ranges_map.erase(oldest.key);
+      gone.push_back(std::move(oldest.data));
+      g_ranges_lru.pop_back();
     }
-    g_ranges_inputs.store(g_ranges.size(), std::memory_order_relaxed);
+    g_ranges_inputs.store(g_ranges_lru.size(), std::memory_order_relaxed);
     g_ranges_bytes_live.store(g_ranges_bytes, std::memory_order_relaxed);
   }
   return freed;

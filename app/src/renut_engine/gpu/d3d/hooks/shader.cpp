@@ -858,7 +858,12 @@ u32 CreateShaderRecord(const be_u32 *function, bool pixel) {
 
   shader->hash = HashShaderContainer(container);
   // Port 196 (TFU-nx's): kept for GetFunction (below), with banjo_renut_shader_get_function.
-  static const bool keep_container = REXCVAR_GET(banjo_renut_shader_get_function);
+  static std::atomic<int8_t> keep_latch{-1};
+  int8_t keep_container = keep_latch.load(std::memory_order_relaxed);
+  if (keep_container < 0) {
+    keep_container = REXCVAR_GET(banjo_renut_shader_get_function) ? 1 : 0;
+    keep_latch.store(keep_container, std::memory_order_relaxed);
+  }
   if (keep_container)
     shader->container.assign(container, container + u32(header->virtualSize) + u32(header->physicalSize));
   shader->entry = FindShaderEntry(shader->hash);
@@ -1013,7 +1018,12 @@ u32 D3DDevice_CreateVertexDeclaration_hook(rex::MappedPtr<GuestVertexElement> el
     declaration->elements.push_back(element[i]);
   BuildDeclarationLayout(*declaration);
   // Port 415 (renut_declaration_guest_fields): the original's guest-visible fields (VertexDeclarationRecord::guest_count).
-  static const bool guest_fields = REXCVAR_GET(renut_declaration_guest_fields);
+  static std::atomic<int8_t> gf_latch{-1};
+  int8_t guest_fields = gf_latch.load(std::memory_order_relaxed);
+  if (guest_fields < 0) {
+    guest_fields = REXCVAR_GET(renut_declaration_guest_fields) ? 1 : 0;
+    gf_latch.store(guest_fields, std::memory_order_relaxed);
+  }
   if (guest_fields) {
     const u32 count = u32(declaration->elements.size());  // at most 64 (the loop above)
     u32 max_stream = 0;

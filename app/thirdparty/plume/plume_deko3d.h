@@ -622,8 +622,11 @@ namespace plume {
         uint32_t sharedWordsSize = 0;
         DkViewport viewports[16]{};
         uint32_t viewportCount = 0;
+        uint16_t viewportFlippedMask = 0;
+        bool viewportValid = false;
         DkScissor scissors[16]{};
         uint32_t scissorCount = 0;
+        bool scissorValid = false;
         float blendConstant[4] = {};
 
         Deko3DCommandList(Deko3DCommandQueue *queue);

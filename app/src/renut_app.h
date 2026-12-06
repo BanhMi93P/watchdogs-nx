@@ -545,8 +545,10 @@ private:
             game_root / "installation2",
             parent_root / "disc1" / "installation1",
             parent_root / "disc1" / "installation2",
+#if !REX_PLATFORM_SWITCH
             parent_root / "Disc1" / "installation1",
             parent_root / "Disc1" / "installation2",
+#endif
             parent_root / "disc2" / "installation1",
             parent_root / "disc2" / "installation2",
             exe_dir / "game" / "installation1",
@@ -555,18 +557,26 @@ private:
             exe_dir / "game" / "disc1" / "installation2",
             exe_dir / "disc1" / "installation1",
             exe_dir / "disc1" / "installation2",
+#if !REX_PLATFORM_SWITCH
             exe_dir / "Disc1" / "installation1",
             exe_dir / "Disc1" / "installation2",
+#endif
         };
-        std::vector<std::filesystem::path> mounted_canonical;
+        std::vector<std::string> mounted_canonical;
         for (const auto& dir : candidates) {
             std::error_code ec;
             if (!std::filesystem::is_directory(dir, ec)) continue;
             auto canon = std::filesystem::weakly_canonical(dir, ec);
             if (ec) canon = dir;
+            std::string key = canon.generic_string();
+#if REX_PLATFORM_SWITCH || defined(_WIN32)
+            for (char& ch : key) {
+                if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+            }
+#endif
             bool duplicate = false;
             for (const auto& prev : mounted_canonical) {
-                if (prev == canon) {
+                if (prev == key) {
                     duplicate = true;
                     break;
                 }
@@ -576,7 +586,7 @@ private:
             auto dev = std::make_unique<rex::filesystem::HostPathDevice>(
                 "\\Device\\Harddisk0\\Partition1", dir, !REXCVAR_GET(allow_game_relative_writes));
             if (dev->Initialize() && vfs->RegisterDevice(std::move(dev))) {
-                mounted_canonical.push_back(std::move(canon));
+                mounted_canonical.push_back(std::move(key));
                 REXLOG_INFO("[watchdogs] Mounted multi-disc layer {} -> \\Device\\Harddisk0\\Partition1",
                             dir.string());
             } else {

@@ -1191,6 +1191,7 @@ private:
       }
     };
     follow();
+    RGPU_INFO("[renut] ring cleaner active priority 0x{:X} (blur_renut_ring_cleaner_priority)", priority);
     std::unique_lock lock(mutex_);
     for (;;) {
       cv_.wait(lock, [this] { return !queue_.empty() && (!queue_.front().fill.run || !fill_running_); });

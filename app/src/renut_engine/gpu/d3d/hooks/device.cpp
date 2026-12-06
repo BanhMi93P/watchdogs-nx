@@ -238,7 +238,7 @@ constexpr u32 kVtRenderer = 0x821BEDE0u;
 constexpr u32 kVtRainSplashes = 0x821F5454u;
 constexpr u32 kVtQuality = 0x821F54A4u;
 constexpr u32 kVtPostFx = 0x821F4E98u;
-constexpr u32 kVtDepthPass = 0x821F4F84u;
+constexpr u32 kVtDepthPass = 0x821F4EE4u;
 constexpr u32 kVtWater = 0x821F4FDCu;
 constexpr u32 kVtParaboloid = 0x821F51E0u;
 constexpr u32 kVtVegetation = 0x821F5028u;
@@ -246,8 +246,40 @@ constexpr u32 kVtTerrain = 0x821F54F8u;
 constexpr u32 kVtGeometryLod = 0x821F5594u;
 constexpr u32 kVtLodDithering = 0x821F523Cu;
 constexpr u32 kVtShadow = 0x821F5548u;
+constexpr u32 kVtRoad = 0x821F5408u;
 constexpr u32 kVtParticles = 0x821F52D4u;
 constexpr u32 kVtDeferredFX = 0x821F5320u;
+
+std::mutex g_wd_preset_mutex;
+std::atomic<int8_t> g_wd_preset_mode{-1};  // -1 uninit, 0 off, 1 balanced, 2 performance
+std::atomic<int8_t> g_wd_disable_para{-1};
+u32 g_wd_patched_cfg = 0;
+u32 g_wd_patched_copy = 0;
+float g_wd_expected_lod_scale = -1.0f;
+bool g_wd_sizes_locked = false;
+
+int8_t WatchdogsPerfPresetMode() {
+  int8_t m = g_wd_preset_mode.load(std::memory_order_acquire);
+  if (m < 0) {
+    std::lock_guard<std::mutex> lock(g_wd_preset_mutex);
+    m = g_wd_preset_mode.load(std::memory_order_relaxed);
+    if (m < 0) {
+      const std::string p = REXCVAR_GET(watchdogs_perf_preset);
+      m = (p == "performance") ? 2 : (p == "balanced" ? 1 : 0);
+      g_wd_preset_mode.store(m, std::memory_order_release);
+    }
+  }
+  return m;
+}
+
+bool WatchdogsDisableParaboloid() {
+  int8_t v = g_wd_disable_para.load(std::memory_order_relaxed);
+  if (v < 0) {
+    v = REXCVAR_GET(watchdogs_disable_paraboloid_reflections) ? 1 : 0;
+    g_wd_disable_para.store(v, std::memory_order_relaxed);
+  }
+  return v != 0;
+}
 
 bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, bool disable_paraboloid,
                                    bool allow_tex_size, float &out_lod_scale) {
@@ -257,7 +289,7 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   const u32 vt_spl = u32(LoadCfgI32(cfg, 468));
   const u32 vt_qual = u32(LoadCfgI32(cfg, 620));
   const u32 vt_post = u32(LoadCfgI32(cfg, 820));
-  const u32 vt_depth = u32(LoadCfgI32(cfg, 1040));
+  const u32 vt_depth = u32(LoadCfgI32(cfg, 944));
   const u32 vt_water = u32(LoadCfgI32(cfg, 1088));
   const u32 vt_para = u32(LoadCfgI32(cfg, 1168));
   const u32 vt_veg = u32(LoadCfgI32(cfg, 1256));
@@ -265,14 +297,14 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   const u32 vt_geom = u32(LoadCfgI32(cfg, 1408));
   const u32 vt_dith = u32(LoadCfgI32(cfg, 1680));
   const u32 vt_shad = u32(LoadCfgI32(cfg, 1744));
+  const u32 vt_road = u32(LoadCfgI32(cfg, 2272));
   const u32 vt_part = u32(LoadCfgI32(cfg, 2388));
   const u32 vt_dfx = u32(LoadCfgI32(cfg, 2448));
   if (vt_root != kVtRenderConfig || vt_qual != kVtQuality || vt_post != kVtPostFx ||
       vt_para != kVtParaboloid || vt_terr != kVtTerrain || vt_geom != kVtGeometryLod ||
       vt_shad != kVtShadow) {
-    static bool warned = false;
-    if (!warned) {
-      warned = true;
+    static std::atomic<uint8_t> warned{0};
+    if (warned.exchange(1, std::memory_order_relaxed) == 0) {
       RGPU_WARN("[renut] WatchDogs CRenderConfig {} ({:#010x}) vtable mismatch: root={:#x} qual={:#x} post={:#x} "
                 "para={:#x} terr={:#x} geom={:#x} shad={:#x}",
                 tag, va, vt_root, vt_qual, vt_post, vt_para, vt_terr, vt_geom, vt_shad);
@@ -286,6 +318,8 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   const i32 o_dof = LoadCfgI32(cfg, 820 + 32);
   const i32 o_mb = LoadCfgI32(cfg, 820 + 36);
   const i32 o_fxaa = LoadCfgI32(cfg, 820 + 80);
+  const i32 o_depth_pass = (vt_depth == kVtDepthPass) ? LoadCfgI32(cfg, 944 + 16) : -1;
+  const i32 o_depth_alpha = (vt_depth == kVtDepthPass) ? LoadCfgI32(cfg, 944 + 20) : -1;
   const float o_lod = LoadCfgF32(cfg, 1408 + 60);
   const float o_kill = LoadCfgF32(cfg, 1408 + 68);
   const float o_trees = LoadCfgF32(cfg, 1408 + 52);
@@ -295,6 +329,7 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   const i32 o_casc = LoadCfgI32(cfg, 1744 + 52);
   const i32 o_sh_sz = LoadCfgI32(cfg, 1744 + 280);
   const i32 o_csm_sz = LoadCfgI32(cfg, 1744 + 284);
+  const i32 o_fsm_sz = LoadCfgI32(cfg, 1744 + 408);
   const i32 o_soft = LoadCfgI32(cfg, 1744 + 296);
   const i32 o_sh_blur = LoadCfgI32(cfg, 1744 + 380);
   const i32 o_lr_dis = LoadCfgI32(cfg, 1744 + 440);
@@ -303,25 +338,39 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   const float o_sun2 = LoadCfgF32(cfg, 1744 + 64);
   const float o_sun3 = LoadCfgF32(cfg, 1744 + 68);
 
-  // Root (+0): skip redundant terrain decal depth pre-pass
-  StoreCfgI32(cfg, 316, 1);  // DisableTerrainDecalDepth
+  // Root (+0): preserves DisableDynamicLigths (+76), DisableLightEffects (+88), LightProbesMinAmbient (+368..404),
+  // UsePreBlendHistogram (+416) untouched for full night brightness & lighting.
+  StoreCfgF32(cfg, 128, std::min(LoadCfgF32(cfg, 128), perf ? 4.0f : 8.0f));  // FacadeBackfaceCullingMinDistance
+  if (perf)
+    StoreCfgI32(cfg, 260, 0);  // ClustersZPassMaxLOD (LOD0 only in Z-prepass)
+  StoreCfgI32(cfg, 316, 1);    // DisableTerrainDecalDepth
+  if (perf)
+    StoreCfgI32(cfg, 320, 1);  // DisableWaterDepth
+  if (allow_tex_size && perf) {
+    const i32 whf = LoadCfgI32(cfg, 2548);
+    if (whf > 256)
+      StoreCfgI32(cfg, 2548, 256);  // WaterHeightfieldTextureSize
+  }
 
-  // RainSplashes (+468)
+  // RainSplashes (+468) — preserves HDR (+572) untouched
   if (vt_spl == kVtRainSplashes && perf) {
     StoreCfgI32(cfg, 468 + 120, 0);  // RenderSplashes
   }
 
-  // Quality/Rain (+620)
+  // Environment/Quality (+620) — preserves DisableSky (+640) untouched
   StoreCfgI32(cfg, 620 + 40, 0);  // HighQualityParticles
   StoreCfgI32(cfg, 620 + 44, 0);  // HighQualityEnvironmentDOF
   StoreCfgI32(cfg, 620 + 48, 0);  // RainLighting
   if (perf) {
     StoreCfgI32(cfg, 620 + 28, 0);  // RainNumSplashesPerSecond
     StoreCfgI32(cfg, 620 + 36, 1);  // DisableGodRayCloudMasking
+    StoreCfgI32(cfg, 620 + 56, std::min(LoadCfgI32(cfg, 620 + 56), 1));  // HairMaxNumLights
+    StoreCfgI32(cfg, 620 + 68, std::min(LoadCfgI32(cfg, 620 + 68), 1));  // SkinMaxNumLights
+    StoreCfgI32(cfg, 620 + 80, std::min(LoadCfgI32(cfg, 620 + 80), 2));  // ParticlesMaxNumLights
   }
   StoreCfgF32(cfg, 620 + 88, LoadCfgF32(cfg, 620 + 88) * (perf ? 0.6f : 0.8f));  // RainDensityFactor
 
-  // PostFX/SSAO (+820) — preserves PostFxHDR / HDR / sky / dynamic lights / auto-exposure untouched
+  // PostFX/SSAO (+820) — preserves Post/ArtisticPost/StandardPost/UseCompactFPRenderTarget/UseColorGrading/PostFxHDR
   StoreCfgI32(cfg, 820 + 32, 0);            // DepthOfField
   StoreCfgI32(cfg, 820 + 36, 0);            // MotionBlur
   StoreCfgI32(cfg, 820 + 40, 0);            // VelocityMotionBlur
@@ -330,15 +379,24 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   StoreCfgI32(cfg, 820 + 84, 0);            // UseSSAO
   StoreCfgI32(cfg, 820 + 96, 1);            // FogHalfRes
 
-  // DepthPass (+1040): skip alpha-test discard draws in Z-prepass (drawn normally in G-buffer)
+  // CRenderDepthPassConfig (+944, vt 0x821F4EE4): skip alpha-test discard draws in Z-prepass
   if (vt_depth == kVtDepthPass) {
-    StoreCfgI32(cfg, 1040 + 20, 0);  // DepthPassEnableAlpha
+    StoreCfgI32(cfg, 944 + 20, 0);  // DepthPassEnableAlpha
   }
 
   // Water (+1088)
   if (vt_water == kVtWater) {
+    StoreCfgF32(cfg, 1088 + 24, std::max(LoadCfgF32(cfg, 1088 + 24), perf ? 8.0f : 5.0f));  // WaterReflectionSizeThreshold
     StoreCfgI32(cfg, 1088 + 28, 0);  // WaterReflectionQuality
     StoreCfgI32(cfg, 1088 + 32, 1);  // DisableSplinesInReflection
+    StoreCfgF32(cfg, 1088 + 36, std::min(LoadCfgF32(cfg, 1088 + 36), perf ? 0.45f : 0.65f));  // ReflectionMaxDistanceScaleModifier
+    if (allow_tex_size) {
+      const i32 target_wref = perf ? 256 : 384;
+      if (LoadCfgI32(cfg, 1088 + 40) > target_wref)
+        StoreCfgI32(cfg, 1088 + 40, target_wref);  // ReflectionTextureSizeX
+      if (LoadCfgI32(cfg, 1088 + 44) > target_wref)
+        StoreCfgI32(cfg, 1088 + 44, target_wref);  // ReflectionTextureSizeY
+    }
     if (perf)
       StoreCfgI32(cfg, 1088 + 48, 0);  // WaterRefraction
   }
@@ -357,7 +415,7 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   StoreCfgI32(cfg, 1168 + 56, 0);  // ParaboloidReflectionRenderDownward
   StoreCfgI32(cfg, 1168 + 60, 0);  // ParaboloidReflectionSampleShadow
 
-  // Vegetation (+1256): exclude trees/clusters from far CSM cascades 2-3 & disable displacement/collision spheres
+  // Vegetation (+1256): exclude trees/clusters from far CSM cascades & disable displacement/collision spheres
   if (vt_veg == kVtVegetation) {
     StoreCfgI32(cfg, 1256 + 20, perf ? 0xC : 0x8);  // RealTreeCsmExcludeMask
     StoreCfgI32(cfg, 1256 + 24, perf ? 0xC : 0x8);  // ClusterCsmExcludeMask
@@ -366,74 +424,134 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   }
 
   // Terrain (+1348)
-  StoreCfgF32(cfg, 1348 + 20, LoadCfgF32(cfg, 1348 + 20) * (perf ? 0.65f : 0.8f));
-  StoreCfgF32(cfg, 1348 + 24, LoadCfgF32(cfg, 1348 + 24) * (perf ? 0.65f : 0.8f));
+  StoreCfgF32(cfg, 1348 + 20, LoadCfgF32(cfg, 1348 + 20) * (perf ? 0.60f : 0.80f));
+  StoreCfgF32(cfg, 1348 + 24, LoadCfgF32(cfg, 1348 + 24) * (perf ? 0.60f : 0.80f));
 
   // Geometry/LOD (+1408)
-  const float new_leaves = o_leaves * (perf ? 0.50f : 0.70f);
-  const float new_trees = o_trees * (perf ? 0.55f : 0.75f);
-  const float new_lod = o_lod * (perf ? 0.65f : 0.80f);
-  const float new_kill = o_kill * (perf ? 0.60f : 0.78f);
-  const float new_scene_min = std::max(o_scene_min * (perf ? 1.6f : 1.3f), 0.02f);
-  const float new_bld_sw = o_bld_sw * (perf ? 0.65f : 0.80f);
+  const float new_leaves = o_leaves * (perf ? 0.45f : 0.70f);
+  const float new_trees = o_trees * (perf ? 0.45f : 0.75f);
+  const float new_lod = o_lod * (perf ? 0.58f : 0.80f);
+  const float new_kill = o_kill * (perf ? 0.52f : 0.78f);
+  const float new_scene_min = std::max(o_scene_min * (perf ? 2.0f : 1.3f), perf ? 0.028f : 0.015f);
+  const float new_bld_sw = o_bld_sw * (perf ? 0.55f : 0.80f);
   StoreCfgF32(cfg, 1408 + 44, new_leaves);
-  StoreCfgF32(cfg, 1408 + 48, std::min(LoadCfgF32(cfg, 1408 + 48), perf ? 45.0f : 65.0f));
+  StoreCfgF32(cfg, 1408 + 48, std::min(LoadCfgF32(cfg, 1408 + 48), perf ? 40.0f : 65.0f));
   StoreCfgF32(cfg, 1408 + 52, new_trees);
-  StoreCfgF32(cfg, 1408 + 56, LoadCfgF32(cfg, 1408 + 56) * (perf ? 0.65f : 0.80f));
+  StoreCfgF32(cfg, 1408 + 56, LoadCfgF32(cfg, 1408 + 56) * (perf ? 0.58f : 0.80f));
   StoreCfgF32(cfg, 1408 + 60, new_lod);
   StoreCfgF32(cfg, 1408 + 68, new_kill);
-  StoreCfgF32(cfg, 1408 + 76, LoadCfgF32(cfg, 1408 + 76) * (perf ? 0.50f : 0.70f));
-  StoreCfgI32(cfg, 1408 + 80, std::min(LoadCfgI32(cfg, 1408 + 80), perf ? 64 : 100));
-  StoreCfgI32(cfg, 1408 + 84, std::min(LoadCfgI32(cfg, 1408 + 84), perf ? 16 : 28));
-  StoreCfgF32(cfg, 1408 + 120, std::max(LoadCfgF32(cfg, 1408 + 120) * (perf ? 1.6f : 1.3f), 0.025f));
+  StoreCfgF32(cfg, 1408 + 76, LoadCfgF32(cfg, 1408 + 76) * (perf ? 0.45f : 0.70f));
+  StoreCfgI32(cfg, 1408 + 80, std::min(LoadCfgI32(cfg, 1408 + 80), perf ? 48 : 100));
+  StoreCfgI32(cfg, 1408 + 84, std::min(LoadCfgI32(cfg, 1408 + 84), perf ? 12 : 28));
+  StoreCfgI32(cfg, 1408 + 96, std::max(LoadCfgI32(cfg, 1408 + 96), perf ? 2 : 1));   // RealtreeShadowMinLODLeaf
+  StoreCfgI32(cfg, 1408 + 100, std::max(LoadCfgI32(cfg, 1408 + 100), perf ? 2 : 1)); // RealtreeShadowMinLODTrunk
+  if (perf) {
+    StoreCfgF32(cfg, 1408 + 104, std::max(LoadCfgF32(cfg, 1408 + 104), 0.03f));  // RealTreeLeafMinSize
+    StoreCfgF32(cfg, 1408 + 112, std::max(LoadCfgF32(cfg, 1408 + 112), 0.03f));  // RealTreeNodeMinSize
+    StoreCfgF32(cfg, 1408 + 128, std::max(LoadCfgF32(cfg, 1408 + 128), 0.04f));  // ClusterObjectMinSizeDetail
+  }
+  const float sh_min_scale = perf ? 2.0f : 1.5f;
+  StoreCfgF32(cfg, 1408 + 116, std::max(LoadCfgF32(cfg, 1408 + 116), sh_min_scale));  // RealTreeMinSizeShadowScale
+  StoreCfgF32(cfg, 1408 + 124, std::max(LoadCfgF32(cfg, 1408 + 124), sh_min_scale));  // ClusterMinSizeShadowScale
+  StoreCfgF32(cfg, 1408 + 144, std::max(LoadCfgF32(cfg, 1408 + 144), sh_min_scale));  // SceneObjectMinSizeShadowScale
+  StoreCfgF32(cfg, 1408 + 120, std::max(LoadCfgF32(cfg, 1408 + 120) * (perf ? 1.8f : 1.3f), perf ? 0.03f : 0.02f));
   StoreCfgF32(cfg, 1408 + 132, new_scene_min);
-  StoreCfgF32(cfg, 1408 + 136, std::max(LoadCfgF32(cfg, 1408 + 136) * (perf ? 1.8f : 1.4f), 0.03f));
-  StoreCfgF32(cfg, 1408 + 148, std::max(LoadCfgF32(cfg, 1408 + 148) * (perf ? 1.8f : 1.4f), 0.03f));
-  StoreCfgF32(cfg, 1408 + 160, std::max(LoadCfgF32(cfg, 1408 + 160) * (perf ? 1.8f : 1.4f), 0.04f));
-  StoreCfgF32(cfg, 1408 + 164, std::max(LoadCfgF32(cfg, 1408 + 164) * (perf ? 1.8f : 1.4f), 0.04f));
-  StoreCfgF32(cfg, 1408 + 172, LoadCfgF32(cfg, 1408 + 172) * (perf ? 0.75f : 0.85f));
+  StoreCfgF32(cfg, 1408 + 136, std::max(LoadCfgF32(cfg, 1408 + 136) * (perf ? 2.0f : 1.4f), perf ? 0.04f : 0.03f));
+  StoreCfgF32(cfg, 1408 + 148, std::max(LoadCfgF32(cfg, 1408 + 148) * (perf ? 2.0f : 1.4f), perf ? 0.04f : 0.03f));
+  StoreCfgF32(cfg, 1408 + 160, std::max(LoadCfgF32(cfg, 1408 + 160) * (perf ? 2.0f : 1.4f), perf ? 0.05f : 0.04f));
+  StoreCfgF32(cfg, 1408 + 164, std::max(LoadCfgF32(cfg, 1408 + 164) * (perf ? 2.0f : 1.4f), perf ? 0.05f : 0.04f));
+  StoreCfgF32(cfg, 1408 + 172, LoadCfgF32(cfg, 1408 + 172) * (perf ? 0.70f : 0.85f));
+  StoreCfgF32(cfg, 1408 + 176, std::min(LoadCfgF32(cfg, 1408 + 176), perf ? 450.0f : 650.0f));  // BuildingWorldKillDistance
   StoreCfgF32(cfg, 1408 + 180, new_bld_sw);
-  StoreCfgF32(cfg, 1408 + 184, LoadCfgF32(cfg, 1408 + 184) * (perf ? 0.65f : 0.80f));
+  StoreCfgF32(cfg, 1408 + 184, LoadCfgF32(cfg, 1408 + 184) * (perf ? 0.58f : 0.80f));
   StoreCfgI32(cfg, 1408 + 196, 1);  // DisableClusterProjectedDecal
-  StoreCfgF32(cfg, 1408 + 220, LoadCfgF32(cfg, 1408 + 220) * (perf ? 0.50f : 0.70f));
+  const float decal_mul = perf ? 0.55f : 0.75f;
+  for (u32 off = 200; off <= 216; off += 4) {
+    const float v = LoadCfgF32(cfg, 1408 + off);
+    if (v > 0.0f)
+      StoreCfgF32(cfg, 1408 + off, v * decal_mul);
+  }
+  StoreCfgF32(cfg, 1408 + 220, LoadCfgF32(cfg, 1408 + 220) * (perf ? 0.45f : 0.70f));
+  if (perf) {
+    const float rm_end = LoadCfgF32(cfg, 1408 + 228);
+    if (rm_end > 15.0f)
+      StoreCfgF32(cfg, 1408 + 228, 15.0f);  // RoadMarkingsFadeEndDistance
+  }
 
-  // LodDithering (+1680): disable dual-LOD alpha-discard transitions (major early-Z & draw-call savings)
+  // LodDithering (+1680): disable dual-LOD alpha-discard transitions
   if (vt_dith == kVtLodDithering) {
     StoreCfgI32(cfg, 1680 + 12, 1);  // DisableLODDithering
   }
 
   // Shadows (+1744)
   StoreCfgI32(cfg, 1744 + 20, 1);  // DisableShadowGenTerrain
-  const i32 new_casc = (perf && o_casc > 3) ? 3 : o_casc;
+  const i32 target_casc = perf ? 2 : 3;
+  const i32 new_casc = (o_casc > target_casc) ? target_casc : o_casc;
   if (new_casc != o_casc)
-    StoreCfgI32(cfg, 1744 + 52, new_casc);  // CascadesNum
-  i32 new_sh_sz = o_sh_sz, new_csm_sz = o_csm_sz;
-  if (allow_tex_size && perf) {
-    if (o_sh_sz > 512) {
-      new_sh_sz = 512;
+    StoreCfgI32(cfg, 1744 + 52, new_casc);  // CascadesNum (2 => 2x1 atlas, cuts 2 cascade passes)
+  i32 new_sh_sz = o_sh_sz, new_csm_sz = o_csm_sz, new_fsm_sz = o_fsm_sz;
+  if (allow_tex_size) {
+    const i32 target_sh = perf ? 384 : 512;
+    const i32 target_csm = perf ? 448 : 512;
+    const i32 target_fsm = perf ? 512 : 768;
+    const i32 target_gr = 256;
+    const i32 target_stat = perf ? 128 : 192;
+    if (o_sh_sz > target_sh) {
+      new_sh_sz = target_sh;
       StoreCfgI32(cfg, 1744 + 280, new_sh_sz);  // ShadowMapSize
     }
-    if (o_csm_sz > 512) {
-      new_csm_sz = 512;
+    if (o_csm_sz > target_csm) {
+      new_csm_sz = target_csm;
       StoreCfgI32(cfg, 1744 + 284, new_csm_sz);  // CSMShadowMapSize
     }
+    if (o_fsm_sz > target_fsm) {
+      new_fsm_sz = target_fsm;
+      StoreCfgI32(cfg, 1744 + 408, new_fsm_sz);  // FSMShadowMapSize
+    }
+    if (LoadCfgI32(cfg, 1744 + 292) > target_gr)
+      StoreCfgI32(cfg, 1744 + 292, target_gr);   // GodRaysShadowMapSize
+    if (LoadCfgI32(cfg, 1744 + 372) > target_stat)
+      StoreCfgI32(cfg, 1744 + 372, target_stat); // StaticShadowMapSize
   }
   StoreCfgI32(cfg, 1744 + 296, 0);  // SoftShadows
+  StoreCfgF32(cfg, 1744 + 320, std::max(LoadCfgF32(cfg, 1744 + 320), perf ? 0.08f : 0.06f));  // MinProjectedRatio
   StoreCfgI32(cfg, 1744 + 324, 1);  // ForceLeafSingleSlice
+  StoreCfgI32(cfg, 1744 + 376, 0);  // AlwaysUpdateNewStaticShadowMaps
   StoreCfgI32(cfg, 1744 + 380, 0);  // ShadowBilateralBlur
+  StoreCfgI32(cfg, 1744 + 384, std::min(LoadCfgI32(cfg, 1744 + 384), 3));  // ShadowBilateralBlurNumSamples
   StoreCfgF32(cfg, 1744 + 304, LoadCfgF32(cfg, 1744 + 304) * (perf ? 0.35f : 0.60f));
-  const float sun_mul = perf ? 0.70f : 0.82f;
+  float n_sun[4];
+  if (new_casc == 2) {
+    n_sun[0] = 10.0f;
+    n_sun[1] = 55.0f;
+    n_sun[2] = 55.0f;
+    n_sun[3] = 55.0f;
+  } else {
+    const float sun_mul = perf ? 0.70f : 0.82f;
+    n_sun[0] = o_sun0 * sun_mul;
+    n_sun[1] = o_sun1 * sun_mul;
+    n_sun[2] = o_sun2 * sun_mul;
+    n_sun[3] = o_sun3 * sun_mul;
+  }
+  const float obj_csm_floor[4] = {perf ? 0.35f : 0.20f, perf ? 1.0f : 0.60f, perf ? 2.5f : 1.5f, perf ? 4.0f : 2.5f};
+  const float tree_csm_floor[4] = {perf ? 0.50f : 0.30f, perf ? 1.5f : 0.90f, perf ? 3.0f : 2.0f, perf ? 5.0f : 3.5f};
   const float csm_min_mul = perf ? 1.6f : 1.3f;
   for (u32 i = 0; i < 4; ++i) {
-    StoreCfgF32(cfg, 1744 + 56 + i * 4, LoadCfgF32(cfg, 1744 + 56 + i * 4) * sun_mul);
-    StoreCfgF32(cfg, 1744 + 104 + i * 4, LoadCfgF32(cfg, 1744 + 104 + i * 4) * csm_min_mul);
-    StoreCfgF32(cfg, 1744 + 120 + i * 4, LoadCfgF32(cfg, 1744 + 120 + i * 4) * csm_min_mul);
+    StoreCfgF32(cfg, 1744 + 56 + i * 4, n_sun[i]);
+    StoreCfgF32(cfg, 1744 + 104 + i * 4, std::max(LoadCfgF32(cfg, 1744 + 104 + i * 4) * csm_min_mul, obj_csm_floor[i]));
+    StoreCfgF32(cfg, 1744 + 120 + i * 4, std::max(LoadCfgF32(cfg, 1744 + 120 + i * 4) * csm_min_mul, tree_csm_floor[i]));
   }
-  StoreCfgI32(cfg, 1744 + 368, std::min(LoadCfgI32(cfg, 1744 + 368), perf ? 4 : 6));
-  StoreCfgF32(cfg, 1744 + 400, std::max(LoadCfgF32(cfg, 1744 + 400) * (perf ? 2.5f : 1.5f), perf ? 0.08f : 0.04f));
-  StoreCfgF32(cfg, 1744 + 420, LoadCfgF32(cfg, 1744 + 420) * (perf ? 0.55f : 0.75f));
+  StoreCfgI32(cfg, 1744 + 368, std::min(LoadCfgI32(cfg, 1744 + 368), perf ? 2 : 4));  // MaxStaticShadowMaps
+  StoreCfgF32(cfg, 1744 + 400, std::max(LoadCfgF32(cfg, 1744 + 400) * (perf ? 2.5f : 1.5f), perf ? 0.15f : 0.08f));
+  StoreCfgF32(cfg, 1744 + 420, LoadCfgF32(cfg, 1744 + 420) * (perf ? 0.50f : 0.75f));
   StoreCfgI32(cfg, 1744 + 440, perf ? 1 : 0);  // LRShadowDisable
-  StoreCfgF32(cfg, 1744 + 492, LoadCfgF32(cfg, 1744 + 492) * (perf ? 0.60f : 0.75f));
+  StoreCfgF32(cfg, 1744 + 492, LoadCfgF32(cfg, 1744 + 492) * (perf ? 0.55f : 0.75f));
+
+  // Road (+2272)
+  if (vt_road == kVtRoad && perf) {
+    StoreCfgF32(cfg, 2272 + 36, std::min(LoadCfgF32(cfg, 2272 + 36), 128.0f));  // RoadLowResDistance
+    StoreCfgI32(cfg, 2272 + 40, std::min(LoadCfgI32(cfg, 2272 + 40), 16));      // RoadMaxNbrBuildJobsPerFrame
+  }
 
   // Particles (+2388)
   if (vt_part == kVtParticles) {
@@ -447,105 +565,131 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   }
 
   out_lod_scale = new_lod;
-  RGPU_INFO("[renut] WatchDogs CRenderConfig {} ({:#010x}) preset={}: "
+  RGPU_INFO("[renut] WatchDogs CRenderConfig {} ({:#010x}) preset={} texSz={}: "
             "UseSSAO {}->0 FogHalfRes {}->1 DOF {}->0 MB {}->0 FXAA {}->{} ParaDis={} | "
             "LodScale {:.2f}->{:.2f} KillLodScale {:.2f}->{:.2f} RealTreesLodScale {:.2f}->{:.2f} "
             "LeavesRatio {:.2f}->{:.2f} SceneObjMin {:.3f}->{:.3f} BldgSwitch {:.1f}->{:.1f} | "
-            "Cascades {}->{} ShMap {}->{} CSM {}->{} SoftShadows {}->0 ShBlur {}->0 LRShadowDisable {}->{} "
+            "Cascades {}->{} ShMap {}->{} CSM {}->{} FSM {}->{} SoftShadows {}->0 ShBlur {}->0 LRShadowDisable {}->{} "
             "SunRange ({:.1f},{:.1f},{:.1f},{:.1f})->({:.1f},{:.1f},{:.1f},{:.1f}) | "
-            "NoLodDither={} NoDepthAlpha={} NoVegDisp={} NoSSS/Hair={}",
-            tag, va, perf ? "performance" : "balanced",
+            "DepthPass={} DepthAlpha {}->0 NoLodDither={} NoVegDisp={} NoSSS/Hair={}",
+            tag, va, perf ? "performance" : "balanced", allow_tex_size ? 1 : 0,
             o_ssao, o_fog_hr, o_dof, o_mb, o_fxaa, perf ? 0 : 1, disable_paraboloid ? 1 : 0,
             o_lod, new_lod, o_kill, new_kill, o_trees, new_trees, o_leaves, new_leaves,
             o_scene_min, new_scene_min, o_bld_sw, new_bld_sw,
-            o_casc, new_casc, o_sh_sz, new_sh_sz, o_csm_sz, new_csm_sz,
+            o_casc, new_casc, o_sh_sz, new_sh_sz, o_csm_sz, new_csm_sz, o_fsm_sz, new_fsm_sz,
             o_soft, o_sh_blur, o_lr_dis, perf ? 1 : 0,
             o_sun0, o_sun1, o_sun2, o_sun3,
-            o_sun0 * sun_mul, o_sun1 * sun_mul, o_sun2 * sun_mul, o_sun3 * sun_mul,
-            vt_dith == kVtLodDithering ? 1 : 0, vt_depth == kVtDepthPass ? 1 : 0,
+            n_sun[0], n_sun[1], n_sun[2], n_sun[3],
+            o_depth_pass, o_depth_alpha,
+            vt_dith == kVtLodDithering ? 1 : 0,
             vt_veg == kVtVegetation ? 1 : 0, vt_dfx == kVtDeferredFX ? 1 : 0);
   return true;
 }
 
-void TryApplyWatchdogsRenderConfigPreset() {
-  static const std::string preset = REXCVAR_GET(watchdogs_perf_preset);
-  if (preset != "balanced" && preset != "performance")
+void OnWatchdogsConfigLoaded(uint8_t *base, u32 cfg_va, const char *reason) {
+  const int8_t mode = WatchdogsPerfPresetMode();
+  if (mode == 0 || !IsValidGuestPtrVa(cfg_va))
     return;
-  static std::mutex preset_mutex;
-  std::lock_guard<std::mutex> lock(preset_mutex);
-  const bool perf = (preset == "performance");
-  static const bool disable_paraboloid = REXCVAR_GET(watchdogs_disable_paraboloid_reflections);
+  u8 *cfg = base + cfg_va;
+  if (u32(LoadCfgI32(cfg, 0)) != kVtRenderConfig)
+    return;
+  std::lock_guard<std::mutex> lock(g_wd_preset_mutex);
+  const bool perf = (mode == 2);
+  const bool disable_paraboloid = WatchdogsDisableParaboloid();
+  // Lock target shadow/reflection sizes synchronously on CConfig::Load and re-stamp identical sizes on CConfig::Reload.
+  if (PatchOneWatchdogsRenderConfig(cfg, cfg_va, reason, perf, disable_paraboloid, true, g_wd_expected_lod_scale)) {
+    g_wd_patched_cfg = cfg_va;
+    g_wd_sizes_locked = true;
+  }
+  const u32 rend_va = LoadGuestU32(kGuestRendererGlobalVa);
+  if (IsValidGuestPtrVa(rend_va)) {
+    u8 *rend_ptr = base + rend_va;
+    if (u32(LoadCfgI32(rend_ptr, 0)) == kVtRenderer) {
+      const u32 copy_va = u32(LoadCfgI32(rend_ptr, 20));
+      if (IsValidGuestPtrVa(copy_va) && copy_va != cfg_va) {
+        float ignored = 0.0f;
+        if (PatchOneWatchdogsRenderConfig(base + copy_va, copy_va, "CRenderer::config(sync)", perf,
+                                          disable_paraboloid, true, ignored)) {
+          g_wd_patched_copy = copy_va;
+        }
+      }
+    }
+  }
+}
 
-  static u32 patched_cfg = 0;
-  static u32 patched_copy = 0;
-  static float expected_lod_scale = -1.0f;
+void TryApplyWatchdogsRenderConfigPreset() {
+  const int8_t mode = WatchdogsPerfPresetMode();
+  if (mode == 0)
+    return;
+  std::lock_guard<std::mutex> lock(g_wd_preset_mutex);
+  const bool perf = (mode == 2);
+  const bool disable_paraboloid = WatchdogsDisableParaboloid();
+
   static u32 verify_tick = 0;
 
   const u32 cfg_va = LoadGuestU32(kGuestRenderConfigGlobalVa);
   const u32 rend_va = LoadGuestU32(kGuestRendererGlobalVa);
   u32 copy_va = 0;
-  u8 *rend_ptr = nullptr;
   if (IsValidGuestPtrVa(rend_va)) {
-    rend_ptr = GuestPtr<u8>(rend_va);
-    if (rend_ptr && u32(LoadCfgI32(rend_ptr, 0)) == kVtRenderer) {
+    if (u8 *rend_ptr = GuestPtr<u8>(rend_va); rend_ptr && u32(LoadCfgI32(rend_ptr, 0)) == kVtRenderer) {
       const u32 cand = u32(LoadCfgI32(rend_ptr, 20));
       if (IsValidGuestPtrVa(cand))
         copy_va = cand;
-    } else {
-      rend_ptr = nullptr;
     }
   }
 
-  // Periodically verify CRenderConfig wasn't reset by XML/world/save reload.
+  // Periodically verify CRenderConfig wasn't reset by an unhooked reload path.
   bool force_recheck = false;
-  if (patched_copy != 0 && copy_va == patched_copy && expected_lod_scale > 0.0f && (++verify_tick % 60u) == 0u) {
+  if (g_wd_patched_copy != 0 && copy_va == g_wd_patched_copy && g_wd_expected_lod_scale > 0.0f &&
+      (++verify_tick % 60u) == 0u) {
     if (u8 *copy_ptr = GuestPtr<u8>(copy_va)) {
       if (u32(LoadCfgI32(copy_ptr, 0)) == kVtRenderConfig &&
           (LoadCfgI32(copy_ptr, 820 + 96) != 1 || LoadCfgI32(copy_ptr, 1744 + 296) != 0 ||
            LoadCfgI32(copy_ptr, 1168 + 12) != (disable_paraboloid ? 1 : 0) ||
            (u32(LoadCfgI32(copy_ptr, 1680)) == kVtLodDithering && LoadCfgI32(copy_ptr, 1680 + 12) != 1) ||
            (u32(LoadCfgI32(copy_ptr, 1256)) == kVtVegetation && LoadCfgI32(copy_ptr, 1256 + 28) != 0) ||
-           std::abs(LoadCfgF32(copy_ptr, 1408 + 60) - expected_lod_scale) > 1e-3f)) {
-        patched_cfg = 0;
-        patched_copy = 0;
+           std::abs(LoadCfgF32(copy_ptr, 1408 + 60) - g_wd_expected_lod_scale) > 1e-3f)) {
+        g_wd_patched_cfg = 0;
+        g_wd_patched_copy = 0;
         force_recheck = true;
       }
     }
   }
 
-  if (!force_recheck && (!cfg_va || cfg_va == patched_cfg) && (!copy_va || copy_va == patched_copy)) [[likely]]
+  if (!force_recheck && (!cfg_va || cfg_va == g_wd_patched_cfg) && (!copy_va || copy_va == g_wd_patched_copy)) [[likely]]
     return;
 
-  if (cfg_va != patched_cfg && IsValidGuestPtrVa(cfg_va)) {
-    if (PatchOneWatchdogsRenderConfig(GuestPtr<u8>(cfg_va), cfg_va, "global", perf, disable_paraboloid,
-                                      patched_copy == 0 && copy_va == 0, expected_lod_scale)) {
-      patched_cfg = cfg_va;
+  const bool allow_sz = g_wd_sizes_locked || (g_wd_patched_copy == 0 && copy_va == 0);
+  if (cfg_va != g_wd_patched_cfg && IsValidGuestPtrVa(cfg_va)) {
+    if (PatchOneWatchdogsRenderConfig(GuestPtr<u8>(cfg_va), cfg_va, "global", perf, disable_paraboloid, allow_sz,
+                                      g_wd_expected_lod_scale)) {
+      g_wd_patched_cfg = cfg_va;
+      if (allow_sz)
+        g_wd_sizes_locked = true;
     }
   }
-  if (copy_va != patched_copy && copy_va) {
+  if (copy_va != g_wd_patched_copy && copy_va) {
     if (copy_va == cfg_va) {
-      patched_copy = copy_va;
+      g_wd_patched_copy = copy_va;
     } else if (u8 *copy_ptr = GuestPtr<u8>(copy_va)) {
       const bool already_scaled =
-          patched_cfg != 0 && expected_lod_scale > 0.0f &&
+          g_wd_patched_cfg != 0 && g_wd_expected_lod_scale > 0.0f &&
           u32(LoadCfgI32(copy_ptr, 0)) == kVtRenderConfig &&
           LoadCfgI32(copy_ptr, 820 + 96) == 1 &&
           LoadCfgI32(copy_ptr, 1744 + 296) == 0 &&
           LoadCfgI32(copy_ptr, 1168 + 12) == (disable_paraboloid ? 1 : 0) &&
           (u32(LoadCfgI32(copy_ptr, 1680)) != kVtLodDithering || LoadCfgI32(copy_ptr, 1680 + 12) == 1) &&
           (u32(LoadCfgI32(copy_ptr, 1256)) != kVtVegetation || LoadCfgI32(copy_ptr, 1256 + 28) == 0) &&
-          std::abs(LoadCfgF32(copy_ptr, 1408 + 60) - expected_lod_scale) < 1e-4f;
+          std::abs(LoadCfgF32(copy_ptr, 1408 + 60) - g_wd_expected_lod_scale) < 1e-4f;
       if (already_scaled) {
-        patched_copy = copy_va;
+        g_wd_patched_copy = copy_va;
         RGPU_INFO("[renut] WatchDogs CRenderConfig CRenderer::config ({:#010x}) already carries preset (LodScale={:.2f})",
-                  copy_va, expected_lod_scale);
+                  copy_va, g_wd_expected_lod_scale);
       } else {
         float ignored = 0.0f;
-        if (PatchOneWatchdogsRenderConfig(copy_ptr, copy_va, "CRenderer::config", perf, disable_paraboloid, false,
-                                          ignored)) {
-          patched_copy = copy_va;
-          if (rend_ptr)
-            rend_ptr[24] = 1;  // m_configDirty: trigger CRenderer reload (sub_83693940)
+        if (PatchOneWatchdogsRenderConfig(copy_ptr, copy_va, "CRenderer::config", perf, disable_paraboloid,
+                                          g_wd_sizes_locked, ignored)) {
+          g_wd_patched_copy = copy_va;
         }
       }
     }
@@ -1014,7 +1158,12 @@ std::unordered_map<uint64_t, FenceCallerStat> g_fence_callers;  // key: type << 
 std::unordered_map<uint64_t, std::array<u32, 4>> g_fence_caller_names;
 std::chrono::steady_clock::time_point g_fence_callers_next{};
 void NoteFenceCaller(u32 type, u32 fence, double ms) {
-  static const bool on = REXCVAR_GET(sasrt_diag_fence_callers);
+  static std::atomic<int8_t> on_latch{-1};
+  int8_t on = on_latch.load(std::memory_order_relaxed);
+  if (on < 0) {
+    on = REXCVAR_GET(sasrt_diag_fence_callers) ? 1 : 0;
+    on_latch.store(on, std::memory_order_relaxed);
+  }
   if (!on)
     return;
   u32 lr = 0, c1 = 0, c2 = 0;
@@ -1624,12 +1773,21 @@ float GammaSRGB(float v, bool inverse) {
                        : v * Bits(0x414EB852);
 }
 
+std::mutex g_gamma_scratch_mutex;
+std::atomic<u32> g_gamma_scratch{0};
+
 std::array<u16, 1024> GammaTable(bool inverse) {
   // Guest words for the kernel's outputs.
-  static const u32 scratch = [] {
-    void *host = records::AllocRaw(8);
-    return host ? REX_KERNEL_MEMORY()->HostToGuestVirtual(host) : 0u;
-  }();
+  u32 scratch = g_gamma_scratch.load(std::memory_order_acquire);
+  if (!scratch) {
+    std::lock_guard<std::mutex> lock(g_gamma_scratch_mutex);
+    scratch = g_gamma_scratch.load(std::memory_order_relaxed);
+    if (!scratch) {
+      void *host = records::AllocRaw(8);
+      scratch = host ? REX_KERNEL_MEMORY()->HostToGuestVirtual(host) : 0u;
+      g_gamma_scratch.store(scratch, std::memory_order_release);
+    }
+  }
   u32 type = 0;
   float gamma = 0.0f;
   if (scratch) {
@@ -1969,3 +2127,19 @@ WD_RENUT_HOOK_RAW(sub_82412D58) {  // D3DDevice_BeginCommandBuffer (r7 = pPersis
 }
 WD_RENUT_HOOK(sub_8241C400, D3DDevice_EndCommandBuffer_hook);                  // D3DDevice_EndCommandBuffer
 WD_RENUT_HOOK(sub_824E46B8, D3DDevice_RunCommandBuffer_hook);                  // D3DDevice_RunCommandBuffer
+WD_RENUT_HOOK_RAW(sub_832FBD08) {  // CConfig::Load (apply CRenderConfig preset synchronously before CRenderer/ShadowMgr)
+  const u32 cfg_va = ctx.r3.u32;
+  {
+    ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
+    __imp__sub_832FBD08(ctx, base);
+  }
+  OnWatchdogsConfigLoaded(base, cfg_va, "CConfig::Load");
+}
+WD_RENUT_HOOK_RAW(sub_832FAF90) {  // CConfig::Reload (re-apply CRenderConfig preset & locked shadow sizes synchronously)
+  const u32 cfg_va = ctx.r3.u32;
+  {
+    ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
+    __imp__sub_832FAF90(ctx, base);
+  }
+  OnWatchdogsConfigLoaded(base, cfg_va, "CConfig::Reload");
+}

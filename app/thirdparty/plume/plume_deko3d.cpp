@@ -2930,23 +2930,31 @@ namespace plume {
             }
             // port 56 (mk9-nx, fastFirstCompile): one pass for a compile a drawing thread waits for.
             const bool fast = !job->async && job->drawWaits && g_deko3dOptions.fastFirstCompile;
+            uint64_t cpuTicks0 = 0;
+            const bool haveCpu0 = R_SUCCEEDED(svcGetInfo(&cpuTicks0, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, UINT64_MAX));
             uam::Result r = fast ? uam::compileFast(stages[std::min<uint32_t>(job->stage, 5)], job->source->c_str())
                                  : uam::compile(stages[std::min<uint32_t>(job->stage, 5)], job->source->c_str());
             if (fast)
                 g_deko3dStats.fastCompiles++;
-            g_deko3dStats.shaderCompileNs += armTicksToNs(armGetSystemTick()) - t0;
+            const uint64_t now = armTicksToNs(armGetSystemTick());
+            uint64_t cpuTicks1 = 0;
+            const bool haveCpu1 =
+                haveCpu0 && R_SUCCEEDED(svcGetInfo(&cpuTicks1, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, UINT64_MAX)) &&
+                cpuTicks1 >= cpuTicks0;
+            const uint64_t compileCpuNs = haveCpu1 ? armTicksToNs(cpuTicks1 - cpuTicks0) : (now - t0);
+            g_deko3dStats.shaderCompileNs += now - t0;
             g_deko3dStats.shaderCompiles++;
-            // banjo-nx (2026-11-20, the user: at most backgroundCompileShare % of the core for every compile): this
-            // compile's time, whoever waited for it, adds a rest in proportion (at most 60 s of rest outstanding); the
-            // next compile no drawing thread waits for starts after it (see the loop's top).
+            // Measure actual thread CPU time (not preempted wall-clock) and cap per-compile rest so preemption can never
+            // stall background specialization for 60 s and trap draws on slow generic shaders.
             {
                 const int share = g_deko3dOptions.backgroundCompileShare;
                 if (share > 0 && share < 100) {
-                    const uint64_t now = armTicksToNs(armGetSystemTick());
-                    const uint64_t rest = (now - t0) * uint64_t(100 - share) / uint64_t(share);
+                    const uint64_t rest = std::min<uint64_t>(
+                        compileCpuNs * uint64_t(100 - share) / uint64_t(share),
+                        uint64_t(3'000'000'000ull));
                     std::lock_guard<std::mutex> lock(compileMutex);
                     compileRestUntilNs = std::min<uint64_t>(std::max<uint64_t>(compileRestUntilNs, now) + rest,
-                                                            now + uint64_t(60000000000ull));
+                                                            now + uint64_t(3'000'000'000ull));
                 }
             }
             if (job->async) {

@@ -67,11 +67,22 @@ namespace {
 // Whether this call is in katamari_diag_viewport_log_s's window (game thread only): from that second for 15 s, calls
 // that pass 'wanted' (the full-screen ones are thousands a frame), at most katamari_diag_viewport_log_count.
 bool ViewportLogOn(bool wanted = true) {
-  static const int32_t at = REXCVAR_GET(katamari_diag_viewport_log_s);
+  static std::atomic<int32_t> at_latch{-1};
+  int32_t at = at_latch.load(std::memory_order_relaxed);
+  if (at < 0) {
+    at = REXCVAR_GET(katamari_diag_viewport_log_s);
+    at_latch.store(at, std::memory_order_relaxed);
+  }
   if (at <= 0) [[likely]]
     return false;
-  static const auto start = std::chrono::steady_clock::now();
-  static int32_t left = REXCVAR_GET(katamari_diag_viewport_log_count);
+  static std::mutex vp_log_mutex;
+  std::lock_guard<std::mutex> lock(vp_log_mutex);
+  static auto start = std::chrono::steady_clock::time_point{};
+  static int32_t left = -1;
+  if (left < 0) {
+    start = std::chrono::steady_clock::now();
+    left = REXCVAR_GET(katamari_diag_viewport_log_count);
+  }
   const auto since = std::chrono::steady_clock::now() - start;
   if (!wanted || left <= 0 || since < std::chrono::seconds(at) || since > std::chrono::seconds(at + 15))
     return false;
@@ -531,8 +542,13 @@ float g_occlusion_draw_ratio = 0.0f;  // render thread: render/draw.cpp's BindTa
 
 bool RealOcclusionOn() {
 #if defined(PLUME_DEKO3D)
-  static const bool on = REXCVAR_GET(renut_occlusion_real) && IsDeko3D() && banjo::renut_gpu::OcclusionQueriesOn();
-  return on;
+  static std::atomic<int8_t> on_latch{-1};
+  int8_t on = on_latch.load(std::memory_order_relaxed);
+  if (on < 0) {
+    on = (REXCVAR_GET(renut_occlusion_real) && IsDeko3D() && banjo::renut_gpu::OcclusionQueriesOn()) ? 1 : 0;
+    on_latch.store(on, std::memory_order_relaxed);
+  }
+  return on != 0;
 #else
   return false;
 #endif
@@ -784,13 +800,31 @@ void SetWdShaderConstantF(u32 device_va, u32 start, u32 data_va, u32 count, u64 
   native::Device d = native::DeviceAt(device_va);
   if (!d)
     return;
+  const u32 pending_word = pixel ? 1u : 0u;
   if (count && start < 256 && count <= 256 - start) {
     if (const u8 *src = GuestPtr<const u8>(data_va)) {
       const u32 base_off = pixel ? kWdPixelFOffset : kWdVertexFOffset;
-      std::memcpy(d.bytes + base_off + start * 16u, src, count * 16u);
+      u8 *dst = d.bytes + base_off + start * 16u;
+      if (d.W(d3d::kDeviceOffsetCommandBuffer) == 0u) {
+        // Immediate device: only mark groups whose bytes actually changed so snapshot deltas and render-thread
+        // constant comparisons skip unchanged registers.
+        u64 changed_mask = 0;
+        for (u32 i = 0; i < count; ++i) {
+          uint64_t a[2], b[2];
+          std::memcpy(a, dst + i * 16u, 16);
+          std::memcpy(b, src + i * 16u, 16);
+          if ((a[0] ^ b[0]) | (a[1] ^ b[1])) {
+            std::memcpy(dst + i * 16u, b, 16);
+            changed_mask |= uint64_t(1) << (63u - ((start + i) >> 2));
+          }
+        }
+        if (changed_mask)
+          d.SetPending(pending_word, d.Pending(pending_word) | (changed_mask & pending_mask));
+        return;
+      }
+      std::memcpy(dst, src, count * 16u);
     }
   }
-  const u32 pending_word = pixel ? 1u : 0u;
   d.SetPending(pending_word, d.Pending(pending_word) | pending_mask);
 }
 
