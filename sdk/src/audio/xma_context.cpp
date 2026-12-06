@@ -1167,6 +1167,13 @@ bool XmaContext::Work() {
   }
 
   std::lock_guard<std::mutex> lock(lock_);
+  // The immediate work and the XMA thread may have seen the same notification.
+  // Only one must consume it; Disable/Release also use this lock.
+  // blur-nx (2026-11-12, CPU batch 4): the kick is taken with one exchange, not a load and a store. Enable() sets the
+  // flag without this lock now: a kick between a load and a store would be cleared unseen, and this decode, which reads
+  // the context below, would not be ordered after the game's writes before that kick. The exchange reads the latest
+  // flag: a kick before it is synchronised with (its writes are seen here), a kick after it stays set for the next
+  // pass, as a kick that waited for the lock did.
   if (!is_allocated()) {
     return false;
   }
@@ -1174,21 +1181,7 @@ bool XmaContext::Work() {
     return false;
   }
   ClearEnabledBit();
-  return WorkLocked();
-}
 
-bool XmaContext::WorkInline() {
-  if (!is_allocated()) {
-    return false;
-  }
-  std::lock_guard<std::mutex> lock(lock_);
-  if (!is_allocated()) {
-    return false;
-  }
-  return WorkLocked();
-}
-
-bool XmaContext::WorkLocked() {
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   XMA_CONTEXT_DATA data(context_ptr);
   const XMA_CONTEXT_DATA initial_data = data;
@@ -1263,7 +1256,8 @@ bool XmaContext::WorkLocked() {
       static_cast<int32_t>(effective_sdc) + data.output_buffer_padding;
 
   if (minimum_subframe_decode_count > remaining_subframe_blocks_in_output_buffer_) {
-    // No fields of 'data' were modified on an output-full kick; skip the 64B read-merge-write round-trip.
+    StoreContextMerged(data, initial_data, context_ptr);
+    NoteStored(context_ptr);
     NoteProduction(true, 0, data);  // output full, not silence
     return true;
   }
@@ -1433,11 +1427,6 @@ void XmaContext::ResetDecoderState() {
 void XmaContext::Disable() {
   std::lock_guard<std::mutex> lock(lock_);
   set_is_enabled(false);
-}
-
-void XmaContext::DisableInline() {
-  std::lock_guard<std::mutex> lock(lock_);
-  is_enabled_.store(false, std::memory_order_relaxed);
 }
 
 void XmaContext::Release() {
@@ -1997,7 +1986,7 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
 
   std::memcpy(input_buffer_.data(), packet + kBytesPerPacketHeader, kBytesPerPacketData);
   if (!input_second_half)
-    std::memset(input_buffer_.data() + kBytesPerPacketData, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+    std::memset(input_buffer_.data() + kBytesPerPacketData, 0, kBytesPerPacketData);  // M-03: as the fill left it
 
   stream = BitStream(input_buffer_.data(), (kBitsPerPacket - kBitsPerPacketHeader) * 2);
   stream.SetOffset(relative_offset - kBitsPerPacketHeader);

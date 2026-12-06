@@ -604,17 +604,27 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
 
     // The context ID is a bit in the range of the entire context array.
     uint32_t base_context_id = (r - XmaRegister::Context0Kick) * 32;
-    const int32_t worker_mode = REXCVAR_GET(audio_xma_in_worker);
     uint32_t kicked_value = value;
-    if (worker_mode != 3) {
-      for (int i = 0; value && i < 32; ++i, value >>= 1) {
-        if (value & 1) {
-          uint32_t context_id = base_context_id + i;
-          auto& context = contexts_[context_id];
-          context.Enable();
-        }
+    for (int i = 0; value && i < 32; ++i, value >>= 1) {
+      if (value & 1) {
+        uint32_t context_id = base_context_id + i;
+        auto& context = contexts_[context_id];
+        context.Enable();
       }
     }
+    /*
+     * Who decodes (measured on the console).
+     *
+     * The thread requesting the kick used to decode right here, because waiting for the worker's sweep
+     * stalled the audio for 50-100 ms. But on the console that thread is the game's audio server, it
+     * runs at 0x2D (below the GPU ring, 0x2C) and the ring preempts it in the middle of decoding:
+     * 1,555 kicks/s, 17.3 % of a core and peaks of 14.39 ms, when the buffer cushion is 10.7 ms.
+     *
+     * The worker runs at 0x2B, above the ring. When notified before anything is decoded, on the Switch
+     * it starts immediately (it preempts the kick requester) and the game, which does not wait for
+     * notifications but polls the context sleeping 50 us per iteration, finds the data already written.
+     */
+    const int32_t worker_mode = REXCVAR_GET(audio_xma_in_worker);
     const int64_t kick_before = NowNs();
     uint64_t kick_contexts = 0;
     if (worker_mode == 1 || worker_mode == 2) {
@@ -649,15 +659,14 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
         if (worker_mode == 1 || worker_mode == 2) {
           g_measurement_xma.contexts_backup.fetch_add(1, std::memory_order_relaxed);
         }
-        const bool worked = (worker_mode == 3) ? context.WorkInline() : context.Work();
-        if (worked) {
+        if (context.Work()) {
           context.SignalWorkDone();
         }
       }
     }
     // Measurement only: how much decoding right here costs the thread requesting the kick.
     const uint64_t kick_ns = FromNs(kick_before);
-    const uint64_t n_kicks = g_measurement_xma.kicks.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_measurement_xma.kicks.fetch_add(1, std::memory_order_relaxed);
     g_measurement_xma.kick_contexts.fetch_add(kick_contexts, std::memory_order_relaxed);
     g_measurement_xma.kick_ns.fetch_add(kick_ns, std::memory_order_relaxed);
     MaxXma(g_measurement_xma.kick_max_ns, kick_ns);
@@ -667,9 +676,7 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
       // second.
       work_event_->Set();
     }
-    if ((n_kicks & 255u) == 0u) {
-      ReportXma();
-    }
+    ReportXma();
   } else if (r >= XmaRegister::Context0Lock && r <= XmaRegister::Context9Lock) {
     // Context lock command.
     // This requests a lock by flagging the context.
@@ -683,10 +690,6 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
         uint32_t context_id = base_context_id + i;
         auto& context = contexts_[context_id];
         ++lock_contexts;
-        if (worker_mode == 3) {
-          context.DisableInline();
-          continue;
-        }
         if (worker_mode == 1 || worker_mode == 2) {
           // Drain any pending kick before Disable() clears is_enabled_, including when the
           // worker just took the pending bit but hasn't acquired context.lock_ yet.

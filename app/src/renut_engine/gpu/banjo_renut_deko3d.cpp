@@ -113,12 +113,6 @@ REXCVAR_DEFINE_BOOL(watchdogs_deko3d_preamble_uploads, true, "WatchDogs/GPU",
                     "deko3d: batch non-target texture uploads into a per-list preamble command buffer to eliminate "
                     "mid-frame DkBarrier_Full + ImageInvalidate stalls (Wave 12, A/B 423). false: inline uploads")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// watchdogs-nx Wave 32 (A/B 424): keep all precompiled DKSH cache hits and miss logging, but do not run background
-// uam specialization compiles for unseen droppable runtime-fold variants during gameplay (frees ~12-17% Core 2 CPU).
-REXCVAR_DEFINE_BOOL(watchdogs_deko3d_skip_async_uam, false, "WatchDogs/GPU",
-                    "deko3d: skip background uam compiles for unseen droppable runtime-fold shader variants during "
-                    "gameplay (keeps all cached DKSH variants and logs misses for offline merge, Wave 32, A/B 424)")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Port 161 (from fnxf_xiii, its note of 2026-11-05): see DiagLogWriter.
 REXCVAR_DEFINE_BOOL(banjo_deko3d_log_writer, true, "Banjo/Enhancements",
                     "deko3d.log's progress lines (memory blocks, compile threads, swapchain) written and flushed by a "
@@ -1063,7 +1057,6 @@ void InstallShaderCache() {
   options.directCacheRead = REXCVAR_GET(watchdogs_deko3d_direct_cache_read);  // watchdogs-nx Wave 9 (A/B 411)
   options.uploadNoFullBarrier = REXCVAR_GET(watchdogs_deko3d_upload_no_full_barrier);  // watchdogs-nx Wave 11 (A/B 422)
   options.preambleUploads = REXCVAR_GET(watchdogs_deko3d_preamble_uploads);  // watchdogs-nx Wave 12 (A/B 423)
-  options.skipAsyncUam = REXCVAR_GET(watchdogs_deko3d_skip_async_uam);  // watchdogs-nx Wave 32 (A/B 424)
   options.vtxSlotBound = REXCVAR_GET(asura_deko3d_vtx_slot_bound);  // asura-nx
   options.userClipEnable = Deko3DUserClipEnable();  // renut-ultimate, from rr6-nx (2026-11-05)
   options.depthResolve = Deko3DDepthResolveOn();  // sasrt-nx (2026-10-21)

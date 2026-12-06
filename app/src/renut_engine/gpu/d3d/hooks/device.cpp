@@ -128,11 +128,6 @@ REXCVAR_DEFINE_BOOL(watchdogs_spots_cast_shadows, true, "WatchDogs/Performance",
                     "Keep CRenderShadowConfig::SpotsCastShadows (+2076) enabled. false: skip dynamic spotlight shadow "
                     "map passes while preserving 100% of deferred spotlight lighting.")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_INT32(watchdogs_csm_cascades, 0, "WatchDogs/Performance",
-                     "Override CRenderShadowConfig::CascadesNum (+1796): 0 = preset default (1 performance, 2 balanced), "
-                     "1..4 = explicit cascade count (1 uses a 1x1 atlas and skips multi-cascade blending).")
-    .range(0, 4)
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace {
 
@@ -251,25 +246,14 @@ constexpr u32 kGuestRealtreeConfigGlobalVa = 0x84096964u;
 constexpr u32 kVtEngineConfig = 0x82157E68u;
 constexpr u32 kVtPhysicConfig = 0x82157E24u;
 constexpr u32 kVtPhysicQuality = 0x82156E14u;
-constexpr u32 kVtQcConfig = 0x821578D8u;
 constexpr u32 kVtRealtreeConfig = 0x8216581Cu;
 constexpr u32 kVtRealtreeSub = 0x82164438u;
-constexpr u32 kVtGameConfig = 0x821894C8u;
-constexpr u32 kVtGameFireConfig = 0x82189484u;
-constexpr u32 kVtGameFireQuality = 0x82182684u;
-constexpr u32 kVtSoundConfig = 0x82188804u;
-constexpr u32 kVtNetworkConfig = 0x8215A81Cu;
-constexpr u32 kVtCivilianOpt = 0x82192854u;
-constexpr u32 kVtSoundOcclusion = 0x821589F4u;
-constexpr u32 kVtAmbientSound = 0x82231830u;
-constexpr u32 kVtTrafficSound = 0x82192924u;
 constexpr u32 kVtRenderConfig = 0x821F55E4u;
 constexpr u32 kVtRenderer = 0x821BEDE0u;
 constexpr u32 kVtRainSplashes = 0x821F5454u;
 constexpr u32 kVtQuality = 0x821F54A4u;
 constexpr u32 kVtPostFx = 0x821F4E98u;
 constexpr u32 kVtDepthPass = 0x821F4EE4u;
-constexpr u32 kVtTextureCfg = 0x821F4F34u;
 constexpr u32 kVtWater = 0x821F4FDCu;
 constexpr u32 kVtParaboloid = 0x821F51E0u;
 constexpr u32 kVtVegetation = 0x821F5028u;
@@ -286,7 +270,6 @@ std::atomic<int8_t> g_wd_preset_mode{-1};  // -1 uninit, 0 off, 1 balanced, 2 pe
 std::atomic<int8_t> g_wd_disable_para{-1};
 std::atomic<int8_t> g_wd_disable_depth_prepass{-1};
 std::atomic<int8_t> g_wd_spots_cast_shadows{-1};
-std::atomic<int8_t> g_wd_csm_cascades{-1};
 u32 g_wd_patched_cfg = 0;
 u32 g_wd_patched_copy = 0;
 u32 g_wd_patched_engine_cfg = 0;
@@ -335,15 +318,6 @@ bool WatchdogsSpotsCastShadows() {
   return v != 0;
 }
 
-i32 WatchdogsTargetCascades(bool perf) {
-  int8_t v = g_wd_csm_cascades.load(std::memory_order_relaxed);
-  if (v < 0) {
-    v = int8_t(std::clamp(int(REXCVAR_GET(watchdogs_csm_cascades)), 0, 4));
-    g_wd_csm_cascades.store(v, std::memory_order_relaxed);
-  }
-  return v > 0 ? i32(v) : (perf ? 1 : 2);
-}
-
 bool IsWatchdogsRenderConfigPatched(const u8 *ptr, bool perf, bool disable_paraboloid, bool disable_depth_prepass,
                                     bool spots_cast_shadows, float expected_lod) {
   if (!ptr || expected_lod <= 0.0f || u32(LoadCfgI32(ptr, 0)) != kVtRenderConfig)
@@ -353,12 +327,9 @@ bool IsWatchdogsRenderConfigPatched(const u8 *ptr, bool perf, bool disable_parab
     return false;
   if (u32(LoadCfgI32(ptr, 1680)) == kVtLodDithering && LoadCfgI32(ptr, 1680 + 12) != 1)
     return false;
-  if (u32(LoadCfgI32(ptr, 1256)) == kVtVegetation &&
-      (LoadCfgI32(ptr, 1256 + 28) != 0 || LoadCfgI32(ptr, 1256 + 24) != (perf ? 0xF : 0xE)))
+  if (u32(LoadCfgI32(ptr, 1256)) == kVtVegetation && LoadCfgI32(ptr, 1256 + 28) != 0)
     return false;
   if (disable_depth_prepass && u32(LoadCfgI32(ptr, 944)) == kVtDepthPass && LoadCfgI32(ptr, 944 + 12) != 0)
-    return false;
-  if (LoadCfgI32(ptr, 1744 + 52) > WatchdogsTargetCascades(perf))
     return false;
   if (perf && !spots_cast_shadows && LoadCfgI32(ptr, 1744 + 332) != 0)
     return false;
@@ -377,13 +348,13 @@ bool PatchWatchdogsEngineConfig(u8 *cfg, u32 va, const char *tag, bool perf) {
   const u32 o_bsn = u32(LoadCfgI32(cfg, 84)), o_bsh = u32(LoadCfgI32(cfg, 88));
   const float o_tn = LoadCfgF32(cfg, 92), o_th = LoadCfgF32(cfg, 96);
 
-  const u32 n_sn = std::min<u32>(o_sn, perf ? 14u : 24u), n_sh = std::min<u32>(o_sh, perf ? 8u : 12u);
-  const u32 n_rn = std::min<u32>(o_rn, perf ? 4u : 6u), n_rh = std::min<u32>(o_rh, perf ? 2u : 4u);
-  const u32 n_pn = std::min<u32>(o_pn, perf ? 14u : 20u), n_ph = std::min<u32>(o_ph, perf ? 8u : 14u);
-  const u32 n_bdn = std::min<u32>(o_bdn, perf ? 32u : 56u), n_bdh = std::min<u32>(o_bdh, perf ? 16u : 28u);
-  const u32 n_bsn = std::min<u32>(o_bsn, perf ? 12u : 20u), n_bsh = std::min<u32>(o_bsh, perf ? 8u : 16u);
-  const float n_tn = (o_tn > 0.1f) ? std::min(o_tn, perf ? 2.5f : 4.0f) : o_tn;
-  const float n_th = (o_th > 0.1f) ? std::min(o_th, perf ? 3.5f : 5.5f) : o_th;
+  const u32 n_sn = std::min<u32>(o_sn, perf ? 20u : 30u), n_sh = std::min<u32>(o_sh, perf ? 10u : 15u);
+  const u32 n_rn = std::min<u32>(o_rn, perf ? 6u : 8u), n_rh = std::min<u32>(o_rh, perf ? 3u : 4u);
+  const u32 n_pn = std::min<u32>(o_pn, perf ? 20u : 25u), n_ph = std::min<u32>(o_ph, perf ? 12u : 16u);
+  const u32 n_bdn = std::min<u32>(o_bdn, perf ? 48u : 70u), n_bdh = std::min<u32>(o_bdh, perf ? 24u : 36u);
+  const u32 n_bsn = std::min<u32>(o_bsn, perf ? 16u : 24u), n_bsh = std::min<u32>(o_bsh, perf ? 12u : 20u);
+  const float n_tn = (o_tn > 0.1f) ? std::min(o_tn, perf ? 3.5f : 4.5f) : o_tn;
+  const float n_th = (o_th > 0.1f) ? std::min(o_th, perf ? 5.0f : 6.0f) : o_th;
 
   const bool changed = (n_sn != o_sn || n_sh != o_sh || n_rn != o_rn || n_rh != o_rh ||
                         n_pn != o_pn || n_ph != o_ph || n_bdn != o_bdn || n_bdh != o_bdh ||
@@ -400,9 +371,6 @@ bool PatchWatchdogsEngineConfig(u8 *cfg, u32 va, const char *tag, bool perf) {
   StoreCfgI32(cfg, 88, i32(n_bsh));
   StoreCfgF32(cfg, 92, n_tn);
   StoreCfgF32(cfg, 96, n_th);
-  if (u32(LoadCfgI32(cfg, 120)) == kVtQcConfig) {
-    StoreCfgI32(cfg, 120 + 12, 0);  // CQcConfig::EnableMetricsReporting
-  }
   if (changed || g_wd_patched_engine_cfg != va) {
     RGPU_INFO("[renut] WatchDogs CEngineConfig::CPhysicConfig {} ({:#010x}): "
               "Simple {}/{}->{}/{} Ragdoll {}/{}->{}/{} Pickup {}/{}->{}/{} "
@@ -435,10 +403,6 @@ bool PatchWatchdogsRealtreeConfig(u8 *cfg, u32 va, const char *tag, bool perf) {
       continue;
     if (copy_low && off != 348u)
       std::memcpy(cfg + off + 8u, cfg + 348u + 8u, 76u);
-    const u32 bud = u32(LoadCfgI32(cfg, off + 24u));
-    const u32 max_bud = perf ? 125000u : 200000u;
-    if (bud > max_bud)
-      StoreCfgI32(cfg, off + 24u, i32(max_bud));  // BudgetSimulation (halves worker tree wind/sim budget)
     const float r_s = LoadCfgF32(cfg, off + 28u);
     const float r_m = LoadCfgF32(cfg, off + 32u);
     const float r_l = LoadCfgF32(cfg, off + 36u);
@@ -471,7 +435,6 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   const u32 vt_qual = u32(LoadCfgI32(cfg, 620));
   const u32 vt_post = u32(LoadCfgI32(cfg, 820));
   const u32 vt_depth = u32(LoadCfgI32(cfg, 944));
-  const u32 vt_tex = u32(LoadCfgI32(cfg, 992));
   const u32 vt_water = u32(LoadCfgI32(cfg, 1088));
   const u32 vt_para = u32(LoadCfgI32(cfg, 1168));
   const u32 vt_veg = u32(LoadCfgI32(cfg, 1256));
@@ -551,12 +514,8 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
     StoreCfgI32(cfg, 620 + 28, 0);  // RainNumSplashesPerSecond
     StoreCfgI32(cfg, 620 + 36, 1);  // DisableGodRayCloudMasking
     StoreCfgI32(cfg, 620 + 56, std::min(LoadCfgI32(cfg, 620 + 56), 1));  // HairMaxNumLights
-    StoreCfgF32(cfg, 620 + 60, std::min(LoadCfgF32(cfg, 620 + 60), 8.0f));  // HairSpecularFadeDistance
     StoreCfgI32(cfg, 620 + 68, std::min(LoadCfgI32(cfg, 620 + 68), 1));  // SkinMaxNumLights
-    StoreCfgF32(cfg, 620 + 72, std::min(LoadCfgF32(cfg, 620 + 72), 5.0f));  // SkinSpecularFadeDistance
     StoreCfgI32(cfg, 620 + 80, std::min(LoadCfgI32(cfg, 620 + 80), 2));  // ParticlesMaxNumLights
-    StoreCfgF32(cfg, 620 + 84, std::min(LoadCfgF32(cfg, 620 + 84), 35.0f));  // ParticlesLightsFadeDistance
-    StoreCfgF32(cfg, 620 + 92, std::min(LoadCfgF32(cfg, 620 + 92), 48.0f));  // RainOccluderLength
   }
   StoreCfgF32(cfg, 620 + 88, LoadCfgF32(cfg, 620 + 88) * (perf ? 0.6f : 0.8f));  // RainDensityFactor
 
@@ -580,19 +539,14 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
     StoreCfgI32(cfg, 944 + 20, 0);  // DepthPassEnableAlpha
   }
 
-  // Texture (+992): drop filtering quality in performance mode to save TMU bandwidth
-  if (vt_tex == kVtTextureCfg && perf) {
-    StoreCfgI32(cfg, 992 + 20, 0);  // TextureFilteringQuality
-  }
-
   // Water (+1088)
   if (vt_water == kVtWater) {
-    StoreCfgF32(cfg, 1088 + 24, std::max(LoadCfgF32(cfg, 1088 + 24), perf ? 16.0f : 6.0f));  // WaterReflectionSizeThreshold
+    StoreCfgF32(cfg, 1088 + 24, std::max(LoadCfgF32(cfg, 1088 + 24), perf ? 8.0f : 5.0f));  // WaterReflectionSizeThreshold
     StoreCfgI32(cfg, 1088 + 28, 0);  // WaterReflectionQuality
     StoreCfgI32(cfg, 1088 + 32, 1);  // DisableSplinesInReflection
-    StoreCfgF32(cfg, 1088 + 36, std::min(LoadCfgF32(cfg, 1088 + 36), perf ? 0.35f : 0.60f));  // ReflectionMaxDistanceScaleModifier
+    StoreCfgF32(cfg, 1088 + 36, std::min(LoadCfgF32(cfg, 1088 + 36), perf ? 0.45f : 0.65f));  // ReflectionMaxDistanceScaleModifier
     if (allow_tex_size) {
-      const i32 target_wref = perf ? 128 : 256;
+      const i32 target_wref = perf ? 256 : 384;
       if (LoadCfgI32(cfg, 1088 + 40) > target_wref)
         StoreCfgI32(cfg, 1088 + 40, target_wref);  // ReflectionTextureSizeX
       if (LoadCfgI32(cfg, 1088 + 44) > target_wref)
@@ -616,80 +570,67 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   StoreCfgI32(cfg, 1168 + 56, 0);  // ParaboloidReflectionRenderDownward
   StoreCfgI32(cfg, 1168 + 60, 0);  // ParaboloidReflectionSampleShadow
 
-  // Vegetation (+1256): exclude trees/clusters from CSM cascades (0xC was a no-op when CascadesNum <= 2!),
-  // cap wind distance & displacement texture size, and disable displacement/collision spheres.
+  // Vegetation (+1256): exclude trees/clusters from far CSM cascades & disable displacement/collision spheres
   if (vt_veg == kVtVegetation) {
-    StoreCfgI32(cfg, 1256 + 20, perf ? 0xF : 0xE);  // RealTreeCsmExcludeMask
-    StoreCfgI32(cfg, 1256 + 24, perf ? 0xF : 0xE);  // ClusterCsmExcludeMask
+    StoreCfgI32(cfg, 1256 + 20, perf ? 0xC : 0x8);  // RealTreeCsmExcludeMask
+    StoreCfgI32(cfg, 1256 + 24, perf ? 0xC : 0x8);  // ClusterCsmExcludeMask
     StoreCfgI32(cfg, 1256 + 28, 0);                 // VegetationDisplacementEnabled
-    if (allow_tex_size && LoadCfgI32(cfg, 1256 + 32) > 64)
-      StoreCfgI32(cfg, 1256 + 32, 64);              // VegetationDisplacementTextureSize
     StoreCfgI32(cfg, 1256 + 44, 0);                 // VegetationCollisionSphereMaxCount
-    const float wind_sc = LoadCfgF32(cfg, 1256 + 52);
-    if (std::isfinite(wind_sc) && wind_sc > (perf ? 0.25f : 0.60f))
-      StoreCfgF32(cfg, 1256 + 52, perf ? 0.25f : 0.60f);  // VegetationWindDistanceScale
   }
 
   // Terrain (+1348)
-  StoreCfgF32(cfg, 1348 + 20, LoadCfgF32(cfg, 1348 + 20) * (perf ? 0.55f : 0.80f));
-  StoreCfgF32(cfg, 1348 + 24, LoadCfgF32(cfg, 1348 + 24) * (perf ? 0.55f : 0.80f));
-  const float terr_det = LoadCfgF32(cfg, 1348 + 28);
-  if (std::isfinite(terr_det) && terr_det > 0.0f)
-    StoreCfgF32(cfg, 1348 + 28, terr_det * (perf ? 0.45f : 0.70f));  // TerrainDetailBlendViewDistance
+  StoreCfgF32(cfg, 1348 + 20, LoadCfgF32(cfg, 1348 + 20) * (perf ? 0.60f : 0.80f));
+  StoreCfgF32(cfg, 1348 + 24, LoadCfgF32(cfg, 1348 + 24) * (perf ? 0.60f : 0.80f));
 
   // Geometry/LOD (+1408)
-  const float new_leaves = o_leaves * (perf ? 0.40f : 0.68f);
-  const float new_trees = o_trees * (perf ? 0.40f : 0.72f);
-  const float new_lod = o_lod * (perf ? 0.48f : 0.78f);
-  const float new_kill = o_kill * (perf ? 0.44f : 0.75f);
-  const float new_scene_min = std::max(o_scene_min * (perf ? 2.5f : 1.3f), perf ? 0.038f : 0.016f);
-  const float new_bld_sw = o_bld_sw * (perf ? 0.46f : 0.78f);
+  const float new_leaves = o_leaves * (perf ? 0.45f : 0.70f);
+  const float new_trees = o_trees * (perf ? 0.45f : 0.75f);
+  const float new_lod = o_lod * (perf ? 0.58f : 0.80f);
+  const float new_kill = o_kill * (perf ? 0.52f : 0.78f);
+  const float new_scene_min = std::max(o_scene_min * (perf ? 2.0f : 1.3f), perf ? 0.028f : 0.015f);
+  const float new_bld_sw = o_bld_sw * (perf ? 0.55f : 0.80f);
   StoreCfgF32(cfg, 1408 + 44, new_leaves);
-  StoreCfgF32(cfg, 1408 + 48, std::min(LoadCfgF32(cfg, 1408 + 48), perf ? 36.0f : 60.0f));
+  StoreCfgF32(cfg, 1408 + 48, std::min(LoadCfgF32(cfg, 1408 + 48), perf ? 40.0f : 65.0f));
   StoreCfgF32(cfg, 1408 + 52, new_trees);
-  StoreCfgF32(cfg, 1408 + 56, LoadCfgF32(cfg, 1408 + 56) * (perf ? 0.48f : 0.78f));
+  StoreCfgF32(cfg, 1408 + 56, LoadCfgF32(cfg, 1408 + 56) * (perf ? 0.58f : 0.80f));
   StoreCfgF32(cfg, 1408 + 60, new_lod);
   StoreCfgF32(cfg, 1408 + 68, new_kill);
-  StoreCfgF32(cfg, 1408 + 76, LoadCfgF32(cfg, 1408 + 76) * (perf ? 0.40f : 0.68f));
-  StoreCfgI32(cfg, 1408 + 80, std::min(LoadCfgI32(cfg, 1408 + 80), perf ? 28 : 80));
-  StoreCfgI32(cfg, 1408 + 84, std::min(LoadCfgI32(cfg, 1408 + 84), perf ? 10 : 24));
+  StoreCfgF32(cfg, 1408 + 76, LoadCfgF32(cfg, 1408 + 76) * (perf ? 0.45f : 0.70f));
+  StoreCfgI32(cfg, 1408 + 80, std::min(LoadCfgI32(cfg, 1408 + 80), perf ? 48 : 100));
+  StoreCfgI32(cfg, 1408 + 84, std::min(LoadCfgI32(cfg, 1408 + 84), perf ? 12 : 28));
   StoreCfgI32(cfg, 1408 + 96, std::max(LoadCfgI32(cfg, 1408 + 96), perf ? 2 : 1));   // RealtreeShadowMinLODLeaf
   StoreCfgI32(cfg, 1408 + 100, std::max(LoadCfgI32(cfg, 1408 + 100), perf ? 2 : 1)); // RealtreeShadowMinLODTrunk
   if (perf) {
-    StoreCfgF32(cfg, 1408 + 104, std::max(LoadCfgF32(cfg, 1408 + 104), 0.038f));  // RealTreeLeafMinSize
-    StoreCfgF32(cfg, 1408 + 112, std::max(LoadCfgF32(cfg, 1408 + 112), 0.038f));  // RealTreeNodeMinSize
-    StoreCfgF32(cfg, 1408 + 128, std::max(LoadCfgF32(cfg, 1408 + 128), 0.048f));  // ClusterObjectMinSizeDetail
-    StoreCfgF32(cfg, 1408 + 140, std::max(LoadCfgF32(cfg, 1408 + 140), 12.0f));   // RainOccluderMinDiameterMetres
+    StoreCfgF32(cfg, 1408 + 104, std::max(LoadCfgF32(cfg, 1408 + 104), 0.03f));  // RealTreeLeafMinSize
+    StoreCfgF32(cfg, 1408 + 112, std::max(LoadCfgF32(cfg, 1408 + 112), 0.03f));  // RealTreeNodeMinSize
+    StoreCfgF32(cfg, 1408 + 128, std::max(LoadCfgF32(cfg, 1408 + 128), 0.04f));  // ClusterObjectMinSizeDetail
   }
-  const float sh_min_scale = perf ? 2.5f : 1.5f;
+  const float sh_min_scale = perf ? 2.0f : 1.5f;
   StoreCfgF32(cfg, 1408 + 116, std::max(LoadCfgF32(cfg, 1408 + 116), sh_min_scale));  // RealTreeMinSizeShadowScale
   StoreCfgF32(cfg, 1408 + 124, std::max(LoadCfgF32(cfg, 1408 + 124), sh_min_scale));  // ClusterMinSizeShadowScale
   StoreCfgF32(cfg, 1408 + 144, std::max(LoadCfgF32(cfg, 1408 + 144), sh_min_scale));  // SceneObjectMinSizeShadowScale
-  StoreCfgF32(cfg, 1408 + 120, std::max(LoadCfgF32(cfg, 1408 + 120) * (perf ? 2.2f : 1.3f), perf ? 0.042f : 0.02f));
+  StoreCfgF32(cfg, 1408 + 120, std::max(LoadCfgF32(cfg, 1408 + 120) * (perf ? 1.8f : 1.3f), perf ? 0.03f : 0.02f));
   StoreCfgF32(cfg, 1408 + 132, new_scene_min);
-  StoreCfgF32(cfg, 1408 + 136, std::max(LoadCfgF32(cfg, 1408 + 136) * (perf ? 2.4f : 1.4f), perf ? 0.048f : 0.03f));
-  StoreCfgF32(cfg, 1408 + 148, std::max(LoadCfgF32(cfg, 1408 + 148) * (perf ? 2.4f : 1.4f), perf ? 0.048f : 0.03f));
-  StoreCfgF32(cfg, 1408 + 160, std::max(LoadCfgF32(cfg, 1408 + 160) * (perf ? 2.4f : 1.4f), perf ? 0.058f : 0.04f));
-  StoreCfgF32(cfg, 1408 + 164, std::max(LoadCfgF32(cfg, 1408 + 164) * (perf ? 2.4f : 1.4f), perf ? 0.058f : 0.04f));
-  StoreCfgF32(cfg, 1408 + 172, LoadCfgF32(cfg, 1408 + 172) * (perf ? 0.65f : 0.85f));
-  StoreCfgF32(cfg, 1408 + 176, std::min(LoadCfgF32(cfg, 1408 + 176), perf ? 400.0f : 650.0f));  // BuildingWorldKillDistance
+  StoreCfgF32(cfg, 1408 + 136, std::max(LoadCfgF32(cfg, 1408 + 136) * (perf ? 2.0f : 1.4f), perf ? 0.04f : 0.03f));
+  StoreCfgF32(cfg, 1408 + 148, std::max(LoadCfgF32(cfg, 1408 + 148) * (perf ? 2.0f : 1.4f), perf ? 0.04f : 0.03f));
+  StoreCfgF32(cfg, 1408 + 160, std::max(LoadCfgF32(cfg, 1408 + 160) * (perf ? 2.0f : 1.4f), perf ? 0.05f : 0.04f));
+  StoreCfgF32(cfg, 1408 + 164, std::max(LoadCfgF32(cfg, 1408 + 164) * (perf ? 2.0f : 1.4f), perf ? 0.05f : 0.04f));
+  StoreCfgF32(cfg, 1408 + 172, LoadCfgF32(cfg, 1408 + 172) * (perf ? 0.70f : 0.85f));
+  StoreCfgF32(cfg, 1408 + 176, std::min(LoadCfgF32(cfg, 1408 + 176), perf ? 450.0f : 650.0f));  // BuildingWorldKillDistance
   StoreCfgF32(cfg, 1408 + 180, new_bld_sw);
-  StoreCfgF32(cfg, 1408 + 184, LoadCfgF32(cfg, 1408 + 184) * (perf ? 0.48f : 0.78f));
+  StoreCfgF32(cfg, 1408 + 184, LoadCfgF32(cfg, 1408 + 184) * (perf ? 0.58f : 0.80f));
   StoreCfgI32(cfg, 1408 + 196, 1);  // DisableClusterProjectedDecal
-  const float decal_mul = perf ? 0.45f : 0.75f;
+  const float decal_mul = perf ? 0.55f : 0.75f;
   for (u32 off = 200; off <= 216; off += 4) {
     const float v = LoadCfgF32(cfg, 1408 + off);
     if (v > 0.0f)
       StoreCfgF32(cfg, 1408 + off, v * decal_mul);
   }
-  StoreCfgF32(cfg, 1408 + 220, LoadCfgF32(cfg, 1408 + 220) * (perf ? 0.40f : 0.70f));
+  StoreCfgF32(cfg, 1408 + 220, LoadCfgF32(cfg, 1408 + 220) * (perf ? 0.45f : 0.70f));
   if (perf) {
-    const float rm_start = LoadCfgF32(cfg, 1408 + 224);
-    if (std::isfinite(rm_start) && rm_start > 8.0f)
-      StoreCfgF32(cfg, 1408 + 224, 8.0f);  // RoadMarkingsFadeStartDistance
     const float rm_end = LoadCfgF32(cfg, 1408 + 228);
-    if (rm_end > 14.0f)
-      StoreCfgF32(cfg, 1408 + 228, 14.0f);  // RoadMarkingsFadeEndDistance
+    if (rm_end > 15.0f)
+      StoreCfgF32(cfg, 1408 + 228, 15.0f);  // RoadMarkingsFadeEndDistance
   }
 
   // LodDithering (+1680): disable dual-LOD alpha-discard transitions
@@ -699,17 +640,16 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
 
   // Shadows (+1744)
   StoreCfgI32(cfg, 1744 + 20, 1);  // DisableShadowGenTerrain
-  StoreCfgI32(cfg, 1744 + 48, 1);  // EnableCSMShadows (defensive lock against 4-slice FSM fallback)
-  const i32 target_casc = WatchdogsTargetCascades(perf);
-  const i32 new_casc = (o_casc > target_casc) ? target_casc : std::max<i32>(o_casc, 1);
+  const i32 target_casc = perf ? 2 : 3;
+  const i32 new_casc = (o_casc > target_casc) ? target_casc : o_casc;
   if (new_casc != o_casc)
-    StoreCfgI32(cfg, 1744 + 52, new_casc);  // CascadesNum (1 => 1x1 atlas, skips multi-cascade blend pass)
+    StoreCfgI32(cfg, 1744 + 52, new_casc);  // CascadesNum (2 => 2x1 atlas, cuts 2 cascade passes)
   i32 new_sh_sz = o_sh_sz, new_csm_sz = o_csm_sz, new_fsm_sz = o_fsm_sz;
   if (allow_tex_size) {
-    const i32 target_sh = perf ? 256 : 384;
-    const i32 target_csm = perf ? 384 : 448;
+    const i32 target_sh = perf ? 384 : 512;
+    const i32 target_csm = perf ? 448 : 512;
     const i32 target_fsm = perf ? 512 : 768;
-    const i32 target_gr = perf ? 128 : 192;
+    const i32 target_gr = 256;
     const i32 target_stat = perf ? 128 : 192;
     if (o_sh_sz > target_sh) {
       new_sh_sz = target_sh;
@@ -719,8 +659,6 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
       new_csm_sz = target_csm;
       StoreCfgI32(cfg, 1744 + 284, new_csm_sz);  // CSMShadowMapSize
     }
-    if (LoadCfgI32(cfg, 1744 + 288) > 64)
-      StoreCfgI32(cfg, 1744 + 288, 64);          // RainShadowMapSize
     if (o_fsm_sz > target_fsm) {
       new_fsm_sz = target_fsm;
       StoreCfgI32(cfg, 1744 + 408, new_fsm_sz);  // FSMShadowMapSize
@@ -731,25 +669,18 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
       StoreCfgI32(cfg, 1744 + 372, target_stat); // StaticShadowMapSize
   }
   StoreCfgI32(cfg, 1744 + 296, 0);  // SoftShadows
-  StoreCfgF32(cfg, 1744 + 320, std::max(LoadCfgF32(cfg, 1744 + 320), perf ? 0.10f : 0.06f));  // MinProjectedRatio
+  StoreCfgF32(cfg, 1744 + 320, std::max(LoadCfgF32(cfg, 1744 + 320), perf ? 0.08f : 0.06f));  // MinProjectedRatio
   StoreCfgI32(cfg, 1744 + 324, 1);  // ForceLeafSingleSlice
   StoreCfgI32(cfg, 1744 + 376, 0);  // AlwaysUpdateNewStaticShadowMaps
   StoreCfgI32(cfg, 1744 + 380, 0);  // ShadowBilateralBlur
   StoreCfgI32(cfg, 1744 + 384, std::min(LoadCfgI32(cfg, 1744 + 384), 3));  // ShadowBilateralBlurNumSamples
   StoreCfgF32(cfg, 1744 + 304, LoadCfgF32(cfg, 1744 + 304) * (perf ? 0.35f : 0.60f));
   float n_sun[4];
-  if (new_casc == 1) {
-    n_sun[0] = n_sun[1] = n_sun[2] = n_sun[3] = 36.0f;
-    for (u32 i = 0; i < 4; ++i) {
-      const float cr = LoadCfgF32(cfg, 1744 + 200 + i * 4);
-      if (std::isfinite(cr) && cr > 0.0f)
-        StoreCfgF32(cfg, 1744 + 200 + i * 4, 36.0f);  // CinematicSunShadowRange0..3
-    }
-  } else if (new_casc == 2) {
+  if (new_casc == 2) {
     n_sun[0] = 10.0f;
-    n_sun[1] = 50.0f;
-    n_sun[2] = 50.0f;
-    n_sun[3] = 50.0f;
+    n_sun[1] = 55.0f;
+    n_sun[2] = 55.0f;
+    n_sun[3] = 55.0f;
   } else {
     const float sun_mul = perf ? 0.70f : 0.82f;
     n_sun[0] = o_sun0 * sun_mul;
@@ -757,9 +688,9 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
     n_sun[2] = o_sun2 * sun_mul;
     n_sun[3] = o_sun3 * sun_mul;
   }
-  const float obj_csm_floor[4] = {perf ? 0.50f : 0.25f, perf ? 1.2f : 0.65f, perf ? 2.5f : 1.5f, perf ? 4.0f : 2.5f};
-  const float tree_csm_floor[4] = {perf ? 0.75f : 0.35f, perf ? 1.5f : 0.90f, perf ? 3.0f : 2.0f, perf ? 5.0f : 3.5f};
-  const float csm_min_mul = perf ? 2.0f : 1.3f;
+  const float obj_csm_floor[4] = {perf ? 0.35f : 0.20f, perf ? 1.0f : 0.60f, perf ? 2.5f : 1.5f, perf ? 4.0f : 2.5f};
+  const float tree_csm_floor[4] = {perf ? 0.50f : 0.30f, perf ? 1.5f : 0.90f, perf ? 3.0f : 2.0f, perf ? 5.0f : 3.5f};
+  const float csm_min_mul = perf ? 1.6f : 1.3f;
   for (u32 i = 0; i < 4; ++i) {
     StoreCfgF32(cfg, 1744 + 56 + i * 4, n_sun[i]);
     StoreCfgF32(cfg, 1744 + 104 + i * 4, std::max(LoadCfgF32(cfg, 1744 + 104 + i * 4) * csm_min_mul, obj_csm_floor[i]));
@@ -768,10 +699,8 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   if (perf && !spots_cast_shadows)
     StoreCfgI32(cfg, 1744 + 332, 0);  // SpotsCastShadows (preserves 100% of deferred spotlight lighting)
   StoreCfgI32(cfg, 1744 + 368, std::min(LoadCfgI32(cfg, 1744 + 368), perf ? 1 : 4));  // MaxStaticShadowMaps
-  // Cull residual dynamic omni/point shadow map passes while keeping 100% of omni light emission.
-  StoreCfgF32(cfg, 1744 + 400, std::max(LoadCfgF32(cfg, 1744 + 400) * (perf ? 4.0f : 1.5f), perf ? 2.0f : 0.20f));
-  // Never set FSMShadowRange (+420) to 0.0f: sub_83583330 divides by it when override byte is active.
-  StoreCfgF32(cfg, 1744 + 420, std::max(LoadCfgF32(cfg, 1744 + 420) * (perf ? 0.50f : 0.75f), 1.0f));
+  StoreCfgF32(cfg, 1744 + 400, std::max(LoadCfgF32(cfg, 1744 + 400) * (perf ? 3.5f : 1.5f), perf ? 0.40f : 0.08f));
+  StoreCfgF32(cfg, 1744 + 420, LoadCfgF32(cfg, 1744 + 420) * (perf ? 0.50f : 0.75f));
   StoreCfgI32(cfg, 1744 + 440, perf ? 1 : 0);  // LRShadowDisable
   StoreCfgF32(cfg, 1744 + 492, LoadCfgF32(cfg, 1744 + 492) * (perf ? 0.55f : 0.75f));
 
@@ -788,11 +717,8 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
 
   // DeferredFX (+2448): disable expensive multi-tap NPC skin SSS & hair filter passes
   if (vt_dfx == kVtDeferredFX) {
-    StoreCfgF32(cfg, 2448 + 16, 0.0f);  // SkinSSSRange
-    StoreCfgI32(cfg, 2448 + 24, 0);     // SkinSSSSamples
-    StoreCfgF32(cfg, 2448 + 64, 0.0f);  // SkinSSSKillDistance
-    StoreCfgF32(cfg, 2448 + 68, 0.0f);  // HairFilterRange
-    StoreCfgI32(cfg, 2448 + 72, 0);     // HairFilterSamples
+    StoreCfgI32(cfg, 2448 + 24, 0);  // SkinSSSSamples
+    StoreCfgI32(cfg, 2448 + 72, 0);  // HairFilterSamples
   }
 
   out_lod_scale = new_lod;
@@ -835,31 +761,6 @@ void OnWatchdogsConfigLoaded(uint8_t *base, u32 cfg_va, const char *reason) {
     std::lock_guard<std::mutex> lock(g_wd_preset_mutex);
     if (PatchWatchdogsRealtreeConfig(cfg, cfg_va, reason, perf))
       g_wd_patched_realtree_cfg = cfg_va;
-    return;
-  }
-  if (vt == kVtGameConfig) {
-    if (u32(LoadCfgI32(cfg, 28)) == kVtGameFireConfig && u32(LoadCfgI32(cfg, 64)) == kVtGameFireQuality) {
-      const i32 o_cells = LoadCfgI32(cfg, 76);
-      const i32 o_smoke = LoadCfgI32(cfg, 80);
-      const i32 n_cells = std::min<i32>(o_cells, perf ? 20 : 32);
-      const i32 n_smoke = perf ? 0 : o_smoke;
-      if (o_cells > 0 && o_cells <= 2048) StoreCfgI32(cfg, 76, n_cells);
-      StoreCfgI32(cfg, 80, n_smoke);
-      RGPU_INFO("[renut] WatchDogs CGameConfig::Fire {} ({:#010x}): MultiCell {}->{} Smoke {}->{}",
-                reason, cfg_va, o_cells, LoadCfgI32(cfg, 76), o_smoke, n_smoke);
-    }
-    return;
-  }
-  if (vt == kVtSoundConfig) {
-    const u8 o_vc = cfg[44];
-    cfg[44] = 0;  // VoiceChatEnabled (unused offline on Switch)
-    RGPU_INFO("[renut] WatchDogs CSoundConfig {} ({:#010x}): VoiceChat {}->0", reason, cfg_va, o_vc);
-    return;
-  }
-  if (vt == kVtNetworkConfig) {
-    const i32 o_vc = LoadCfgI32(cfg, 40);
-    StoreCfgI32(cfg, 40, 0);  // VoiceChatEnabled
-    RGPU_INFO("[renut] WatchDogs CNetworkConfig {} ({:#010x}): VoiceChat {}->0", reason, cfg_va, o_vc);
     return;
   }
   if (vt != kVtRenderConfig)
@@ -2433,83 +2334,4 @@ WD_RENUT_HOOK_RAW(sub_832FAF90) {  // CConfig::Reload (re-apply CRenderConfig pr
     __imp__sub_832FAF90(ctx, base);
   }
   OnWatchdogsConfigLoaded(base, cfg_va, "CConfig::Reload");
-}
-WD_RENUT_HOOK_RAW(sub_832FA220) {  // Nomad DB object post-load (NPC AI/cloth slicing & audio polyphony caps)
-  const u32 obj_va = ctx.r3.u32;
-  {
-    ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
-    __imp__sub_832FA220(ctx, base);
-  }
-  const int8_t mode = WatchdogsPerfPresetMode();
-  if (mode == 0 || !IsValidGuestPtrVa(obj_va))
-    return;
-  u8 *obj = base + obj_va;
-  const u32 vt = u32(LoadCfgI32(obj, 0));
-  const bool perf = (mode == 2);
-  if (vt == kVtCivilianOpt) {
-    const u8 s0 = obj[20], s1 = obj[21];
-    const float o_min = LoadCfgF32(obj, 24), o_max = LoadCfgF32(obj, 32), o_cloth = LoadCfgF32(obj, 40);
-    const u32 o_mod = u32(LoadCfgI32(obj, 48));
-    if (s0 <= 1 && s1 <= 1) {
-      const float t_min = perf ? 10.0f : 14.0f;
-      const float t_max = perf ? 28.0f : 36.0f;
-      const float t_cloth = perf ? 0.45f : 0.30f;
-      const u32 t_mod = perf ? 8u : 6u;
-      for (u32 o : {24u, 28u}) {
-        const float v = LoadCfgF32(obj, o);
-        if (std::isfinite(v) && v > t_min && v < 500.0f) StoreCfgF32(obj, o, t_min);
-      }
-      for (u32 o : {32u, 36u}) {
-        const float v = LoadCfgF32(obj, o);
-        if (std::isfinite(v) && v > t_max && v < 1000.0f) StoreCfgF32(obj, o, t_max);
-      }
-      for (u32 o : {40u, 44u}) {
-        const float v = LoadCfgF32(obj, o);
-        if (std::isfinite(v) && v >= 0.0f && v < t_cloth) StoreCfgF32(obj, o, t_cloth);
-      }
-      for (u32 o : {48u, 52u}) {
-        const u32 v = u32(LoadCfgI32(obj, o));
-        if (v >= 1u && v < t_mod) StoreCfgI32(obj, o, i32(t_mod));
-      }
-      static std::atomic<u32> logged{0};
-      if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
-        RGPU_INFO("[renut] WatchDogs CCivilianOptimizationSettings ({:#010x}): "
-                  "Slice={}/{} Min {:.1f}->{:.1f} Max {:.1f}->{:.1f} ClothSz {:.2f}->{:.2f} ClothMod {}->{}",
-                  obj_va, s0, s1, o_min, LoadCfgF32(obj, 24), o_max, LoadCfgF32(obj, 32),
-                  o_cloth, LoadCfgF32(obj, 40), o_mod, u32(LoadCfgI32(obj, 48)));
-      }
-    }
-  } else if (vt == kVtSoundOcclusion) {
-    const u8 o0 = obj[20], o1 = obj[21];
-    const u8 cap = perf ? 2u : 3u;
-    if (o0 > cap && o0 <= 64u) obj[20] = cap;
-    if (o1 > cap && o1 <= 64u) obj[21] = cap;
-    static std::atomic<u32> logged{0};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
-      RGPU_INFO("[renut] WatchDogs SoundOcclusionLimiter ({:#010x}): MaxOccl {}/{}->{}/{}",
-                obj_va, o0, o1, obj[20], obj[21]);
-    }
-  } else if (vt == kVtAmbientSound) {
-    const i32 sets = LoadCfgI32(obj, 20), per = LoadCfgI32(obj, 24);
-    const u8 p0 = obj[1684], p1 = obj[1685];
-    const u8 cap = perf ? 3u : 4u;
-    if (p0 > cap && p0 <= 64u) obj[1684] = cap;
-    if (p1 > cap && p1 <= 64u) obj[1685] = cap;
-    static std::atomic<u32> logged{0};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
-      RGPU_INFO("[renut] WatchDogs AmbientSoundPoly ({:#010x}): sets={} tracksPerSet={} ExtPoly {}/{}->{}/{}",
-                obj_va, sets, per, p0, p1, obj[1684], obj[1685]);
-    }
-  } else if (vt == kVtTrafficSound) {
-    const u8 en = obj[20];
-    const u32 m0 = u32(LoadCfgI32(obj, 24)), m1 = u32(LoadCfgI32(obj, 28));
-    const u32 cap = perf ? 4u : 6u;
-    if (m0 > cap && m0 <= 64u) StoreCfgI32(obj, 24, i32(cap));
-    if (m1 > cap && m1 <= 64u) StoreCfgI32(obj, 28, i32(cap));
-    static std::atomic<u32> logged{0};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
-      RGPU_INFO("[renut] WatchDogs TrafficSoundLimiter ({:#010x}): en={} MaxVeh {}/{}->{}/{}",
-                obj_va, en, m0, m1, u32(LoadCfgI32(obj, 24)), u32(LoadCfgI32(obj, 28)));
-    }
-  }
 }

@@ -544,9 +544,6 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
                   g_ranges_stored >> 20, had);
       return;
     }
-    if (g_ranges_map.find(RangeKey{id, displacement, request}) != g_ranges_map.end()) {
-      return;  // already cached: skip allocation and memcpy outside the lock
-    }
     // The load sweep does not go in. Decided here, before copying the megabytes.
     if (IsSweepAndNote(id, displacement, request)) {
       g_sequential_ranges.fetch_add(1, std::memory_order_relaxed);
@@ -591,9 +588,8 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
     g_ranges_bytes += bytes;
     g_ranges_stored += bytes;  // sasrt-nx (2026-11-09 night)
 
-    // O(1) LRU eviction from tail while over byte or entry cap (never evict the newly inserted front entry).
-    constexpr size_t kMaxRangeEntries = 24576;
-    while ((g_ranges_bytes > cap || g_ranges_lru.size() > kMaxRangeEntries) && g_ranges_lru.size() > 1) {
+    // O(1) LRU eviction from tail while over cap (never evict the newly inserted front entry).
+    while (g_ranges_bytes > cap && g_ranges_lru.size() > 1) {
       auto& oldest = g_ranges_lru.back();
       const uint64_t old_bytes = oldest.data ? oldest.data->size() : 0;
       g_ranges_bytes -= std::min<uint64_t>(old_bytes, g_ranges_bytes);
@@ -879,7 +875,6 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
     }
     return X_STATUS_SUCCESS;
   }
-  const bool eligible_range = cache_id_ && EligibleRange(request);
   if (active_window_ && request && request <= window_size_ / kSubmissionMaxFraction) {
     // The request falls entirely within what is already in RAM.
     if (window_bytes_ && byte_offset >= window_start_ &&
@@ -889,29 +884,14 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
       ++window_hits_;
       g_hits.fetch_add(1, std::memory_order_relaxed);
       g_bytes_ram.fetch_add(request, std::memory_order_relaxed);
-      if (eligible_range) {
-        SaveRange(cache_id_, byte_offset, uint32_t(request), buffer.data(), request);
-      }
       return X_STATUS_SUCCESS;
-    }
-
-    // Check exact-range RAM cache BEFORE issuing a read-ahead SD FillWindow() (avoids ~3x read amplification).
-    if (eligible_range) {
-      if (auto data = SearchRange(cache_id_, byte_offset, uint32_t(request))) {
-        const size_t n = std::min(data->size(), request);
-        std::memcpy(buffer.data(), data->data(), n);
-        *out_bytes_read = n;
-        g_ranges_hits.fetch_add(1, std::memory_order_relaxed);
-        g_ranges_bytes_ram.fetch_add(n, std::memory_order_relaxed);
-        return X_STATUS_SUCCESS;
-      }
     }
 
     X_STATUS state = X_STATUS_SUCCESS;
     const bool served = FillWindow(byte_offset, request, buffer, out_bytes_read, &state);
 
     /*
-     * Audit. Each fill is a window read from the SD that only pays off if hits follow. If after
+     * Audit. Each fill is a 256 KB read from the SD that only pays off if hits follow. If after
      * 8 fills this file has not given at least one hit per fill, the game is not reading it
      * sequentially and the window is pure cost: it is turned off for this file. This prevents a
      * repeat of the measured case where 4.1 MB of SD reads served 0.3 MB without anyone noticing.
@@ -924,15 +904,20 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
     }
 
     if (served) {
-      if (eligible_range && state == X_STATUS_SUCCESS && *out_bytes_read) {
-        g_ranges_failures.fetch_add(1, std::memory_order_relaxed);
-        g_ranges_bytes_disk.fetch_add(*out_bytes_read, std::memory_order_relaxed);
-        SaveRange(cache_id_, byte_offset, uint32_t(request), buffer.data(), *out_bytes_read);
-      }
       return state;
     }
     // If it could not, it falls through to the usual path below.
-  } else if (eligible_range) {
+  }
+
+  /*
+   * The exact-range cache, before going to disk. See masseffect_io_ranges_mb.
+   *
+   * It is the only thing between the game and the SD for large reads: the zone pack that the game
+   * releases on leaving and asks for again on entering, byte for byte, at the same place and with
+   * the same size. Those rereads are the ones that block for 11 to 140 ms in the middle of a lap.
+   */
+  const bool eligible_range = cache_id_ && EligibleRange(request);
+  if (eligible_range) {
     // The lock only lasts as long as the table lookup; the memcpy happens outside it, and the
     // shared_ptr keeps the data alive even if another thread evicts this entry while we copy.
     if (auto data = SearchRange(cache_id_, byte_offset, uint32_t(request))) {
