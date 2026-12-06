@@ -7616,7 +7616,7 @@ uint64_t BoundStreamsHash() {
 // Unleashed census), so a whole buffer's copy is made once the store cards show it unwritten for kWholeStableFlushes
 // kicks, and proven at each kick's first use as the range copies are (or dropped, and the draw takes the ranges).
 // ---------------------------------------------------------------------------
-constexpr uint64_t kWholeStableFlushes = 3;
+constexpr uint64_t kWholeStableFlushes = 2;
 constexpr u32 kWholeIndexPrimitive = 0x80000000u;  // a whole index buffer's key (not a draw's range)
 
 // A copy proven for this kick (the range copies' rule: the cards, or the exact hash); false when it is gone.
@@ -7968,7 +7968,7 @@ bool BoundStreamHostRange(const GuestDevice &device, u32 fetch_index, const u8 *
     return false;
   const u32 cpu_base = vb_words[0] & ~3u;
   const u32 vb_size = vb_words[1] & 0x3FFFFFCu;
-  if (cpu_base < 0x20000000u || !vb_size || vb_size > (8u << 20))
+  if (cpu_base < 0x20000000u || !vb_size || vb_size > (31u << 20))
     return false;
   const u32 gpu_base = d3d::CpuToGpuAddress(cpu_base);
   const u32 vb_lead = (fetch_lead && gpu_base >= 256 && vb_size + 256u <= kMaxFetchCopyBytes) ? 256u : 0u;
@@ -18616,15 +18616,40 @@ inline bool PingPongWhy(int n) {
 // else (no kill, no alpha test, no alpha to coverage, the blend ONE / ZERO, all four channels written, no depth or stencil
 // test that can fail, no user clip plane). The rect: the viewport's pixels by their centres, the top and left edges
 // inclusive (the rasterizer's top-left rule; 1x only), cut to the scissor and the target. False: anything else.
-bool PingPongCoverLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs, const ShaderRecord *ps,
-                         const VertexDeclarationRecord *declaration, const u32 *shader_strides, const Targets &t,
-                         plume::RenderRect &cover) {
-  constexpr uint64_t kFullScreenVs = 0xA2FA447B39FB3C75ull;
-  constexpr uint64_t kWdRectVs = 0xF8C8C9385D039F4Aull;   // verified GLSL: in.xy * c74.xy + c74.zw, z=0, w=1
-  constexpr uint64_t kWdFlipYVs = 0x793395BDBC0250CAull;  // verified GLSL: (in.x, -in.y), z=0, w=1
-  const bool is_wd_rect = vs.hash == kWdRectVs;
-  const bool is_wd_flipy = vs.hash == kWdFlipYVs;
-  const bool is_fs_vs = vs.hash == kFullScreenVs || is_wd_rect || is_wd_flipy;
+bool PingPongCoverLocked(const GuestDevice &device, const FloatConstants &vs_constants, const DrawCall &call,
+                         const ShaderRecord &vs, const ShaderRecord *ps, const VertexDeclarationRecord *declaration,
+                         const u32 *shader_strides, const Targets &t, plume::RenderRect &cover) {
+  // All hashes below verified against out/deko3d_shaders/glsl_opt/vs_*.glsl:
+  // plain: vec4(in.x, in.y, 0.0, 1.0)
+  // rect:  vec4(in.xy * c74.xy + c74.zw, 0.0, 1.0)
+  // flipy: vec4(in.x, -in.y, 0.0, 1.0)
+  const bool is_fs_plain =
+      vs.hash == 0xA2FA447B39FB3C75ull || vs.hash == 0x688940653BF14E50ull || vs.hash == 0xEA8250889920294Full;
+  const bool is_wd_rect =
+      vs.hash == 0xF8C8C9385D039F4Aull || vs.hash == 0x97E1D49E2490ACDAull || vs.hash == 0xC9DAF5EA877DFE0Dull ||
+      vs.hash == 0xDB02D302A2E3C076ull || vs.hash == 0x215C6CC273851214ull || vs.hash == 0x56B95CF246221C13ull ||
+      vs.hash == 0x707F1F3CC988E9CCull || vs.hash == 0x25217B1A833C5675ull;
+  const bool is_wd_flipy = vs.hash == 0x793395BDBC0250CAull;
+  const bool is_fs_vs = is_fs_plain || is_wd_rect || is_wd_flipy;
+  if (!is_fs_vs && t.color_count == 1 && t.colors[0] && t.colors[0]->handed && !t.colors[0]->depth && call.count <= 6) {
+    static u64 seen_vs[16] = {};
+    static u32 seen_count = 0;
+    if (seen_count < 16) {
+      bool known = false;
+      for (u32 k = 0; k < seen_count; ++k) {
+        if (seen_vs[k] == vs.hash) {
+          known = true;
+          break;
+        }
+      }
+      if (!known) {
+        seen_vs[seen_count++] = vs.hash;
+        RGPU_INFO("[renut] post ping-pong: unrecognised handed-target vs {:016X} prim {} idx {} cnt {} target {}x{} scale {:.2f}",
+                  vs.hash, call.primitive, call.indexed, call.count, t.colors[0]->width, t.colors[0]->height,
+                  t.colors[0]->scale.Factor());
+      }
+    }
+  }
   // (The game draws its rectangle from memory it passes with the call, DrawPrimitiveUP: GetStreamSource gives the copy taken
   // at the call, which is what the GPU reads.)
   if (!is_fs_vs || call.primitive != kRectangleList || call.indexed || call.count != 3 ||
@@ -18643,10 +18668,18 @@ bool PingPongCoverLocked(const GuestDevice &device, const DrawCall &call, const 
     return PingPongWhy(1);
   const d3d::Device &dev = device.dev();
   const d3d::ControlPacket &cp = dev.m_ControlPacket;
-  const float c74x = is_wd_rect ? float(dev.m_Constants.VertexShaderF[74][0]) : 1.0f;
-  const float c74y = is_wd_rect ? float(dev.m_Constants.VertexShaderF[74][1]) : (is_wd_flipy ? -1.0f : 1.0f);
-  const float c74z = is_wd_rect ? float(dev.m_Constants.VertexShaderF[74][2]) : 0.0f;
-  const float c74w = is_wd_rect ? float(dev.m_Constants.VertexShaderF[74][3]) : 0.0f;
+  float c74x = 1.0f, c74y = is_wd_flipy ? -1.0f : 1.0f, c74z = 0.0f, c74w = 0.0f;
+  if (is_wd_rect) {
+    // Use replay-safe FloatConstants so recorded command-buffer draws read the active c74 register.
+    const u8 *r74 = vs_constants.Register(74);
+    auto load_be_f32 = [](const u8 *p) -> float {
+      return std::bit_cast<float>((u32(p[0]) << 24) | (u32(p[1]) << 16) | (u32(p[2]) << 8) | p[3]);
+    };
+    c74x = load_be_f32(r74 + 0);
+    c74y = load_be_f32(r74 + 4);
+    c74z = load_be_f32(r74 + 8);
+    c74w = load_be_f32(r74 + 12);
+  }
   if (!std::isfinite(c74x) || !std::isfinite(c74y) || !std::isfinite(c74z) || !std::isfinite(c74w))
     return PingPongWhy(8);
   const u32 color_control = u32(cp.ColorControl);
@@ -18710,17 +18743,24 @@ bool PingPongCoverLocked(const GuestDevice &device, const DrawCall &call, const 
   tp = std::max(tp, vp.scissor.top);
   r = std::min(r, vp.scissor.right);
   b = std::min(b, vp.scissor.bottom);
+  // ComputeViewport returns host pixels (e.g. 960x540 at 0.75x); compare against host target dimensions,
+  // and return cover in guest pixels (DepthHandOverBeforeBindLocked applies ScaleRect).
+  const int32_t host_w = int32_t(t.colors[0]->scale.Size(t.colors[0]->width));
+  const int32_t host_h = int32_t(t.colors[0]->scale.Size(t.colors[0]->height));
   l = std::max(l, 0);
   tp = std::max(tp, 0);
-  r = std::min(r, int32_t(t.colors[0]->width));
-  b = std::min(b, int32_t(t.colors[0]->height));
+  r = std::min(r, host_w);
+  b = std::min(b, host_h);
   if (r <= l || b <= tp)
     return PingPongWhy(9);
-  // Scaled targets (e.g. 540p = 0.75x) allow colour-only ping-pong hand-over only on exact full-target overwrite.
-  if (t.colors[0]->scale.Factor() != 1.0f &&
-      (l != 0 || tp != 0 || r != int32_t(t.colors[0]->width) || b != int32_t(t.colors[0]->height)))
-    return PingPongWhy(9);
-  cover = plume::RenderRect(l, tp, r, b);
+  if (t.colors[0]->scale.Factor() != 1.0f) {
+    // Scaled targets (e.g. 540p = 0.75x) allow colour-only ping-pong hand-over only on exact full-target overwrite.
+    if (l != 0 || tp != 0 || r != host_w || b != host_h)
+      return PingPongWhy(9);
+    cover = plume::RenderRect(0, 0, int32_t(t.colors[0]->width), int32_t(t.colors[0]->height));
+  } else {
+    cover = plume::RenderRect(l, tp, r, b);
+  }
   return true;
 }
 
@@ -19362,16 +19402,17 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   // token still holds, looked at for a proven cover (the take below; the token kept by the write).
   plume::RenderRect pp_cover;
   HostSurface *const pp_target = targets.color_count == 1 ? targets.colors[0] : nullptr;
-  const bool pp_covers = pp_target &&
-                         SsasrPingPongOn() &&  // port 454: the latched key first
+  const bool pp_on = pp_target && SsasrPingPongOn();
+  const bool pp_was_handed = pp_on && pp_target->handed;
+  const bool pp_covers = pp_on &&
                          (pp_target->handed || (pp_target->pp_strip && pp_target->pp_strip_writes == pp_target->writes)) &&
-                         PingPongCoverLocked(device, call, *vs, ps, declaration, shader_strides, targets, pp_cover);
+                         PingPongCoverLocked(device, vs_constants, call, *vs, ps, declaration, shader_strides, targets, pp_cover);
   // ssasr-nx (2026-11-28, diagnostic, any back end): the proof for every draw of the full-screen vertex shader, counted
   // and the first successes logged, without acting on it (the PC has no hand-over).
   static const bool pp_diag = REXCVAR_GET(ssasr_diag_pingpong_cover);
   if (pp_diag && !pp_covers && vs->hash == 0xA2FA447B39FB3C75ull) [[unlikely]] {
     plume::RenderRect r;
-    if (PingPongCoverLocked(device, call, *vs, ps, declaration, shader_strides, targets, r)) {
+    if (PingPongCoverLocked(device, vs_constants, call, *vs, ps, declaration, shader_strides, targets, r)) {
       static u32 ok_logged = 0;
       if (LogLimited(ok_logged, 6))
         RGPU_INFO("[renut] post ping-pong (diagnostic): ps {:016X} covers {},{}-{},{} of {}x{}", ps ? ps->hash : 0,
@@ -19385,6 +19426,11 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
                            u32(device.dev().m_ValuesPacket.StencilRefMask),  // kameo-nx (2026-11-03)
                            u32(device.dev().m_ValuesPacket.ColorMask) & 0xFFFFu,  // dmc_devil-nx: MakeKey's mask
                            pp_covers && pp_target->handed ? &pp_cover : nullptr);  // ssasr-nx: ssasr_handover_pingpong
+  if (pp_was_handed) [[unlikely]] {
+    static u32 pp_rep_tick = 0;
+    if ((++pp_rep_tick & 127u) == 0u)
+      PingPongReport();
+  }
   g_handover_targets = &targets;  // banjo-nx (2026-10-19, banjo_deko3d_depth_handover)
   if (SasrtOrderEvery() > 0 && g_sasrt_order.on &&
       (targets.width != g_sasrt_order.tw || targets.height != g_sasrt_order.th)) [[unlikely]] {

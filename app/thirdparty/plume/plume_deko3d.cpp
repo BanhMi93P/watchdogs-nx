@@ -2384,35 +2384,47 @@ namespace plume {
         return true;
     }
 
-    void Deko3DDevice::noteSubmission() {
+    void Deko3DDevice::noteSubmission(uint64_t maxListSerial) {
         // A fence per submission serial (16 in a ring): what was retired before a submission is freed once its fence
         // signalled.
         std::lock_guard<std::mutex> lock(retireMutex);
         const uint64_t serial = submitSerial.load(std::memory_order_relaxed);
-        DkFence &fence = serialFences[serial % SerialFences];
-        if (serialFenceValue[serial % SerialFences] != 0) {
+        const uint32_t slot = uint32_t(serial % SerialFences);
+        DkFence &fence = serialFences[slot];
+        if (serialFenceValue[slot] != 0) {
             // The ring wrapped: that older submission must be finished before its fence is reused.
             dkFenceWait(&fence, -1);
-            completedSerial.store(std::max(completedSerial.load(), serialFenceValue[serial % SerialFences]));
+            completedSerial.store(std::max(completedSerial.load(), serialFenceValue[slot]));
+            if (serialListValue[slot] != 0)
+                completedListSerial.store(std::max(completedListSerial.load(std::memory_order_relaxed), serialListValue[slot]), std::memory_order_release);
         }
         dkQueueSignalFence(queue, &fence, false);
-        serialFenceValue[serial % SerialFences] = serial;
+        serialFenceValue[slot] = serial;
+        serialListValue[slot] = maxListSerial;
         submitSerial.store(serial + 1, std::memory_order_release);
     }
 
     void Deko3DDevice::collectRetired() {
         std::lock_guard<std::mutex> lock(retireMutex);
+        const uint64_t nextSub = submitSerial.load(std::memory_order_relaxed);
+        uint64_t done = completedSerial.load(std::memory_order_relaxed);
+        if (done + 1 < nextSub) {
+            uint64_t doneList = completedListSerial.load(std::memory_order_relaxed);
+            for (uint32_t i = 0; i < SerialFences; i++) {
+                if (serialFenceValue[i] > done && dkFenceWait(&serialFences[i], 0) == DkResult_Success) {
+                    done = std::max(done, serialFenceValue[i]);
+                    if (serialListValue[i] > doneList)
+                        doneList = serialListValue[i];
+                }
+            }
+            completedSerial.store(done, std::memory_order_release);
+            completedListSerial.store(doneList, std::memory_order_release);
+        }
         // Port 451 (2026-11-30; found by the review of the day's ports): the pool's own lists too. Pooled images go to
         // poolPending, not retired, so with nothing else retired they never became ready (never reused) and were never
         // trimmed to the pool's size: every destroyed texture kept its memory, uncounted, while textures alone churned.
         if (retired.empty() && poolPending.empty() && poolReady.empty())
             return;
-        uint64_t done = completedSerial.load();
-        for (uint32_t i = 0; i < SerialFences; i++) {
-            if (serialFenceValue[i] > done && dkFenceWait(&serialFences[i], 0) == DkResult_Success)
-                done = std::max(done, serialFenceValue[i]);
-        }
-        completedSerial.store(done);
         // fable2-nx (2026-11-17, Deko3DSetImagePoolMb): pooled images the GPU has passed become ready; the pool keeps
         // at most its size (and nothing while the heap's room is short), the rest freed below as retired memory.
         if (!poolPending.empty()) {
@@ -3750,14 +3762,22 @@ namespace plume {
             // variant until then.
             // banjo-nx (2026-11-01): not for an urgent one (t_urgentVariants): compiled below, on this thread.
             if (!have && droppable && !t_urgentVariants && g_deko3dOptions.asyncVariants) {
+                if (g_deko3dOptions.logMisses && ensureGlslAndKey())  // banjo-nx (2026-11-20)
+                    logMissedVariant(key, uint32_t(shader->stage), *glslText, defines, glslText->size() + defines.size());
+                if (g_deko3dOptions.skipAsyncUam) {
+                    const DkShader *fb = generic();
+                    if (fb) {
+                        std::lock_guard<std::mutex> lock(shader->mutex);
+                        shader->known[specKey] = fb;
+                    }
+                    return fb;
+                }
                 pending->key = key;
                 pending->glsl = shader->glsl;
                 pending->defines = defines;
                 pending->stage = shader->stage;
                 pending->name = shader->name;
                 queueAsync(*pending, t_backgroundThread && !t_drawVariants);  // no room: the draw that needs it queues it (refresh)
-                if (g_deko3dOptions.logMisses && ensureGlslAndKey())  // banjo-nx (2026-11-20)
-                    logMissedVariant(key, uint32_t(shader->stage), *glslText, defines, glslText->size() + defines.size());
                 return generic();
             }
             if (!have && noCompile)

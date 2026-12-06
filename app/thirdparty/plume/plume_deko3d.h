@@ -961,9 +961,11 @@ namespace plume {
         bool dropImagePool();  // every ready pooled image freed (an allocation failed); whether there was one
         std::atomic<uint64_t> submitSerial{1};
         std::atomic<uint64_t> completedSerial{0};
+        std::atomic<uint64_t> completedListSerial{0};
         static constexpr uint32_t SerialFences = 16;
         DkFence serialFences[SerialFences]{};
         uint64_t serialFenceValue[SerialFences] = {};
+        uint64_t serialListValue[SerialFences] = {};
 
         // Descriptors written by the CPU since the GPU's descriptor cache was last invalidated (by a command list).
         std::atomic<uint64_t> descriptorEpoch{1};
@@ -1039,7 +1041,7 @@ namespace plume {
         bool imageAlloc(uint32_t size, uint32_t alignment, Deko3DImageAlloc &out, bool dedicated = false);
         void retire(const Deko3DImageAlloc &image, DkMemBlock block);
         void collectRetired();
-        void noteSubmission(); // after a submission: a fence for its serial
+        void noteSubmission(uint64_t maxListSerial = 0); // after a submission: a fence for its serial
         // banjo-nx (2026-10-21): 'pendingKey' set (asyncVariants): a variant neither loaded nor in the cache is queued
         // for the uam thread and the shader's generic one is returned, its key in *pendingKey (0 otherwise).
         // banjo-nx (2026-10-23): 'noCompile': nullptr instead of compiling a variant neither loaded nor in the cache.
@@ -1639,6 +1641,9 @@ namespace plume {
         // watchdogs-nx Wave 12 (watchdogs_deko3d_preamble_uploads): batch non-target texture uploads into a
         // per-list preamble command buffer with one leading and one trailing Full barrier instead of mid-frame stalls.
         bool preambleUploads = false;
+        // watchdogs-nx Wave 32 (watchdogs_deko3d_skip_async_uam): skip background uam specialization compiles for
+        // unseen droppable variants during live gameplay; still loads all cached DKSH variants and logs misses.
+        bool skipAsyncUam = false;
     };
     // sasrt-nx (2026-11-08, Deko3DOptions::dataOnlyInvalidate): plume's own invalidate bit, above deko3d's flags.
     constexpr uint32_t Deko3DDataInvalidate = 1u << 30;

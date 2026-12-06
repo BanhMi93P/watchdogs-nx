@@ -2512,7 +2512,8 @@ void AdvanceTextureFrameLocked() {
     const uint64_t cap_bytes = uint64_t(cap_mb) << 20;
     const uint64_t cur_bytes = plume::GetDeko3DStats().imageBytes;
     if (cur_bytes > cap_bytes) {
-      DropParkedTexturesLocked();
+      if (cur_bytes > cap_bytes + (32ull << 20))
+        DropParkedTexturesLocked();
       struct StaleTex {
         u32 va;
         uint64_t used_frame;
@@ -2531,6 +2532,7 @@ void AdvanceTextureFrameLocked() {
         }
       }
       if (!stale.empty()) {
+        DropParkedTexturesLocked();
         std::sort(stale.begin(), stale.end(),
                   [](const StaleTex &a, const StaleTex &b) { return a.used_frame < b.used_frame; });
         const uint64_t target_reclaim = (cur_bytes - cap_bytes) + (32ull << 20);
@@ -2543,8 +2545,10 @@ void AdvanceTextureFrameLocked() {
           if (reclaimed >= target_reclaim)
             break;
         }
-        plume::Deko3DReleaseEmptyImageChunks(false);
-        plume::Deko3DRegionGiveBack();
+        if (reclaimed >= (8ull << 20)) {
+          plume::Deko3DReleaseEmptyImageChunks(false);
+          plume::Deko3DRegionGiveBack();
+        }
         static uint32_t cap_logged = 0;
         if (cap_logged++ < 32) {
           RGPU_INFO("Textures: cache cap {} MB (imageBytes {} MB) evicted {}/{} stale (>=600f) textures (~{} MB est)",

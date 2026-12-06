@@ -1386,3 +1386,319 @@ template <class S>
   return true;
 }
 }  // namespace n_838EFB80
+
+// Wave 32: AABB vs N-Plane frustum culling (sub_836C1520, pure leaf; eliminates 54 VMX spills & red-zone stvx128s).
+// Returns 0 = inside all planes, 1 = intersects >=1 plane, 2 = outside >=1 plane (early exit).
+namespace n_836C1520 {
+template <class S>
+[[gnu::always_inline]] inline bool Compute(PPCContext& __restrict ctx, uint8_t* base, uint32_t min_va,
+                                           uint32_t max_va, uint32_t planes_va, uint32_t count, S& s,
+                                           uint64_t& out_r3) {
+  if (!On(kWdHashLookup)) [[unlikely]] return false;
+  if (count == 0u) {
+    s.Hand(kWdHashLookup, 0);
+    out_r3 = 0ull;
+    return true;
+  }
+  if (count > 4096u) [[unlikely]] return false;
+  const uint32_t ma = min_va & ~15u;
+  const uint32_t mb = max_va & ~15u;
+  const uint32_t pa = planes_va & ~15u;
+  if (!detail::Straight(ma, 16u) || !detail::Straight(mb, 16u) || !detail::Straight(pa, count * 16u)) [[unlikely]]
+    return false;
+  s.Hand(kWdHashLookup, count * 16u);
+#if defined(__aarch64__)
+  auto load_vec = [](const uint8_t* p) -> float32x4_t {
+    return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p)));
+  };
+  ctx.fpscr.enableFlushMode();
+  const float32x4_t vmin = load_vec(::banjo::hot::Raw(base, ma));
+  const float32x4_t vmax = load_vec(::banjo::hot::Raw(base, mb));
+  const float32x4_t vzero = vdupq_n_f32(0.0f);
+  const uint8_t* pp = ::banjo::hot::Raw(base, pa);
+  uint32_t res = 0u;
+  uint32_t i = 0u;
+  for (; i + 4u <= count; i += 4u, pp += 64) {
+    const float32x4_t p0 = load_vec(pp + 0);
+    const float32x4_t p1 = load_vec(pp + 16);
+    const float32x4_t p2 = load_vec(pp + 32);
+    const float32x4_t p3 = load_vec(pp + 48);
+    const uint32x4_t m0 = vcgeq_f32(p0, vzero);
+    const uint32x4_t m1 = vcgeq_f32(p1, vzero);
+    const uint32x4_t m2 = vcgeq_f32(p2, vzero);
+    const uint32x4_t m3 = vcgeq_f32(p3, vzero);
+    const float32x4_t lo0 = vmulq_f32(p0, vmin), hi0 = vmulq_f32(p0, vmax);
+    const float32x4_t lo1 = vmulq_f32(p1, vmin), hi1 = vmulq_f32(p1, vmax);
+    const float32x4_t lo2 = vmulq_f32(p2, vmin), hi2 = vmulq_f32(p2, vmax);
+    const float32x4_t lo3 = vmulq_f32(p3, vmin), hi3 = vmulq_f32(p3, vmax);
+    const float32x4_t pos0 = vbslq_f32(m0, hi0, lo0), neg0 = vbslq_f32(m0, lo0, hi0);
+    const float32x4_t pos1 = vbslq_f32(m1, hi1, lo1), neg1 = vbslq_f32(m1, lo1, hi1);
+    const float32x4_t pos2 = vbslq_f32(m2, hi2, lo2), neg2 = vbslq_f32(m2, lo2, hi2);
+    const float32x4_t pos3 = vbslq_f32(m3, hi3, lo3), neg3 = vbslq_f32(m3, lo3, hi3);
+    // vpaddq matches pairwise (x+y)+(z+w) dot order of simde_mm_dp_ps without a 4x4 transpose.
+    const float32x4_t pdots = vpaddq_f32(vpaddq_f32(pos0, pos1), vpaddq_f32(pos2, pos3));
+    if (vmaxvq_u32(vcltq_f32(pdots, vzero)) != 0u) {
+      out_r3 = 2ull;
+      return true;
+    }
+    const float32x4_t ndots = vpaddq_f32(vpaddq_f32(neg0, neg1), vpaddq_f32(neg2, neg3));
+    if (vmaxvq_u32(vcltq_f32(ndots, vzero)) != 0u)
+      res = 1u;
+  }
+  for (; i < count; ++i, pp += 16) {
+    const float32x4_t p = load_vec(pp);
+    const uint32x4_t m = vcgeq_f32(p, vzero);
+    const float32x4_t lo = vmulq_f32(p, vmin), hi = vmulq_f32(p, vmax);
+    const float32x4_t pos = vbslq_f32(m, hi, lo);
+    const float32x4_t neg = vbslq_f32(m, lo, hi);
+    const float32x4_t pair = vpaddq_f32(pos, neg);
+    const float32x4_t dots = vpaddq_f32(pair, pair);
+    if (vgetq_lane_f32(dots, 0) < 0.0f) {
+      out_r3 = 2ull;
+      return true;
+    }
+    if (vgetq_lane_f32(dots, 1) < 0.0f)
+      res = 1u;
+  }
+  out_r3 = uint64_t(res);
+  return true;
+#else
+  return false;
+#endif
+}
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  return Compute(ctx, base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, s, ctx.r3.u64);
+}
+}  // namespace n_836C1520
+
+// Wave 32: Stereo interleaved int16 -> float32 fixed-point 32.32 linear resampler (sub_839479D0).
+// Eliminates 16 VectorMaskL shuffle-table loads + 80 ctx reg spills per 8 stereo frames on XT@83939668.
+namespace n_839479D0 {
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  if (!On(kWdAudioMix)) [[unlikely]] return false;
+#if defined(__aarch64__)
+  const uint32_t src_va = ctx.r3.u32;
+  const uint32_t dst_va = ctx.r4.u32;
+  const uint32_t out_samples = ctx.r5.u32;
+  const uint32_t phase_va = ctx.r6.u32;
+  const double step = ctx.f1.f64;
+  if (out_samples == 0u || (out_samples & 1u) != 0u || out_samples > 131072u) [[unlikely]] return false;
+  if (!std::isfinite(step) || step < 0.0 || step >= 4096.0) [[unlikely]] return false;
+  if (!detail::Straight(phase_va, 4u)) [[unlikely]] return false;
+  ctx.fpscr.disableFlushMode();
+  const float phase_f = wd_detail::LoadF32(::banjo::hot::Raw(base, phase_va));
+  if (!std::isfinite(phase_f) || phase_f < 0.0f || phase_f >= 4096.0f) [[unlikely]] return false;
+  const uint64_t step_fp = uint64_t(int64_t(step * 4294967296.0));
+  const uint64_t phase0 = uint64_t(int64_t(double(phase_f) * 4294967296.0));
+  const uint32_t out_frames = out_samples >> 1;
+  const uint64_t last_acc = phase0 + uint64_t(out_frames - 1u) * step_fp;
+  const uint64_t final_acc = last_acc + step_fp;
+  const uint64_t last_idx = last_acc >> 32;
+  if (last_idx > 0x0FFFFFFEu || (final_acc >> 32) > 0x1FFFFFFFu) [[unlikely]] return false;
+  const uint32_t src_bytes = uint32_t((last_idx + 2ull) * 4ull);
+  const uint32_t dst_bytes = out_frames * 8u;
+  if (!detail::Straight(src_va, src_bytes) || !detail::Straight(dst_va, dst_bytes)) [[unlikely]] return false;
+  if (wd_detail::Overlap(dst_va, dst_bytes, src_va, src_bytes) ||
+      wd_detail::Overlap(dst_va, dst_bytes, phase_va, 4u) ||
+      wd_detail::Overlap(phase_va, 4u, src_va, src_bytes)) [[unlikely]]
+    return false;
+  s.Hand(kWdAudioMix, out_frames);
+  if (!s.Note(dst_va, dst_bytes) || !s.Note(phase_va, 4u)) [[unlikely]] return true;
+  ::banjo::hot::Card(base, dst_va, dst_bytes);
+  ::banjo::hot::Card(base, phase_va, 4u);
+  const uint8_t* const sp = ::banjo::hot::Raw(base, src_va);
+  uint8_t* dp = ::banjo::hot::Raw(base, dst_va);
+  uint64_t acc = phase0;
+  ctx.fpscr.enableFlushMode();
+  uint32_t i = 0u;
+  for (; i + 2u <= out_frames; i += 2u, dp += 16) {
+    const uint64_t a0 = acc;
+    const uint64_t a1 = a0 + step_fp;
+    acc = a1 + step_fp;
+    const uint32x2_t p0 = vreinterpret_u32_u8(vrev16_u8(vld1_u8(sp + size_t(a0 >> 32) * 4u)));
+    const uint32x2_t p1 = vreinterpret_u32_u8(vrev16_u8(vld1_u8(sp + size_t(a1 >> 32) * 4u)));
+    const int16x4_t s0_16 = vreinterpret_s16_u32(vzip1_u32(p0, p1));
+    const int16x4_t s1_16 = vreinterpret_s16_u32(vzip2_u32(p0, p1));
+    const float32x4_t s0 = vcvtq_n_f32_s32(vmovl_s16(s0_16), 15);
+    const float32x4_t s1 = vcvtq_n_f32_s32(vmovl_s16(s1_16), 15);
+    const uint32_t f0 = uint32_t(a0) >> 1;
+    const uint32_t f1 = uint32_t(a1) >> 1;
+    const uint32x4_t fw = vcombine_u32(vdup_n_u32(f0), vdup_n_u32(f1));
+    const float32x4_t frac = vcvtq_n_f32_u32(fw, 31);
+    const float32x4_t out = vfmaq_f32(s0, vsubq_f32(s1, s0), frac);
+    vst1q_u8(dp, vrev32q_u8(vreinterpretq_u8_f32(out)));
+  }
+  if (i < out_frames) {
+    const uint64_t a0 = acc;
+    acc = a0 + step_fp;
+    const int16x4_t p0 = vreinterpret_s16_u8(vrev16_u8(vld1_u8(sp + size_t(a0 >> 32) * 4u)));
+    const float32x4_t sf = vcvtq_n_f32_s32(vmovl_s16(p0), 15);
+    const float32x2_t s0 = vget_low_f32(sf);
+    const float32x2_t s1 = vget_high_f32(sf);
+    const float32x2_t frac = vcvt_n_f32_u32(vdup_n_u32(uint32_t(a0) >> 1), 31);
+    const float32x2_t out = vfma_f32(s0, vsub_f32(s1, s0), frac);
+    vst1_u8(dp, vrev32_u8(vreinterpret_u8_f32(out)));
+  }
+  ctx.fpscr.disableFlushMode();
+  const float rem_phase = float(double(uint32_t(acc)) * 0x1.0p-32);  // exact 0x3DF0000000000000ull
+  wd_detail::StoreF32(::banjo::hot::Raw(base, phase_va), rem_phase);
+  const int32_t byte_diff = int32_t(uint32_t(acc >> 32) << 2);
+  ctx.r3.s64 = int64_t(byte_diff >> 1);
+  return true;
+#else
+  return false;
+#endif
+}
+}  // namespace n_839479D0
+
+// Wave 32: 6-channel (5.1) interleaved float32 linear resampler with history buffer (sub_83945010).
+namespace n_83945010 {
+template <class S>
+[[gnu::always_inline]] inline bool Run(PPCContext& __restrict ctx, uint8_t* base, uint32_t state_va, S& s) {
+  if (!On(kWdAudioMix)) [[unlikely]] return false;
+#if defined(__aarch64__)
+  if (!detail::Straight(state_va, 40u)) [[unlikely]] return false;
+  const uint8_t* st_raw = ::banjo::hot::Raw(base, state_va);
+  const uint32_t src_va = wd_detail::Load32(base, state_va + 0u);
+  const uint32_t dst_va = wd_detail::Load32(base, state_va + 4u);
+  const uint32_t hist_base = wd_detail::Load32(base, state_va + 8u);
+  const uint32_t src_samples = wd_detail::Load32(base, state_va + 24u);
+  const uint32_t dst_samples = wd_detail::Load32(base, state_va + 28u);
+  const int32_t src_pos_init = int32_t(wd_detail::Load32(base, state_va + 36u));
+  if (dst_samples == 0u || (dst_samples % 6u) != 0u || dst_samples > 196608u) [[unlikely]] return false;
+  if (src_samples > 0x01000000u || (src_samples % 6u) != 0u) [[unlikely]] return false;
+  if (src_pos_init < -6 || (src_pos_init % 6) != 0) [[unlikely]] return false;
+  ctx.fpscr.disableFlushMode();
+  float frac = wd_detail::LoadF32(st_raw + 12u);
+  const float step = wd_detail::LoadF32(st_raw + 16u);
+  if (!std::isfinite(step) || step < 0.0f || step >= 4096.0f || !std::isfinite(frac) || frac < 0.0f || frac >= 2.0f)
+      [[unlikely]]
+    return false;
+  const int32_t int_step = int32_t(step);
+  const float frac_step = float(double(step) - double(float(int_step)));
+  const int32_t stride = int_step * 6;
+  const uint32_t out_frames = dst_samples / 6u;
+  const int64_t raw_wraps = int64_t(double(frac) + double(out_frames - 1u) * double(frac_step)) + 2ll;
+  const int64_t max_wraps =
+      (frac_step == 0.0f) ? ((frac >= 1.0f) ? 1ll : 0ll)
+                          : (raw_wraps < int64_t(out_frames) ? raw_wraps : int64_t(out_frames));
+  const int64_t max_pos = int64_t(src_pos_init) + (int64_t(out_frames - 1u) * int64_t(int_step) + max_wraps) * 6ll;
+  if (max_pos > 0x02000000ll || (src_samples == 0u && max_pos >= 6ll)) [[unlikely]] return false;
+  const uint32_t hist_bytes = 72u;  // hist_base[0..17]: hist_mid = hist_base + 48 (+12 floats), uses [-12..+5]
+  const uint32_t dst_bytes = dst_samples * 4u;
+  const int64_t pos_end = (max_pos + 6ll > 0ll) ? (max_pos + 6ll) : 0ll;
+  const uint32_t src_need_floats = uint32_t(int64_t(src_samples) > pos_end ? int64_t(src_samples) : pos_end);
+  const uint32_t src_bytes = (src_samples == 0u) ? 0u : (src_need_floats * 4u);
+  if (!detail::Straight(hist_base, hist_bytes) || !detail::Straight(dst_va, dst_bytes)) [[unlikely]] return false;
+  if (src_bytes > 0u && !detail::Straight(src_va, src_bytes)) [[unlikely]] return false;
+  if (wd_detail::Overlap(dst_va, dst_bytes, hist_base, hist_bytes) ||
+      wd_detail::Overlap(dst_va, dst_bytes, state_va, 40u) ||
+      (src_bytes > 0u && (wd_detail::Overlap(dst_va, dst_bytes, src_va, src_bytes) ||
+                          wd_detail::Overlap(hist_base, hist_bytes, src_va, src_bytes)))) [[unlikely]]
+    return false;
+  s.Hand(kWdAudioMix, out_frames);
+  if (!s.Note(dst_va, dst_bytes) || !s.Note(hist_base, hist_bytes) || !s.Note(state_va + 12u, 28u)) [[unlikely]]
+    return true;
+  ::banjo::hot::Card(base, dst_va, dst_bytes);
+  ::banjo::hot::Card(base, hist_base, hist_bytes);
+  ::banjo::hot::Card(base, state_va + 12u, 28u);
+
+  const uint8_t* const sp = ::banjo::hot::Raw(base, src_va);
+  uint8_t* dp = ::banjo::hot::Raw(base, dst_va);
+  uint8_t* const hmid = ::banjo::hot::Raw(base, hist_base) + 48;
+  auto load4 = [](const uint8_t* p) -> float32x4_t {
+    return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p)));
+  };
+  auto load2 = [](const uint8_t* p) -> float32x2_t {
+    return vreinterpret_f32_u8(vrev32_u8(vld1_u8(p)));
+  };
+  auto store4 = [](uint8_t* p, float32x4_t v) {
+    vst1q_u8(p, vrev32q_u8(vreinterpretq_u8_f32(v)));
+  };
+  auto store2 = [](uint8_t* p, float32x2_t v) {
+    vst1_u8(p, vrev32_u8(vreinterpret_u8_f32(v)));
+  };
+
+  if (src_samples != 0u) {
+    const uint32x4_t c03 = wd_detail::CopyFloat32BitsAny4(vreinterpretq_u32_u8(vld1q_u8(sp)));
+    vst1q_u8(hmid, vreinterpretq_u8_u32(c03));
+    uint32_t c4, c5;
+    std::memcpy(&c4, sp + 16, 4);
+    std::memcpy(&c5, sp + 20, 4);
+    c4 = wd_detail::CopyFloat32BitsAny(c4);
+    c5 = wd_detail::CopyFloat32BitsAny(c5);
+    std::memcpy(hmid + 16, &c4, 4);
+    std::memcpy(hmid + 20, &c5, 4);
+  }
+
+  int32_t pos = src_pos_init;
+  uint32_t out_idx = 0u;
+  while (out_idx < dst_samples && pos < 6) {
+    const uint8_t* p0 = hmid + intptr_t(pos - 6) * 4;
+    const uint8_t* p1 = hmid + intptr_t(pos) * 4;
+    const float32x4_t a03 = load4(p0), b03 = load4(p1);
+    const float32x2_t a45 = load2(p0 + 16), b45 = load2(p1 + 16);
+    const float32x4_t vf4 = vdupq_n_f32(frac);
+    const float32x2_t vf2 = vdup_n_f32(frac);
+    store4(dp, vfmaq_f32(a03, vsubq_f32(b03, a03), vf4));
+    store2(dp + 16, vfma_f32(a45, vsub_f32(b45, a45), vf2));
+    dp += 24;
+    out_idx += 6u;
+    pos += stride;
+    frac = float(double(frac) + double(frac_step));
+    if (frac >= 1.0f) {
+      frac = float(double(frac) - 1.0);
+      pos += 6;
+    }
+  }
+  while (out_idx < dst_samples) {
+    const uint8_t* p0 = sp + size_t(pos - 6) * 4u;
+    const uint8_t* p1 = sp + size_t(pos) * 4u;
+    const float32x4_t a03 = load4(p0), b03 = load4(p1);
+    const float32x2_t a45 = load2(p0 + 16), b45 = load2(p1 + 16);
+    const float32x4_t vf4 = vdupq_n_f32(frac);
+    const float32x2_t vf2 = vdup_n_f32(frac);
+    store4(dp, vfmaq_f32(a03, vsubq_f32(b03, a03), vf4));
+    store2(dp + 16, vfma_f32(a45, vsub_f32(b45, a45), vf2));
+    dp += 24;
+    out_idx += 6u;
+    pos += stride;
+    frac = float(double(frac) + double(frac_step));
+    if (frac >= 1.0f) {
+      frac = float(double(frac) - 1.0);
+      pos += 6;
+    }
+  }
+
+  const int32_t min_end = int32_t(src_samples) - 6;
+  if (pos < min_end)
+    pos = min_end;
+  const int32_t new_pos = pos - int32_t(src_samples);
+  wd_detail::StoreF32(::banjo::hot::Raw(base, state_va + 12u), frac);
+  wd_detail::Store32(base, state_va + 36u, uint32_t(new_pos));
+
+  const int32_t neg_src = -int32_t(src_samples);
+  for (int32_t k = new_pos - 6; k < 0; ++k) {
+    if (k < -12)
+      continue;  // unreachable because pos >= src_samples - 6 => new_pos >= -6 => k >= -12
+    const uint8_t* from = (k < neg_src) ? (hmid + intptr_t(k + int32_t(src_samples)) * 4)
+                                        : (sp + size_t(k + int32_t(src_samples)) * 4u);
+    uint32_t raw_be;
+    std::memcpy(&raw_be, from, 4);
+    raw_be = wd_detail::CopyFloat32BitsAny(raw_be);
+    std::memcpy(hmid + intptr_t(k) * 4, &raw_be, 4);
+  }
+  return true;
+#else
+  return false;
+#endif
+}
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  return Run(ctx, base, ctx.r3.u32, s);
+}
+}  // namespace n_83945010

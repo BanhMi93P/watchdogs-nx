@@ -17,3 +17,6 @@
 82545200 id=82545200 exact=r3
 838C82D0 id=838C82D0 exact=r3
 838EFB80 id=838EFB80 exact=r3,r4,r5
+836C1520 id=836C1520 exact=r3 inexact
+839479D0 id=839479D0 exact=r3 inexact
+83945010 id=83945010 inexact

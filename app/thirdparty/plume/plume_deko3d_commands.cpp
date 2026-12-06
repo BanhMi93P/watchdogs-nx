@@ -2019,7 +2019,11 @@ namespace plume {
             if (Deko3DGetOptions().preambleUploads && !isTarget && b->desc.heapType == RenderHeapType::UPLOAD &&
                 t->usedInList != listSerial) {
                 ensureUploadCmd();
-                if (!preambleHasLeadBarrier && (t->usedInList != 0 || t->preambleList != 0)) {
+                const uint64_t doneList = device->completedListSerial.load(std::memory_order_acquire);
+                const bool activeInGpu =
+                    (t->usedInList != 0 && t->usedInList > doneList) ||
+                    (t->preambleList != 0 && t->preambleList != listSerial && t->preambleList > doneList);
+                if (!preambleHasLeadBarrier && activeInGpu) {
                     dkCmdBufBarrier(uploadCmd, DkBarrier_Full, 0);
                     preambleHasLeadBarrier = true;
                 }
@@ -2762,8 +2766,11 @@ namespace plume {
         // One queue: its order already serialises what semaphores order in Vulkan (acquires and presents are queue
         // operations in deko3d).
         checkQueue(device, "before a submission");  // port 167
+        uint64_t maxListSerial = 0;
         for (uint32_t i = 0; i < count; i++) {
             const Deko3DCommandList *cl = static_cast<const Deko3DCommandList *>(commandLists[i]);
+            if (cl && cl->listSerial > maxListSerial)
+                maxListSerial = cl->listSerial;
             if (cl && cl->uploadList) {
                 dkQueueSubmitCommands(device->queue, cl->uploadList);
                 checkQueue(device, "after an upload preamble list was submitted");
@@ -2780,7 +2787,7 @@ namespace plume {
             dkQueueSignalFence(device->queue, &f->fence, true);
             f->pending = true;
         }
-        device->noteSubmission();
+        device->noteSubmission(maxListSerial);
         checkQueue(device, "before a flush");  // port 167
         dkQueueFlush(device->queue);
         checkQueue(device, "after a flush");  // port 167
