@@ -72,6 +72,7 @@ std::string SubmitWorkerReport();  // "; submit worker: ..." for the 10 s report
 void QueueCallbackMarker(uint64_t seq);
 uint64_t CallbacksReached();
 void CallbacksRun(uint64_t seq);
+void OnVertexFillsDone(uint64_t ticket);
 
 // Waits up to 'timeout' for the render thread to complete another fence or
 // reach another callback. Returns false when it is not running (nothing would

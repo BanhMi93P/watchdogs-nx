@@ -15,7 +15,7 @@ void QueueKickFlush() {
   ::renut::gpu::render_thread::Queue([copies = std::move(copies)]() mutable {
     if (copies)
       ::renut::gpu::SasrtSetKickCopies(std::move(copies));
-    ::renut::gpu::FlushVertexFillsLocked();
+    ::renut::gpu::FlushVertexFillsLocked(true);
     ::renut::gpu::SasrtSetKickCopies(nullptr);
     ::renut::gpu::FlushTextureFillsLocked();
     ::renut::gpu::Video::KickLocked();  // banjo-nx (2026-10-19): the ring cleaner and the kick submits

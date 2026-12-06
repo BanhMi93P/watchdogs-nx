@@ -67,7 +67,7 @@ struct DrawCall {
 // the device's KickOff, which calls this, as the GPU reads them only once the
 // ring is kicked; the game may write them after the draw call until then.
 // Also before the command list is submitted.
-void FlushVertexFillsLocked();
+void FlushVertexFillsLocked(bool allow_async = false);
 // sasrt-nx (2026-12-02, sasrt_renut_kick_stream_copies; draw.cpp): the dynamic vertex streams copied at the kick for
 // frames ahead. Game thread: SasrtNoteKickStreams at a draw's capture, SasrtTakeKickCopies at QueueKickFlush; render
 // thread: SasrtSetKickCopies around the kick's flush, SasrtKickCopiesFrame once a frame.

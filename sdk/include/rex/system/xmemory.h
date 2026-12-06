@@ -194,6 +194,11 @@ class BaseHeap {
   // Type of specified heap
   HeapType heap_type() const { return heap_type_; }
 
+  // Per-heap page access generation bumped on operations that can revoke read access on this heap.
+  uint64_t page_access_generation() const {
+    return page_access_generation_.load(std::memory_order_acquire);
+  }
+
   // Offset added to the virtual addresses to convert them to host addresses
   // (not including membase).
   uint32_t host_address_offset() const { return host_address_offset_; }
@@ -320,6 +325,7 @@ class BaseHeap {
   // Port 474 (heap_used_bitmap): a bit per page of page_table_, set while its state is not 0 (rex/system/page_bits.h),
   // kept wherever a state goes to or from 0 (AllocFixed, AllocRange, Release, Restore, Reset); AllocRange searches it.
   std::vector<uint64_t> used_bits_;
+  std::atomic<uint64_t> page_access_generation_{1};
   void RebuildUsedBits();
 };
 

@@ -1211,17 +1211,25 @@ namespace {
 // while the operation ran (before its changes, under the heap mutex) carries a value from before the second raise, so
 // it goes with it (raised only at the start, such an answer could carry the new value and outlive the change).
 struct PageAccessChange {
+  std::atomic<uint64_t>* heap_gen;
   bool on;
-  explicit PageAccessChange(bool raise = true) : on(raise) {
-    if (on)
+  explicit PageAccessChange(std::atomic<uint64_t>* heap_generation, bool raise = true)
+      : heap_gen(heap_generation), on(raise) {
+    if (on) {
       g_page_access_generation.fetch_add(1, std::memory_order_acq_rel);
+      if (heap_gen)
+        heap_gen->fetch_add(1, std::memory_order_acq_rel);
+    }
   }
   ~PageAccessChange() {
-    if (on)
+    if (on) {
       g_page_access_generation.fetch_add(1, std::memory_order_acq_rel);
+      if (heap_gen)
+        heap_gen->fetch_add(1, std::memory_order_acq_rel);
+    }
   }
-  PageAccessChange(const PageAccessChange &) = delete;
-  PageAccessChange &operator=(const PageAccessChange &) = delete;
+  PageAccessChange(const PageAccessChange&) = delete;
+  PageAccessChange& operator=(const PageAccessChange&) = delete;
 };
 }  // namespace
 
@@ -1498,7 +1506,7 @@ bool BaseHeap::Save(stream::ByteStream* stream) {
 }
 
 bool BaseHeap::Restore(stream::ByteStream* stream) {
-  const PageAccessChange page_access_change;  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
+  const PageAccessChange page_access_change(&page_access_generation_);  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
   REXSYS_DEBUG("Heap {:08X}-{:08X}", heap_base_, heap_base_ + (heap_size_ - 1));
 
   const uint32_t host_page_size = memory_->system_page_size_;
@@ -1578,7 +1586,7 @@ bool BaseHeap::Restore(stream::ByteStream* stream) {
 }
 
 void BaseHeap::Reset() {
-  const PageAccessChange page_access_change;  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
+  const PageAccessChange page_access_change(&page_access_generation_);  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
   // TODO(DrChat): protect pages.
   std::memset(page_table_.data(), 0, sizeof(PageEntry) * page_table_.size());
   RebuildUsedBits();  // port 474
@@ -1627,7 +1635,7 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t alignme
                           uint32_t allocation_type, uint32_t protect) {
   // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo): a commit over pages already committed sets their protection (it
   // can take read access away): the readable answers go when the new one has no read.
-  const PageAccessChange page_access_change(!(protect & memory::kMemoryProtectRead));
+  const PageAccessChange page_access_change(&page_access_generation_, !(protect & memory::kMemoryProtectRead));
   alignment = rex::round_up(alignment, page_size_);
   if (base_address % alignment != 0) {
     if (base_address % page_size_ != 0) {
@@ -2016,7 +2024,7 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
 }
 
 bool BaseHeap::Decommit(uint32_t address, uint32_t size) {
-  const PageAccessChange page_access_change;  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
+  const PageAccessChange page_access_change(&page_access_generation_);  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
   uint32_t page_count = get_page_count(size, page_size_, page_size_shift_);
   uint32_t start_page_number = (address - heap_base_) >> page_size_shift_;
   uint32_t end_page_number = start_page_number + page_count - 1;
@@ -2053,7 +2061,6 @@ bool BaseHeap::Decommit(uint32_t address, uint32_t size) {
 }
 
 bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
-  const PageAccessChange page_access_change;  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
   // Global critical region before heap_mutex_ - see
   // AcquireHostPageReconcileLock for why the order matters.
   auto global_lock = AcquireHostPageReconcileLock();
@@ -2071,6 +2078,8 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
     REXSYS_ERROR("BaseHeap::Release: Attempt to free 0!");
     return false;
   }
+
+  const PageAccessChange page_access_change(&page_access_generation_);  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
 
   if (out_region_size) {
     *out_region_size = (base_page_entry.region_page_count << page_size_shift_);
@@ -2118,7 +2127,6 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
 }
 
 bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32_t* old_protect) {
-  const PageAccessChange page_access_change;  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
   if (!size) {
     REXSYS_ERROR("BaseHeap::Protect failed due to zero size");
     return false;
@@ -2174,6 +2182,7 @@ bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32
 
   // Change host protection directly when guest pages are at least as large as
   // host pages. Smaller guest pages are reconciled after the page table update.
+  const PageAccessChange page_access_change(&page_access_generation_, !(protect & memory::kMemoryProtectRead));
   if (page_size_ >= memory_->system_page_size_) {
     const uint32_t page_count = end_page_number - start_page_number + 1;
     memory::PageAccess old_protect_access;

@@ -502,7 +502,7 @@ static void xeEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thre
       return;
     }
 #if defined(__aarch64__)
-    asm volatile("yield" ::: "memory");
+    asm volatile("isb" ::: "memory");
 #endif
   }
 

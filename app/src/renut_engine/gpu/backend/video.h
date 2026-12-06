@@ -449,6 +449,11 @@ public:
   // kick to the GPU, and the open list ends here when it holds enough draws. And a draw recorded into the open list.
   static void KickLocked();
   static void NoteDrawLocked();
+  static bool RingCleanerActive();
+  static uint32_t QueuedFillBatches();
+  static uint64_t StageVertexFillsLocked(void (*run)(void *), void *ctx);
+  static uint64_t PendingVertexFillTicket();
+  static void WaitPendingVertexFills();
   static plume::RenderCommandList *CommandListLocked();
   static UploadRing &UploadsLocked();
 

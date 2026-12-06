@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <rex/string/key.h>
+#include <rex/sys_counters.h>
 #include <rex/system/xobject.h>
 #include <rex/system/xtypes.h>
 #include <rex/thread/mutex.h>
@@ -57,6 +58,43 @@ class ObjectTable {
     }
     auto result = object_ref<T>(reinterpret_cast<T*>(object));
     return result;
+  }
+
+  // Non-blocking fast borrow under the reader stripe handshake (no Retain/Release when striped).
+  // Caller's callback MUST be non-blocking and MUST NOT mutate the ObjectTable.
+  template <typename T, typename Fn>
+  bool WithObject(X_HANDLE handle, Fn&& fn) {
+    if (FastLookupMode() == 3u) {
+      if (!handle) [[unlikely]] {
+        return false;
+      }
+      if (handle >= 0xFFFFFFFEu) [[unlikely]] {
+        handle = TranslateHandle(handle);
+        if (!handle) {
+          return false;
+        }
+      }
+      uint32_t stripe = 0;
+      bool nested = false;
+      if (TryEnterFastRead(stripe, nested)) [[likely]] {
+        REX_SYS_COUNT(rex::syscount::kObjLookup, 1);
+        const uint32_t slot = GetHandleSlot(handle);
+        XObject* object = (slot < table_capacity_) ? table_[slot].object : nullptr;
+        if (object && object->type() == T::kObjectType) {
+          fn(reinterpret_cast<T*>(object));
+          LeaveFastRead(stripe, nested);
+          return true;
+        }
+        LeaveFastRead(stripe, nested);
+        return false;
+      }
+    }
+    auto ref = LookupObject<T>(handle);
+    if (!ref) {
+      return false;
+    }
+    fn(ref.get());
+    return true;
   }
 
   X_STATUS AddNameMapping(const std::string_view name, X_HANDLE handle);
@@ -108,10 +146,71 @@ class ObjectTable {
   struct alignas(64) ReaderStripe {
     std::atomic<uint32_t> count{0};
   };
-  static constexpr uint32_t kReaderStripes = 8;
+  static constexpr uint32_t kReaderStripes = 64;
   ReaderStripe reader_stripes_[kReaderStripes];
   std::atomic<uint32_t> writer_active_{0};
   std::atomic<uint32_t> next_reader_stripe_{0};
+  static std::atomic<int8_t> lookup_mode_;
+  static uint8_t InitLookupMode();
+  [[gnu::always_inline]] static inline uint8_t FastLookupMode() {
+    int8_t mode = lookup_mode_.load(std::memory_order_relaxed);
+    if (mode < 0) [[unlikely]] {
+      return InitLookupMode();
+    }
+    return uint8_t(mode);
+  }
+  struct FastReadTlsState {
+    uint32_t stripe = UINT32_MAX;
+    uint32_t depth = 0;
+  };
+  [[gnu::always_inline]] static inline FastReadTlsState& FastReadTls() {
+    thread_local FastReadTlsState state;
+    return state;
+  }
+  [[gnu::always_inline]] inline bool TryEnterFastRead(uint32_t& out_stripe, bool& out_nested) {
+    FastReadTlsState& tls = FastReadTls();
+    uint32_t stripe = tls.stripe;
+    if (stripe == UINT32_MAX) [[unlikely]] {
+      stripe = next_reader_stripe_.fetch_add(1u, std::memory_order_relaxed);
+      if (stripe >= kReaderStripes - 1u) {
+        stripe = kReaderStripes - 1u;
+      }
+      tls.stripe = stripe;
+    }
+    out_stripe = stripe;
+    if (stripe < kReaderStripes - 1u) [[likely]] {
+      if (tls.depth > 0u) [[unlikely]] {
+        ++tls.depth;
+        out_nested = true;
+        return true;
+      }
+      reader_stripes_[stripe].count.store(1u, std::memory_order_seq_cst);
+      if (writer_active_.load(std::memory_order_seq_cst) == 0u) [[likely]] {
+        tls.depth = 1u;
+        out_nested = false;
+        return true;
+      }
+      reader_stripes_[stripe].count.store(0u, std::memory_order_release);
+      return false;
+    }
+    reader_stripes_[stripe].count.fetch_add(1u, std::memory_order_seq_cst);
+    if (writer_active_.load(std::memory_order_seq_cst) == 0u) [[likely]] {
+      out_nested = false;
+      return true;
+    }
+    reader_stripes_[stripe].count.fetch_sub(1u, std::memory_order_release);
+    return false;
+  }
+  [[gnu::always_inline]] inline void LeaveFastRead(uint32_t stripe, bool nested) {
+    if (stripe < kReaderStripes - 1u) [[likely]] {
+      --FastReadTls().depth;
+      if (!nested) [[likely]] {
+        reader_stripes_[stripe].count.store(0u, std::memory_order_release);
+      }
+      return;
+    }
+    reader_stripes_[stripe].count.fetch_sub(1u, std::memory_order_release);
+  }
   uint32_t table_capacity_ = 0;
   ObjectTableEntry* table_ = nullptr;
   uint32_t last_free_entry_ = 0;

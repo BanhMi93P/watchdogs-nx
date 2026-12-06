@@ -6710,6 +6710,7 @@ struct Geometry {
   // whether the GPU's vertex index includes a draw's base vertex never matters (the console showed it does not where the
   // emulator did: grass drawn from the wrong vertices, 2026-10-26).
   bool whole = false;
+  bool whole_index = false;
   u32 first_index = 0;
   i32 base_vertex = 0;
   u32 whole_base = 0;
@@ -7002,7 +7003,9 @@ void TrackIndices(const IndexKey &key, u32 lo, u32 max_index) {
   g_stream_cache_bytes += bytes;
 }
 
-bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &g) {
+int TryHybridWholeIndexDraw(const GuestDevice &device, const DrawCall &call, bool allow_neg_base, Geometry &g);
+
+bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &g, bool allow_neg_base = false) {
   const bool expand = call.primitive == kTriangleFan || call.primitive == kQuadList;
   static uint32_t rect_logged = 0;
   if (call.primitive == kRectangleList && !State().rectangle_list_gs && LogLimited(rect_logged, 1))
@@ -7023,6 +7026,11 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
       endian = is32 ? 2 : 1;
       src = call.up_indices + size_t(call.start_index) * (is32 ? 4 : 2);
     } else {
+      if (!expand) {
+        const int hybrid = TryHybridWholeIndexDraw(device, call, allow_neg_base, g);
+        if (hybrid != 0)
+          return hybrid > 0;
+      }
       const auto *ib = GuestPtr<const d3d::IndexBuffer>(device.U32(d3d::kDeviceOffsetIndexBuffer));
       if (!ib)
         return false;
@@ -8278,6 +8286,114 @@ CachedIndices *WholeIndexCopy(const IndexKey &key) {
     g_whole_census.push_back({reinterpret_cast<uintptr_t>(key.src), guest_bytes, bytes, 0, key.is32 ? 4u : 2u,
                               key.is32 ? 4u : 2u, true});
   return &c;
+}
+
+int TryHybridWholeIndexDraw(const GuestDevice &device, const DrawCall &call, bool allow_neg_base, Geometry &g) {
+  static const bool whole_on = REXCVAR_GET(banjo_renut_whole_buffers);
+  if (!whole_on || banjo::renut_gpu::g_ab_off_plain == 22 || !IsDeko3D() || !call.indexed || call.up_indices ||
+      !call.count || call.count > kMaxDrawIndices)
+    return 0;
+  if (call.primitive == kTriangleFan || call.primitive == kQuadList)
+    return 0;
+  const auto *ib = GuestPtr<const d3d::IndexBuffer>(device.U32(d3d::kDeviceOffsetIndexBuffer));
+  if (!ib)
+    return 0;
+  const u32 common = ib->resource.Common;
+  const bool is32 = (common & d3d::kIndexBufferCommon32Bit) != 0;
+  const u32 elem_size = is32 ? 4u : 2u;
+  const u32 total = u32(ib->Size) / elem_size;
+  if (!total || uint64_t(call.start_index) + call.count > total)
+    return 0;
+  const u8 *base = AddressPtr(ib->Address);
+  if (!base)
+    return 0;
+  const u32 endian = d3d::IndexBufferEndian(common);
+  const IndexKey whole_key{base, total, kWholeIndexPrimitive, endian, is32};
+  CachedIndices *ci = WholeIndexCopy(whole_key);
+  if (!ci || !ci->copy)
+    return 0;
+  const bool strip = call.primitive == kLineStrip || call.primitive == kTriangleStrip;
+  const u8 *slice_src = base + size_t(call.start_index) * elem_size;
+
+  struct WholeIndexBoundsEntry {
+    const u8 *src = nullptr;
+    const void *ci_cpu = nullptr;
+    uint64_t ci_hash = 0;
+    u32 count = 0;
+    u32 lo = 0, hi = 0;
+    bool strip = false;
+  };
+  static constexpr u32 kBoundsSlots = 4096;
+  static WholeIndexBoundsEntry bounds_cache[kBoundsSlots];
+  const uint64_t bh = (uint64_t(reinterpret_cast<uintptr_t>(slice_src)) * 0x9E3779B97F4A7C15ull) ^
+                      (uint64_t(call.count) * 0xBF58476D1CE4E5B9ull) ^ (strip ? 1ull : 0ull);
+  WholeIndexBoundsEntry &be = bounds_cache[(bh >> 52) & (kBoundsSlots - 1u)];
+  u32 lo = UINT32_MAX, hi = 0;
+  if (be.src == slice_src && be.count == call.count && be.strip == strip && be.ci_cpu == ci->copy.cpu &&
+      be.ci_hash == ci->hash) {
+    lo = be.lo;
+    hi = be.hi;
+  } else {
+    const u8 *host_ptr = static_cast<const u8 *>(ci->copy.cpu) + size_t(call.start_index) * elem_size;
+    const bool skip_marker = strip && banjo::renut_gpu::StripMarkersOn();
+    if (!is32) {
+      const auto *p = reinterpret_cast<const uint16_t *>(host_ptr);
+      u32 i = 0;
+      if (!skip_marker) {
+        uint16_t mn = 0xFFFF, mx = 0;
+#if defined(__aarch64__)
+        uint16x8_t vmn = vdupq_n_u16(0xFFFF), vmx = vdupq_n_u16(0);
+        for (; i + 8 <= call.count; i += 8) {
+          const uint16x8_t v = vld1q_u16(p + i);
+          vmn = vminq_u16(vmn, v);
+          vmx = vmaxq_u16(vmx, v);
+        }
+        mn = vminvq_u16(vmn);
+        mx = vmaxvq_u16(vmx);
+#endif
+        for (; i < call.count; ++i) {
+          const uint16_t v = p[i];
+          if (v < mn) mn = v;
+          if (v > mx) mx = v;
+        }
+        lo = mn;
+        hi = mx;
+      } else {
+        for (; i < call.count; ++i) {
+          const u32 v = p[i];
+          if (v == 0xFFFFu)
+            continue;
+          lo = std::min(lo, v);
+          hi = std::max(hi, v);
+        }
+      }
+    } else {
+      const auto *p = reinterpret_cast<const u32 *>(host_ptr);
+      for (u32 i = 0; i < call.count; ++i) {
+        const u32 v = p[i];
+        if (skip_marker && v == 0xFFFFFFFFu)
+          continue;
+        lo = std::min(lo, v);
+        hi = std::max(hi, v);
+      }
+    }
+    be = {slice_src, ci->copy.cpu, ci->hash, call.count, lo, hi, strip};
+  }
+  if (lo == UINT32_MAX || hi - lo >= kMaxDrawVertices)
+    return -1;
+  // Maxwell gl_VertexID does not include baseVertex: only use negative baseVertex when lo == 0 or VS ignores gl_VertexID.
+  if (lo != 0 && !allow_neg_base)
+    return 0;
+  g.first_vertex = u32(int64_t(call.base_vertex) + lo);
+  g.vertex_range = hi - lo + 1;
+  g.indexed = true;
+  g.whole_index = true;
+  g.first_index = call.start_index;
+  g.base_vertex = -int32_t(lo);
+  g.index_count = call.count;
+  g.index_view = plume::RenderIndexBufferView(
+      ci->copy.Ref(), ci->bytes, is32 ? plume::RenderFormat::R32_UINT : plume::RenderFormat::R16_UINT);
+  return 1;
 }
 
 uint64_t g_whole_draws = 0, g_range_draws = 0;  // the 10 s line's (WholeBuffersReport)
@@ -10218,7 +10334,7 @@ struct SpecKeep {
   u32 tex0[32] = {}, tex1[32] = {}, tex2[32] = {}, sampler[32] = {}, slots[32] = {};
   uint64_t dims_epoch = 0;  // ssasr-nx (2026-12-01): Video::TextureSlotDimsEpochLocked when made
 };
-constexpr u32 kSpecKeepSlots = 64;
+constexpr u32 kSpecKeepSlots = 512;
 SpecKeep g_spec_keep[kSpecKeepSlots];
 SpecKeep g_spec_keep_uncached;
 u32 g_spec_keep_gen = 1;
@@ -10236,7 +10352,7 @@ inline u32 SpecKeepSlot(const ShaderCacheEntry *vs_entry, const ShaderCacheEntry
   const uint64_t h = (uintptr_t(vs_entry) * 0x9E3779B97F4A7C15ull) ^
                      (uintptr_t(ps_entry) * 0xBF58476D1CE4E5B9ull) ^
                      (uint64_t(color_count) * 0x94D049BB133111EBull);
-  return u32(h >> 58);
+  return u32(h >> 55);
 }
 [[gnu::always_inline]] inline void SpecScalarsOf(const SharedConstants &sc, u32 out[kSpecScalars]) {
   out[0] = sc.tessellation[0];
@@ -12850,7 +12966,7 @@ static bool GuestBytesReadable(const u8 *p, size_t len) {
   static ReadableMemo memo[kReadableMemoSlots];
   const uint32_t lo = uint32_t(address), hi = uint32_t(address + len - 1);
   const bool memo_on = sasrt::gpu_round::On(sasrt::gpu_round::kRt2ReadableMemo);
-  const uint64_t generation = rex::memory::g_page_access_generation.load(std::memory_order_acquire);
+  const uint64_t generation = heap->page_access_generation();
   const uint32_t blk = lo >> 16;
   const bool single_blk = blk == (hi >> 16);
   const uint16_t pmask = single_blk
@@ -13144,11 +13260,56 @@ void SasrtKickCopiesFrame() {
   g_kick_fills_from_copies = g_kick_fill_bytes_from_copies = g_kick_fills = 0;
 }
 
-void FlushVertexFillsLocked() {
+struct AsyncStreamItem {
+  u32 host_stride, first_element, element_count;
+  const u8 *guest;
+  u32 stride, count, endian;
+  u8 *host;
+};
+struct AsyncCopyItem {
+  const u8 *src;
+  u8 *dst;
+  u32 size;
+  u32 readable;
+};
+struct AsyncVertexFillBatch {
+  std::vector<AsyncStreamItem> streams;
+  std::vector<HostVertexElement> elements;
+  std::vector<AsyncCopyItem> copies;
+  std::vector<std::shared_ptr<std::vector<u8>>> held_retired;
+};
+
+static void RunAsyncVertexFills(void *ctx) {
+  auto *batch = static_cast<AsyncVertexFillBatch *>(ctx);
+  for (const AsyncStreamItem &f : batch->streams) {
+    ConvertVertices(batch->elements.data() + f.first_element, f.element_count, f.host_stride,
+                    f.guest, f.stride, f.count, f.endian, f.host);
+  }
+  for (const AsyncCopyItem &c : batch->copies) {
+    if (c.readable)
+      std::memcpy(c.dst, c.src, c.readable);
+    if (c.readable < c.size) [[unlikely]]
+      std::memset(c.dst + c.readable, 0, c.size - c.readable);
+  }
+  delete batch;
+}
+
+void FlushVertexFillsLocked(bool allow_async) {
   ++g_flush_serial;  // banjo-nx: banjo_renut_exact_streams' intervals
   banjo::renut_gpu::CountKick();
   static uint32_t unreadable_logged = 0;  // dishonored-nx (2026-10-30; port 101)
   static const bool redeem = REXCVAR_GET(banjo_renut_stream_redeem);  // port 145 (tw2de_nx's), on by default
+  const bool can_async = allow_async && IsDeko3D() && Video::RingCleanerActive() && !KickCopiesOn() &&
+                         !banjo::renut_gpu::StoreCardsVerifyOn() && Video::QueuedFillBatches() < 8u &&
+                         (g_stream_fills.size() + g_copy_fills.size()) >= 4u;
+  std::unique_ptr<AsyncVertexFillBatch> async_batch;
+  uint64_t async_bytes = 0;
+  if (can_async) {
+    async_batch = std::make_unique<AsyncVertexFillBatch>();
+    async_batch->streams.reserve(g_stream_fills.size());
+    async_batch->elements.reserve(g_fill_elements.size());
+    async_batch->copies.reserve(g_copy_fills.size());
+  }
   for (const PendingStreamFill &f : g_stream_fills) {
     // sasrt-nx (2026-12-02, sasrt_renut_kick_stream_copies): the kick's copy of these bytes when there is one: the
     // conversion and the stream cache's tracking (its hash and its copy) read it, not the guest bytes, which may be the
@@ -13198,6 +13359,15 @@ void FlushVertexFillsLocked() {
     }
     if (::renut::gpu::host_batch::CensusOn())  // blur-nx (2026-11-18, the census's #12): the range fills at the kick
       ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kConvertRangeBytes, uint64_t(f.count) * f.host_stride);
+    if (async_batch && !f.cacheable && !(redeem && f.dynamic_entry && f.stride)) {
+      const u32 dst_first = u32(async_batch->elements.size());
+      async_batch->elements.insert(async_batch->elements.end(), g_fill_elements.data() + f.first_element,
+                                   g_fill_elements.data() + f.first_element + f.element_count);
+      async_batch->streams.push_back(
+          {f.host_stride, dst_first, f.element_count, f.guest, f.stride, f.count, f.endian, f.host});
+      async_bytes += uint64_t(f.count) * f.host_stride;
+      continue;
+    }
     ConvertVertices(g_fill_elements.data() + f.first_element, f.element_count, f.host_stride, f.guest, f.stride,
                     f.count, f.endian, f.host);
     if (f.cacheable)
@@ -13207,12 +13377,6 @@ void FlushVertexFillsLocked() {
   }
   g_stream_fills.clear();
   g_fill_elements.clear();
-  // sasrt-nx (2026-11-12, batch C/D, item D2; port 93): the ones only this list holds go to the pool (64 at most, up
-  // to 1 MB each)
-  for (auto &p : g_held_retired)
-    if (p && p.use_count() == 1 && g_held_pool.size() < 64 && p->capacity() <= (1u << 20))
-      g_held_pool.push_back(std::move(p));
-  g_held_retired.clear();  // sasrt-nx (2026-10-21, sasrt_renut_exports_held): no fill points into them now
   ++g_queued_generation;  // banjo-nx (2026-10-19): the table emptied
   for (const PendingCopy &c : g_copy_fills) {
     // sasrt-nx (2026-12-02, sasrt_renut_kick_stream_copies): the kick's copy when there is one.
@@ -13227,14 +13391,34 @@ void FlushVertexFillsLocked() {
     }
     // dishonored-nx (2026-10-30/31; port 101): the fetch data copies the same way: the readable part, the rest zeros.
     const size_t readable = GuestReadablePrefix(c.src, c.size);
+    g_fetch_fill_bytes += c.size;  // banjo-nx (2026-10-27): the 10 s line's
+    if (async_batch) {
+      async_batch->copies.push_back({c.src, c.dst, c.size, u32(readable)});
+      async_bytes += c.size;
+      continue;
+    }
     if (readable)
       std::memcpy(c.dst, c.src, readable);
     if (readable < c.size) [[unlikely]]
       std::memset(c.dst + readable, 0, c.size - readable);
-    g_fetch_fill_bytes += c.size;  // banjo-nx (2026-10-27): the 10 s line's
   }
   g_copy_fills.clear();
   ++g_fetch_copy_generation;
+  if (async_batch && (!async_batch->streams.empty() || !async_batch->copies.empty())) {
+    if (async_bytes >= 8192u && (async_batch->streams.size() + async_batch->copies.size()) >= 4u) {
+      if (!g_held_retired.empty())
+        async_batch->held_retired.swap(g_held_retired);
+      Video::StageVertexFillsLocked(&RunAsyncVertexFills, async_batch.release());
+      return;
+    }
+    RunAsyncVertexFills(async_batch.release());
+  }
+  // sasrt-nx (2026-11-12, batch C/D, item D2; port 93): the ones only this list holds go to the pool (64 at most, up
+  // to 1 MB each)
+  for (auto &p : g_held_retired)
+    if (p && p.use_count() == 1 && g_held_pool.size() < 64 && p->capacity() <= (1u << 20))
+      g_held_pool.push_back(std::move(p));
+  g_held_retired.clear();  // sasrt-nx (2026-10-21, sasrt_renut_exports_held): no fill points into them now
 }
 
 // sasrt-nx (2026-11-08, sasrt_gpu_exp_shadow_d32f): stencil used on a depth target made without a stencil plane.
@@ -14154,11 +14338,23 @@ struct alignas(64) HostPacket {
   float alpha_threshold = 0.0f;
   bool declaration_from_va = false, depth_only = false;
   // Then the rest.
+  u32 color_info[4] = {};
   u32 booleans[8] = {};
   u32 rs[20] = {};
   Targets targets;
   ViewportState viewport;
 };
+inline bool PacketTargetsCurrent(const HostPacket &pk) {
+  if (pk.surface_epoch != SurfaceEpochLocked())
+    return false;
+  const u32 n = std::min<u32>(pk.targets.color_count, 4u);
+  for (u32 i = 0; i < n; ++i) {
+    const u32 cur = pk.targets.colors[i] ? pk.targets.colors[i]->color_info_word : 0u;
+    if (pk.color_info[i] != cur)
+      return false;
+  }
+  return true;
+}
 constexpr u32 kHostPacketBits = 13;  // 8,192 packets, direct-mapped (a city frame draws ~4,800 states)
 HostPacket *g_host_packets = nullptr;
 inline bool HostPacketsOn() {
@@ -14787,8 +14983,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       ++(pk_slot->key == chain.packet_key ? g_packet_stale : g_packet_misses);
     }
   }
-  // The answers that read the targets hold while the surfaces are as they were.
-  const bool pk_targets = pk && pk->surface_epoch == SurfaceColorEpochLocked();
+  // The answers that read the targets hold while the surfaces and this packet's target color_info words are unchanged.
+  const bool pk_targets = pk && PacketTargetsCurrent(*pk);
 
   // The shaders and the declaration.
   ShaderRecord *vs = f.vs, *device_ps = f.ps;
@@ -14927,24 +15123,24 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // (PrepareGeometry; Draw*UP's own vertices and indices among them). Nothing is recorded for either.
   Geometry geometry;
   CachedStream *whole_copies[kMaxVertexStreams] = {};
+#if defined(PLUME_DEKO3D)
+  DrawSummaryOf(*vs);
+  int8_t &known_vid = vs->draw_summary.reads_vertex_id;
+  if (known_vid < 0)
+    known_vid = plume::Deko3DShaderReadsVertexId(host_vs) ? 1 : 0;
+  const bool reads_vertex_id = known_vid != 0;
+#else
+  const bool reads_vertex_id = true;
+#endif
   const bool whole = WholeGeometryLocked(device, call, *vs, shader_strides, declaration->layout,
                                          declaration->layout_hash, geometry, whole_copies);
-  if (!whole && !PrepareGeometry(device, call, geometry))
+  if (!whole && !PrepareGeometry(device, call, geometry, !reads_vertex_id))
     return FastMiss(kFastGeometry);
   // banjo-nx (2026-10-27, render thread night, A/B 30): a whole-buffer draw whose vertex shader never reads the vertex
   // index draws with its base vertex (the hardware adds it to each index) from copies bound at their start, rather than
   // from copies bound at the base and a vertex index offset in the shared constants: the same vertices, without a
   // vertex buffer bind and a shared constant line pushed at every draw (the bindings stay while the copies do).
 #if defined(PLUME_DEKO3D)
-  bool reads_vertex_id = true;
-  if (whole) {
-    // banjo-nx (2026-10-27): the answer kept in the record's summary (the b35 profile's hottest line of the fast path).
-    DrawSummaryOf(*vs);
-    int8_t &known = vs->draw_summary.reads_vertex_id;
-    if (known < 0)
-      known = plume::Deko3DShaderReadsVertexId(host_vs) ? 1 : 0;
-    reads_vertex_id = known != 0;
-  }
   const bool base_draw = whole && !reads_vertex_id && ab != 30;
 #else
   const bool base_draw = false;
@@ -15997,8 +16193,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     // its start and the copy's place given as the first index, so the draws of every copy in one chunk keep one binding
     // (each draw's index buffer is another, 99 % of the draws: an index buffer bind each). The same indices read.
     plume::RenderIndexBufferView index_view = geometry.index_view;
-    u32 first_index = whole ? geometry.first_index : 0;
-    if (whole && ab != 38) {
+    u32 first_index = (whole || geometry.whole_index) ? geometry.first_index : 0;
+    if ((whole || geometry.whole_index) && ab != 38) {
       // banjo-nx (2026-10-28, ARM audit): shifts (the size is 2 or 4; the division was a udiv at every such draw).
       const u32 index_shift = index_view.format == plume::RenderFormat::R32_UINT ? 2u : 1u;
       const uint64_t index_offset = index_view.buffer.offset;
@@ -16011,7 +16207,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     SetIndexBuffer(cmd, index_view);
     ::renut::gpu::census::Scope draw_scope(::renut::gpu::census::kHostDraw);  // blur-nx (2026-11-17)
     cmd->drawIndexedInstanced(geometry.index_count, geometry.instance_count, first_index,
-                              base_draw ? int32_t(geometry.whole_base) : 0, 0);
+                              whole ? (base_draw ? int32_t(geometry.whole_base) : 0) : geometry.base_vertex, 0);
   } else {
     ::renut::gpu::census::Scope draw_scope(::renut::gpu::census::kHostDraw);  // blur-nx (2026-11-17)
     cmd->drawInstanced(geometry.vertex_count, geometry.instance_count, base_draw ? geometry.whole_base : 0u, 0);
@@ -16037,7 +16233,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // and still current is left as it is: nothing written at a steady state's draws.
   if (pk_slot) {
     const bool current = pk_slot->key == chain.packet_key && pk_slot->epoch == g_packet_epoch &&
-                         pk_slot->surface_epoch == SurfaceColorEpochLocked() &&
+                         PacketTargetsCurrent(*pk_slot) &&
                          pk_slot->viewport_tiles == u32(g_tiles.size()) &&
                          pk_slot->viewport_predication == g_replay_predication;
     if (!current) {
@@ -16052,7 +16248,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       e.shader_strides = shader_strides;
       e.vs_entry = vs->entry;
       e.ps_entry = device_ps ? device_ps->entry : nullptr;
-      e.surface_epoch = SurfaceColorEpochLocked();
+      e.surface_epoch = SurfaceEpochLocked();
       e.rs_epoch = f.rs_epoch;
       e.viewport_tiles = u32(g_tiles.size());
       e.viewport_predication = g_replay_predication;
@@ -16061,6 +16257,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       e.alpha_threshold = sc.alpha_threshold;
       e.declaration_from_va = declaration_from_va;
       e.depth_only = depth_only;
+      for (u32 i = 0; i < 4u; ++i)
+        e.color_info[i] = (i < targets.color_count && targets.colors[i]) ? targets.colors[i]->color_info_word : 0u;
       std::memcpy(e.booleans, sc.booleans, sizeof(e.booleans));
       std::memcpy(e.rs, f.rs, sizeof(e.rs));
       e.targets = targets;
@@ -19312,8 +19510,20 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
       VerifyWholeGeometry(device, call, *vs, shader_strides, declaration->layout, geometry, whole_copies);
   } else {
     ++g_range_draws;
+    bool allow_neg_base = false;
+#if defined(PLUME_DEKO3D)
+    if (vs) {
+      DrawSummaryOf(*vs);
+      int8_t &known_vid = vs->draw_summary.reads_vertex_id;
+      if (known_vid < 0) {
+        if (plume::RenderShader *hvs = HostShaderOf(vs))
+          known_vid = plume::Deko3DShaderReadsVertexId(hvs) ? 1 : 0;
+      }
+      allow_neg_base = (known_vid == 0);
+    }
+#endif
     if (call.tessellation ? !PrepareTessellation(device, call, geometry, tessellation)
-                          : !PrepareGeometry(device, call, geometry)) {
+                          : !PrepareGeometry(device, call, geometry, allow_neg_base)) {
       ++g_dropped_draws[kDropGeometry];
       return false;
     }
@@ -20069,8 +20279,9 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
     SetIndexBuffer(cmd, geometry.index_view);
     // banjo-nx: instanced for a tessellation grid (banjo_gpu_tess_grid); 1 for every other indexed draw.
     // banjo-nx (2026-10-26, stage 2): a whole draw from the game's first index, with its base vertex.
-    cmd->drawIndexedInstanced(geometry.index_count, geometry.instance_count, geometry.whole ? geometry.first_index : 0,
-                              0, 0);
+    cmd->drawIndexedInstanced(geometry.index_count, geometry.instance_count,
+                              (geometry.whole || geometry.whole_index) ? geometry.first_index : 0,
+                              geometry.whole ? 0 : geometry.base_vertex, 0);
   } else {
     cmd->drawInstanced(geometry.vertex_count, geometry.instance_count, 0, 0);
   }
@@ -22168,25 +22379,38 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
         }
       }
       if (dest->depth_backup && dest->depth_backup->texture) {
+        const bool coalesced_tile =
+            h_strip && dest_y == 0 && src.y1 == 0 && src.x1 == dest_x &&
+            uint32_t(dest_x + src_w) <= dest->width;
         const bool same_full_snapshot =
-            !recreated && full_rect && surface->write_seq != 0 && dest->depth_backup_seq != 0 &&
+            !recreated && (full_rect || coalesced_tile) && surface->write_seq != 0 && dest->depth_backup_seq != 0 &&
             dest->depth_backup_valid_w == dest->width && dest->depth_backup_valid_h == dest->height &&
             dest->depth_backup_src_va == surface->guest_va && dest->depth_backup_src_gen == surface->generation &&
-            dest->depth_backup_src_write_seq == surface->write_seq && dest->depth_backup_src_x1 == src.x1 &&
-            dest->depth_backup_src_y1 == src.y1;
+            dest->depth_backup_src_write_seq == surface->write_seq &&
+            (coalesced_tile ? (dest->depth_backup_src_x1 == 0 && dest->depth_backup_src_y1 == 0)
+                            : (dest->depth_backup_src_x1 == src.x1 && dest->depth_backup_src_y1 == src.y1));
         if (!same_full_snapshot) {
+          const bool coalesce_h_strip =
+              !full_rect && h_strip && dest_x == 0 && dest_y == 0 && src.x1 == 0 && src.y1 == 0 &&
+              surface->width >= dest->width && surface->height >= dest->height &&
+              surface->scale == dest->scale &&
+              surface->scale.Size(dest->width) <= dest->alloc_width &&
+              surface->scale.Size(dest->height) <= dest->alloc_height;
           TransitionSurfaceLocked(surface, plume::RenderTextureLayout::COPY_SOURCE);
           TransitionTextureLocked(dest->depth_backup.get(), plume::RenderTextureLayout::COPY_DEST);
-          const plume::RenderBox box(int32_t(surface->scale.Size(uint32_t(src.x1))),
-                                     int32_t(surface->scale.Size(uint32_t(src.y1))),
-                                     int32_t(surface->scale.Size(uint32_t(src.x2))),
-                                     int32_t(surface->scale.Size(uint32_t(src.y2))));
+          const plume::RenderBox box = coalesce_h_strip
+                                           ? plume::RenderBox(0, 0, int32_t(surface->scale.Size(dest->width)),
+                                                              int32_t(surface->scale.Size(dest->height)))
+                                           : plume::RenderBox(int32_t(surface->scale.Size(uint32_t(src.x1))),
+                                                              int32_t(surface->scale.Size(uint32_t(src.y1))),
+                                                              int32_t(surface->scale.Size(uint32_t(src.x2))),
+                                                              int32_t(surface->scale.Size(uint32_t(src.y2))));
           cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(dest->depth_backup->texture.get()),
                                  plume::RenderTextureCopyLocation::Subresource(surface->texture.get()),
                                  dest->scale.Size(uint32_t(dest_x)), dest->scale.Size(uint32_t(dest_y)), 0, &box);
           // CopyDepthBackupLocked already transitions depth_backup to COPY_SOURCE before restoring.
           static uint64_t g_depth_backup_seq = 0;
-          if (full_rect) {
+          if (full_rect || coalesce_h_strip) {
             dest->depth_backup_valid_w = dest->width;
             dest->depth_backup_valid_h = dest->height;
             dest->depth_backup_seq = ++g_depth_backup_seq;

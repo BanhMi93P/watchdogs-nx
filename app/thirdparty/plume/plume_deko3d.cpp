@@ -251,6 +251,8 @@ namespace plume {
     void Deko3DSetImageSpareChunk(bool on) { g_imageSpare.store(on, std::memory_order_relaxed); }
     static std::atomic<bool> g_memoryLow{false};  // watchdogs-nx: suppress spare chunks while governor is low
     void Deko3DSetMemoryLow(bool low) { g_memoryLow.store(low, std::memory_order_relaxed); }
+    static std::atomic<uint64_t> g_imageHeapFreeBytes{0};
+    uint64_t Deko3DImageHeapFreeBytes() { return g_imageHeapFreeBytes.load(std::memory_order_relaxed); }
 
     void Deko3DSetRegionBestFit(bool on) {  // sasrt-nx (2026-11-09 night; port 58): plume_deko3d.h
         std::lock_guard<std::mutex> lock(g_regionMutex);
@@ -2001,6 +2003,17 @@ namespace plume {
         return room < (uint64_t(g_heapShortMb.load(std::memory_order_relaxed)) << 20);
     }
 
+    void Deko3DDevice::updateImageHeapFreeLocked() {
+        uint64_t total = 0;
+        for (const Chunk &c : chunks) {
+            if (!c.block || c.dedicated)
+                continue;
+            for (const auto &[off, len] : c.freeList)
+                total += len;
+        }
+        g_imageHeapFreeBytes.store(total, std::memory_order_relaxed);
+    }
+
     uint64_t Deko3DDevice::releaseEmptyChunksLocked(bool includeTargetCache) {
         uint64_t freed = includeTargetCache ? releaseTargetCacheLocked() : 0;  // sasrt-nx (2026-11-11, Deko3DSetTargetBlockCacheMb)
         for (Chunk &c : chunks) {
@@ -2009,9 +2022,11 @@ namespace plume {
                 freed += c.size;
                 c.block = nullptr;
                 c.size = 0;
+                c.smallOnly = false;
                 c.freeList.clear();
             }
         }
+        updateImageHeapFreeLocked();
         if (freed) {
             static std::atomic<uint64_t> logged{0};
             const uint64_t n = logged.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -2047,8 +2062,8 @@ namespace plume {
         if (!g_imageSpare.load(std::memory_order_relaxed) || g_memoryLow.load(std::memory_order_relaxed))
             return;
         for (const Chunk &c : chunks)
-            if (c.block && !c.dedicated && c.freeList.size() == 1 && c.freeList[0].first == 0 && c.freeList[0].second == c.size)
-                return;  // an empty shared chunk: the spare is there
+            if (c.block && !c.dedicated && !c.smallOnly && c.freeList.size() == 1 && c.freeList[0].first == 0 && c.freeList[0].second == c.size)
+                return;  // an empty large shared chunk: the spare is there
         std::lock_guard<std::mutex> lock(spareMutex);
         if (spareStop || spareWanted || spareMaking)
             return;
@@ -2084,6 +2099,9 @@ namespace plume {
                 while (p > 0 && !(allowed & (1ull << p)))
                     p--;
                 asked = p > 0 ? p : asked;
+                // Keep spare-chunk preallocation slightly above uam compile so compiles do not starve it.
+                if (asked > 0x35 && (allowed & (1ull << (asked - 2))))
+                    asked -= 2;
             }
             svcSetThreadPriority(CUR_THREAD_HANDLE, u32(asked));
         }
@@ -2130,8 +2148,10 @@ namespace plume {
                     c.block = block;
                     c.size = spareBytes;
                     c.dedicated = false;
+                    c.smallOnly = false;
                     c.freeList.clear();
                     c.freeList.push_back({0, spareBytes});
+                    updateImageHeapFreeLocked();
                     n = ci + 1;
                 }
                 logf("image heap: chunk %zu of %u MiB made ahead in %.1f ms (Deko3DSetImageSpareChunk)", n,
@@ -2190,15 +2210,16 @@ namespace plume {
             }
             // no block of its own: the shared chunks as before
         }
+        const bool wantSmall = (size < (512u << 10));
         for (int pass = 0; pass < 2; pass++) {
             if (g_imageBestFit.load(std::memory_order_relaxed)) {
                 // sasrt-nx (2026-11-09 night, Deko3DSetImageBestFit; port 58): the smallest free range that fits, in any
-                // shared chunk
+                // shared chunk of the matching size class
                 size_t bc = SIZE_MAX, bi = 0;
                 uint32_t blen = UINT32_MAX;
                 for (size_t ci = 0; ci < chunks.size(); ci++) {
                     const Chunk &c = chunks[ci];
-                    if (c.dedicated || !c.block)
+                    if (c.dedicated || !c.block || c.smallOnly != wantSmall)
                         continue;
                     for (size_t i = 0; i < c.freeList.size(); i++) {
                         const auto [off, len] = c.freeList[i];
@@ -2221,13 +2242,15 @@ namespace plume {
                     out.offset = at;
                     out.size = size;
                     out.chunk = int32_t(bc);
-                    wantSpareLocked();  // blur-nx (2026-11-18): the next chunk made ahead if none is empty now
+                    updateImageHeapFreeLocked();
+                    if (!wantSmall)
+                        wantSpareLocked();  // blur-nx (2026-11-18): the next chunk made ahead if none is empty now
                     return true;
                 }
             }
             for (size_t ci = 0; ci < chunks.size(); ci++) {
                 Chunk &c = chunks[ci];
-                if (c.dedicated)
+                if (c.dedicated || !c.block || c.smallOnly != wantSmall)
                     continue;  // sasrt-nx (2026-11-09; port 58): one target's
                 for (size_t i = 0; i < c.freeList.size(); i++) {
                     const auto [off, len] = c.freeList[i];
@@ -2243,32 +2266,48 @@ namespace plume {
                     out.offset = at;
                     out.size = size;
                     out.chunk = int32_t(ci);
-                    wantSpareLocked();  // blur-nx (2026-11-18): the next chunk made ahead if none is empty now
+                    updateImageHeapFreeLocked();
+                    if (!wantSmall)
+                        wantSpareLocked();  // blur-nx (2026-11-18): the next chunk made ahead if none is empty now
                     return true;
                 }
             }
             if (pass == 0) {
-                uint32_t chunkSize = std::max(ImageChunkBytes(), alignUp(size + alignment, DK_MEMBLOCK_ALIGNMENT));
-                Chunk c;
+                const uint32_t baseChunk = wantSmall ? std::min<uint32_t>(ImageChunkBytes(), 4u << 20) : ImageChunkBytes();
+                uint32_t chunkSize = std::max(baseChunk, alignUp(size + alignment, DK_MEMBLOCK_ALIGNMENT));
+                DkMemBlock block = nullptr;
                 const uint64_t made_at = armGetSystemTick();  // blur-nx (2026-11-18): how long this thread waited
                 t_inImageAlloc = true;  // banjo-nx (2026-10-28): makeBlock leaves the image heap to this thread
-                c.block = makeBlock(chunkSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "image heap chunk");
+                block = makeBlock(chunkSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "image heap chunk");
                 // banjo-nx (2026-10-28, the console's OOM): the empty chunks back, then the image's own size.
-                if (!c.block) {
+                if (!block) {
                     releaseEmptyChunksLocked();
                     const uint32_t own = alignUp(size + alignment, DK_MEMBLOCK_ALIGNMENT);
                     if (own < chunkSize) {
                         chunkSize = own;
-                        c.block = makeBlock(chunkSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "image (own block)");
+                        block = makeBlock(chunkSize, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "image (own block)");
                     }
                 }
                 t_inImageAlloc = false;
-                if (!c.block)
+                if (!block)
                     return false;
+                size_t ci = chunks.size();
+                for (size_t i = 0; i < chunks.size(); i++)
+                    if (!chunks[i].block && chunks[i].size == 0) {
+                        ci = i;
+                        break;
+                    }
+                if (ci == chunks.size())
+                    chunks.emplace_back();
+                Chunk &c = chunks[ci];
+                c.block = block;
                 c.size = chunkSize;
+                c.dedicated = false;
+                c.smallOnly = wantSmall;
+                c.freeList.clear();
                 c.freeList.push_back({0, chunkSize});
-                chunks.push_back(std::move(c));
-                logf("image heap: chunk %zu of %u MiB, made at once in %.1f ms (the heap's lock held)", chunks.size(),
+                updateImageHeapFreeLocked();
+                logf("image heap: chunk %zu of %u MiB, made at once in %.1f ms (the heap's lock held)", ci + 1,
                      chunkSize >> 20, double(armTicksToNs(armGetSystemTick() - made_at)) / 1e6);
             }
         }
@@ -2424,9 +2463,12 @@ namespace plume {
         const bool freed_images = kept != retired.size();
         retired.resize(kept);
         // banjo-nx (2026-10-28, the console's OOM): chunks emptied by those, back to the heap while its room is short.
-        if (freed_images && heapRoomShort()) {
+        if (freed_images) {
             std::lock_guard<std::mutex> heap(heapMutex);
-            releaseEmptyChunksLocked(false);
+            if (heapRoomShort())
+                releaseEmptyChunksLocked(false);
+            else
+                updateImageHeapFreeLocked();
         }
     }
 
@@ -2780,14 +2822,20 @@ namespace plume {
                     // draws use the generic one for meanwhile): with the rest, Showdown Town's terrain pipelines came
                     // 33-68 s late, the GPU at 51 ms a frame instead of 34 until then, and the prebuild's other
                     // (cached) pipelines queued behind them.
+                    // Only draw-waiting compiles, hurry mode, and async cache reads bypass compileRestUntilNs;
+                    // prebuild-only urgent compiles still jump ahead in queue order once rest elapses.
                     pick = std::find_if(compileQueue.begin(), compileQueue.end(), [hurry](const CompileJob *j) {
-                        return (j->async && j->cached) || (!j->async && (j->drawWaits || j->urgent || hurry));
+                        return (j->async && j->cached) || (!j->async && (j->drawWaits || hurry));
                     });
                     if (pick != compileQueue.end())
                         break;
                     const uint64_t now = armTicksToNs(armGetSystemTick());
                     if (compileRestUntilNs <= now) {
-                        pick = compileQueue.begin();
+                        pick = std::find_if(compileQueue.begin(), compileQueue.end(), [](const CompileJob *j) {
+                            return !j->async && j->urgent;
+                        });
+                        if (pick == compileQueue.end())
+                            pick = compileQueue.begin();
                         break;
                     }
                     compileWake.wait_for(lock, std::chrono::nanoseconds(compileRestUntilNs - now));

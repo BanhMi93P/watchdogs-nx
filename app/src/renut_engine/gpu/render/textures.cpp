@@ -97,6 +97,12 @@ REXCVAR_DEFINE_BOOL(watchdogs_renut_fmt8_alias, false, "WatchDogs/Renut",
                     "physical base page. false: as before. Read at start")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_INT32(watchdogs_texture_cache_cap_mb, 0, "WatchDogs/Renut",
+                     "Soft cap (MB) on deko3d image heap usage; when exceeded, evicts cold CPU-uploaded "
+                     "textures (never GPU-written resolve targets) unused for >= 180 frames and releases "
+                     "empty shared image chunks back to the GPU region. 0 = off")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace renut::gpu {
 
 bool WatchdogsFmt8AliasOn() {
@@ -2500,6 +2506,28 @@ void AdvanceTextureFrameLocked() {
   ApplyUnlocksLocked();
   if (g_frame % kEvictCheckFrames == 0)
     EvictIdleTexturesLocked();
+#if defined(PLUME_DEKO3D)
+  static const int32_t cap_mb = REXCVAR_GET(watchdogs_texture_cache_cap_mb);
+  if (cap_mb > 0 && IsDeko3D() && g_frame % kColdCheckFrames == 0) {
+    const uint64_t cap_bytes = uint64_t(cap_mb) << 20;
+    if (plume::GetDeko3DStats().imageBytes > cap_bytes) {
+      DropParkedTexturesLocked();
+      std::vector<u32> stale;
+      for (const auto &[va, t] : g_textures) {
+        if (!t || t->gpu_written)
+          continue;
+        if (g_frame - t->used_frame >= 180u)
+          stale.push_back(va);
+      }
+      for (u32 va : stale)
+        ReleaseHostTextureLocked(va);
+      if (!stale.empty()) {
+        plume::Deko3DReleaseEmptyImageChunks(false);
+        plume::Deko3DRegionGiveBack();
+      }
+    }
+  }
+#endif
   // banjo-nx: banjo_renut_memory_policy. Every kColdCheckFrames frames, and under pressure every second.
   if (const uint64_t reserve = banjo::renut_gpu::TextureReserveBytes(); reserve) {
     static std::chrono::steady_clock::time_point last;
@@ -2549,6 +2577,7 @@ void QueuePhysicalMemoryFree(u32 physical, u32 size) {
 void DrainPhysicalMemoryFreesLocked() {
   if (!g_has_pending_phys_free.load(std::memory_order_acquire))
     return;
+  Video::WaitPendingVertexFills();
   std::vector<std::pair<u32, u32>> batch;
   {
     std::lock_guard<std::mutex> lock(g_pending_phys_free_mutex);
@@ -3082,6 +3111,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   t.used_frame = g_frame;
 
   if (depth_source && !t.gpu_written) {
+    depth_source->used_frame = g_frame;
     // banjo-nx (banjo_gpu_depth_words_view, package 28): the resolve's words themselves, not a copy.
     if (const uint32_t words_slot = WordsViewSlot(t, *depth_source, swizzle); words_slot != UINT32_MAX) {
       t.copied_resolve = 0;  // its own texture has not got them: copied in full if the view is not used later
@@ -3111,8 +3141,10 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
     CopyDepthWords(t, *depth_source);
   } else if (stacked_source && !t.gpu_written) {
+    stacked_source->used_frame = g_frame;
     CopyStackedResolve(t, *stacked_source);  // asura-nx
   } else if (tiled_source) {
+    tiled_source->used_frame = g_frame;
     CopyTiled8_32AliasLocked(t, *tiled_source);  // watchdogs-nx
     if (fx)
       fx->tiled_alias = true;

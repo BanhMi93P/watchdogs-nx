@@ -1020,57 +1020,117 @@ uint32_t PieceDraws(const VideoState &s) {
   return std::max(kPieceMinDraws, s.last_frame_draws / kPiecesAFrame);
 }
 
+struct AsyncFillJob {
+  void (*run)(void *) = nullptr;
+  void *ctx = nullptr;
+  uint64_t fill_ticket = 0;
+};
+
+std::atomic<uint64_t> g_vfill_ticket{0};
+AsyncFillJob g_staged_vfill{};
+
+AsyncFillJob TakeStagedFill() {
+  AsyncFillJob job = g_staged_vfill;
+  g_staged_vfill = {};
+  return job;
+}
+
 class RingCleaner {
 public:
-  // The ranges, cleaned in order; the ticket that Wait takes for them.
-  uint64_t Enqueue(std::vector<UploadRing::Range> &&ranges) {
-    if (ranges.empty())
-      return 0;
+  // The ranges (and optional fused async vertex fill batch), run/cleaned in order; returns the ticket that Wait takes.
+  uint64_t Enqueue(std::vector<UploadRing::Range> &&ranges, AsyncFillJob fill = {}) {
     std::lock_guard lock(mutex_);
+    if (!fill.run && ranges.empty())
+      return last_ticket_;
     Start();
-    for (const UploadRing::Range &r : ranges)
-      queue_.push_back({r, ++last_ticket_});
+    if (fill.run) {
+      Job job;
+      job.fill = fill;
+      job.fill_ranges = std::move(ranges);
+      job.ticket = ++last_ticket_;
+      queued_fill_batches_.fetch_add(1, std::memory_order_relaxed);
+      queue_.push_back(std::move(job));
+    } else {
+      for (const UploadRing::Range &r : ranges) {
+        Job job;
+        job.range = r;
+        job.ticket = ++last_ticket_;
+        queue_.push_back(std::move(job));
+      }
+    }
     const uint64_t ticket = last_ticket_;
     cv_.notify_one();
     return ticket;
   }
 
-  // Every range up to 'ticket' (all of them for UINT64_MAX) is clean: those not started are cleaned here, and one the
-  // thread is cleaning is waited for. (Tickets are in order: a range up to 'ticket' is queued, being cleaned, or done.)
+  uint32_t QueuedFillBatches() const {
+    return queued_fill_batches_.load(std::memory_order_relaxed);
+  }
+
+  // Every fill and range up to 'ticket' (all of them for UINT64_MAX) is done and clean.
   void Wait(uint64_t ticket) {
     std::unique_lock lock(mutex_);
     if (ticket == UINT64_MAX)
       ticket = last_ticket_;
+    if (ticket == 0)
+      return;
     for (;;) {
-      while (!queue_.empty() && queue_.front().ticket <= ticket) {
-        const Job job = queue_.front();
+      if (fill_running_ && HasActiveUpToLocked(ticket)) {
+        render_thread::WaitScope wait;
+        done_cv_.wait(lock, [&] { return !fill_running_ || !HasActiveUpToLocked(ticket); });
+        continue;
+      }
+      if (!queue_.empty() && queue_.front().ticket <= ticket) {
+        if (queue_.front().fill.run && fill_running_) {
+          render_thread::WaitScope wait;
+          done_cv_.wait(lock, [&] { return !fill_running_; });
+          continue;
+        }
+        Job job = std::move(queue_.front());
         queue_.pop_front();
+        const bool is_fill = job.fill.run != nullptr;
+        AddActiveLocked(job.ticket);
+        if (is_fill)
+          fill_running_ = true;
         lock.unlock();
-        Clean(job.range);
+        if (is_fill) {
+          ExecuteFillJob(job);
+        } else {
+          Clean(job.range);
+        }
         banjo::renut_gpu::CountKickSubmit(2);
         lock.lock();
+        RemoveActiveLocked(job.ticket);
+        if (is_fill) {
+          fill_running_ = false;
+          cv_.notify_one();
+        }
+        done_cv_.notify_all();
+        continue;
       }
-      if (working_ == 0 || working_ > ticket)
+      if (!HasActiveUpToLocked(ticket))
         return;
-      // sasrt-nx (2026-11-11, port 80, sasrt_ring_cleaner_take_over): the range in progress cleaned here too; every range
-      // up to 'ticket' is then clean (the queue's were taken above; a later job of the thread has a later ticket).
+      // sasrt-nx (2026-11-11, port 80, sasrt_ring_cleaner_take_over): only take over a plain range clean, never a fill.
       static const bool take_over = REXCVAR_GET(sasrt_ring_cleaner_take_over);
-      if (take_over) {
-        const UploadRing::Range r = working_range_;
+      if (take_over && !fill_running_ && active_tickets_.size() == 1 && worker_ticket_ != 0 &&
+          worker_ticket_ <= ticket && !worker_has_fill_) {
+        const UploadRing::Range r = worker_range_;
         lock.unlock();
         Clean(r);
         banjo::renut_gpu::CountKickSubmit(2);
         return;
       }
       render_thread::WaitScope wait;
-      done_cv_.wait(lock, [&] { return working_ == 0 || working_ > ticket; });
+      done_cv_.wait(lock, [&] { return !HasActiveUpToLocked(ticket); });
     }
   }
 
 private:
   struct Job {
-    UploadRing::Range range;
-    uint64_t ticket;
+    UploadRing::Range range{};
+    AsyncFillJob fill{};
+    std::vector<UploadRing::Range> fill_ranges;
+    uint64_t ticket = 0;
   };
 
   static void Clean(const UploadRing::Range &r) {
@@ -1078,20 +1138,48 @@ private:
     r.buffer->unmap(0, &range);  // plume: cleans the range of a persistently mapped buffer
   }
 
+  void ExecuteFillJob(const Job &job) {
+    job.fill.run(job.fill.ctx);
+    render_thread::OnVertexFillsDone(job.fill.fill_ticket);
+    queued_fill_batches_.fetch_sub(1, std::memory_order_relaxed);
+    for (const UploadRing::Range &r : job.fill_ranges)
+      Clean(r);
+  }
+
+  bool HasActiveUpToLocked(uint64_t ticket) const {
+    for (uint64_t t : active_tickets_) {
+      if (t <= ticket)
+        return true;
+    }
+    return false;
+  }
+
+  void AddActiveLocked(uint64_t ticket) {
+    active_tickets_.push_back(ticket);
+  }
+
+  void RemoveActiveLocked(uint64_t ticket) {
+    for (size_t i = 0; i < active_tickets_.size(); ++i) {
+      if (active_tickets_[i] == ticket) {
+        active_tickets_[i] = active_tickets_.back();
+        active_tickets_.pop_back();
+        return;
+      }
+    }
+  }
+
   void Start() {
     if (started_)
       return;
     started_ = true;
     banjo::renut_gpu::StartLongLivedThread(
-        [] { Instance().Run(); }, 64 * 1024);
+        [] { Instance().Run(); }, 128 * 1024);
   }
 
   void Run() {
     banjo::renut_gpu::OnBackgroundThreadStart("ring cleaner");
     // blur-nx (2026-11-18, the Renut host batch's #11, blur_renut_ring_cleaner_priority / A/B 233): above the game
-    // threads on the background core, so that the ranges are clean before a submit needs them (the race: the render
-    // thread cleaned 835 of 1,946 ranges a 10 s itself, the cleaner behind the game threads there). Set again when the
-    // A/B half changes it.
+    // threads on the background core, so that the ranges are clean before a submit needs them.
     int priority = ::renut::gpu::host_batch::BackgroundPriority();
     const auto follow = [&priority] {
       const int want = ::renut::gpu::host_batch::On(::renut::gpu::host_batch::kCleanerPriority)
@@ -1105,17 +1193,34 @@ private:
     follow();
     std::unique_lock lock(mutex_);
     for (;;) {
-      cv_.wait(lock, [this] { return !queue_.empty(); });
+      cv_.wait(lock, [this] { return !queue_.empty() && (!queue_.front().fill.run || !fill_running_); });
       follow();
-      const Job job = queue_.front();
+      Job job = std::move(queue_.front());
       queue_.pop_front();
-      working_ = job.ticket;
-      working_range_ = job.range;  // port 80: a waiting submit may clean it too (sasrt_ring_cleaner_take_over)
+      const bool is_fill = job.fill.run != nullptr;
+      AddActiveLocked(job.ticket);
+      worker_ticket_ = job.ticket;
+      worker_has_fill_ = is_fill;
+      if (is_fill) {
+        fill_running_ = true;
+      } else {
+        worker_range_ = job.range;  // port 80: a waiting submit may clean it too (sasrt_ring_cleaner_take_over)
+      }
       lock.unlock();
-      Clean(job.range);
+      if (is_fill) {
+        ExecuteFillJob(job);
+      } else {
+        Clean(job.range);
+      }
       banjo::renut_gpu::CountKickSubmit(1);
       lock.lock();
-      working_ = 0;
+      RemoveActiveLocked(job.ticket);
+      worker_ticket_ = 0;
+      worker_has_fill_ = false;
+      if (is_fill) {
+        fill_running_ = false;
+        cv_.notify_one();
+      }
       done_cv_.notify_all();
     }
   }
@@ -1130,8 +1235,13 @@ private:
   std::mutex mutex_;
   std::condition_variable cv_, done_cv_;
   std::deque<Job> queue_;
-  uint64_t last_ticket_ = 0, working_ = 0;  // working_: the ticket of the range being cleaned, 0 for none
-  UploadRing::Range working_range_{};        // port 80: the range being cleaned (valid while working_ != 0)
+  std::vector<uint64_t> active_tickets_;
+  std::atomic<uint32_t> queued_fill_batches_{0};
+  uint64_t last_ticket_ = 0;
+  uint64_t worker_ticket_ = 0;
+  UploadRing::Range worker_range_{};
+  bool worker_has_fill_ = false;
+  bool fill_running_ = false;
   bool started_ = false;
 };
 
@@ -1183,13 +1293,21 @@ REXCVAR_DEFINE_BOOL(deadpool_publish_all_direct, true, "Banjo/Enhancements",
 // Every range written so far is clean (handed to the cleaner and waited for, the rest by Publish).
 void PublishAll(VideoState &s, uint32_t slot) {
   static const bool direct = REXCVAR_GET(deadpool_publish_all_direct);
+  const AsyncFillJob staged = TakeStagedFill();
   if (UseRingCleaner() && direct) {
     RingCleaner::Instance().Wait(UINT64_MAX);  // deadpool-nx: the handed-off ones; Publish cleans the rest here
+    if (staged.run) {
+      staged.run(staged.ctx);
+      render_thread::OnVertexFillsDone(staged.fill_ticket);
+    }
   } else if (UseRingCleaner()) {
     std::vector<UploadRing::Range> ranges;
     s.uploads[slot].HandOff(ranges);
-    RingCleaner::Instance().Enqueue(std::move(ranges));
+    RingCleaner::Instance().Enqueue(std::move(ranges), staged);
     RingCleaner::Instance().Wait(UINT64_MAX);
+  } else if (staged.run) {
+    staged.run(staged.ctx);
+    render_thread::OnVertexFillsDone(staged.fill_ticket);
   }
   s.uploads[slot].Publish();
 }
@@ -1458,7 +1576,7 @@ void SubmitAndAdvance(VideoState &s, plume::RenderCommandSemaphore *wait,
     args.wait = wait;
     args.signal = signal;
     args.fence = s.fences[cur].get();
-    args.ticket = RingCleaner::Instance().Enqueue(std::move(ranges));
+    args.ticket = RingCleaner::Instance().Enqueue(std::move(ranges), TakeStagedFill());
     s.pending_list = nullptr;
     g_stage_submit[cur] = banjo::renut_gpu::record::StageCall(&StageSubmitCall, &args, sizeof(args));
     banjo::renut_gpu::record::Hand();
@@ -1719,8 +1837,16 @@ std::string Video::LatencyTrimReport() {
 
 void Video::KickLocked() {
   auto &s = State();
-  if (!s.list_open || !IsDeko3D())
+  const detail::AsyncFillJob staged = detail::TakeStagedFill();
+  if (!s.list_open || !IsDeko3D()) {
+    if (staged.run) {
+      if (detail::UseRingCleaner())
+        detail::RingCleaner::Instance().Wait(UINT64_MAX);
+      staged.run(staged.ctx);
+      render_thread::OnVertexFillsDone(staged.fill_ticket);
+    }
     return;
+  }
   const uint32_t cur = s.frame;
 #if defined(PLUME_DEKO3D)
   // banjo-nx (2026-10-20): the frame before done? Seen at every kick (package 36i noted it only where a list went out
@@ -1732,7 +1858,10 @@ void Video::KickLocked() {
   if (detail::UseRingCleaner()) {
     std::vector<UploadRing::Range> ranges;
     s.uploads[cur].HandOff(ranges);
-    ticket = detail::RingCleaner::Instance().Enqueue(std::move(ranges));
+    ticket = detail::RingCleaner::Instance().Enqueue(std::move(ranges), staged);
+  } else if (staged.run) {
+    staged.run(staged.ctx);
+    render_thread::OnVertexFillsDone(staged.fill_ticket);
   }
   // The list ended at the last kick: its memory is clean (its ranges were handed off then).
   if (s.pending_list) {
@@ -1828,6 +1957,39 @@ void Video::KickLocked() {
 
 plume::RenderCommandList *Video::CommandListLocked() {
   return State().command_list;
+}
+
+bool Video::RingCleanerActive() {
+  return detail::UseRingCleaner();
+}
+
+uint32_t Video::QueuedFillBatches() {
+  return detail::RingCleaner::Instance().QueuedFillBatches();
+}
+
+uint64_t Video::StageVertexFillsLocked(void (*run)(void *), void *ctx) {
+  if (!run)
+    return 0;
+  if (detail::g_staged_vfill.run) {
+    // Defensive: flush any prior unstaged job first in order.
+    const detail::AsyncFillJob prev = detail::TakeStagedFill();
+    if (detail::UseRingCleaner())
+      detail::RingCleaner::Instance().Wait(UINT64_MAX);
+    prev.run(prev.ctx);
+    render_thread::OnVertexFillsDone(prev.fill_ticket);
+  }
+  const uint64_t ticket = detail::g_vfill_ticket.fetch_add(1, std::memory_order_acq_rel) + 1;
+  detail::g_staged_vfill = {run, ctx, ticket};
+  return ticket;
+}
+
+uint64_t Video::PendingVertexFillTicket() {
+  return detail::g_vfill_ticket.load(std::memory_order_acquire);
+}
+
+void Video::WaitPendingVertexFills() {
+  if (detail::UseRingCleaner())
+    detail::RingCleaner::Instance().Wait(UINT64_MAX);
 }
 
 UploadRing &Video::UploadsLocked() {

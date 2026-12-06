@@ -414,7 +414,7 @@ GpuMemoryUsage QueryGpuMemory(plume::RenderDevice *device) {
     {
       const char *top = static_cast<const char *>(sbrk(0));
       const uint64_t room = (top && fake_heap_end > top) ? uint64_t(fake_heap_end - top) : 0;
-      usage.local_budget = usage.local_used + room;
+      usage.local_budget = usage.local_used + room + plume::Deko3DImageHeapFreeBytes();
     }
 #endif
     usage.valid = true;

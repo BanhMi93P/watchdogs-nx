@@ -847,6 +847,7 @@ namespace plume {
             // sasrt-nx (2026-11-09, Deko3DSetDedicatedTargets; port 58): one render or depth target's own, given back to
             // the GPU region as soon as that target is freed; never shared.
             bool dedicated = false;
+            bool smallOnly = false;
         };
         std::mutex heapMutex;
         std::vector<Chunk> chunks;
@@ -867,6 +868,7 @@ namespace plume {
         bool spareWanted = false, spareMaking = false, spareStop = false, spareStarted = false, spareRunning = false;
         void wantSpareLocked();
         void spareWorker();
+        void updateImageHeapFreeLocked();
         void cacheTargetBlockLocked(DkMemBlock block, uint32_t size);
         DkMemBlock takeCachedTargetBlockLocked(uint32_t size, uint32_t &blockSize);
         uint64_t releaseTargetCacheLocked();
@@ -1324,6 +1326,7 @@ namespace plume {
     // room is short; the governor's Deko3DReleaseEmptyImageChunks gives the spare back too. On by default.
     void Deko3DSetImageSpareChunk(bool on);
     void Deko3DSetMemoryLow(bool low);
+    uint64_t Deko3DImageHeapFreeBytes();
     // sasrt-nx (2026-11-09; port 58): render and depth targets of 1 MB and more in a chunk of their own (on by default),
     // so a target the renderer retires (a resolution change's set, an idle scale's) gives its memory back to the GPU
     // region at once, for buffers too, instead of a hole in a shared image chunk that only images can use; and the

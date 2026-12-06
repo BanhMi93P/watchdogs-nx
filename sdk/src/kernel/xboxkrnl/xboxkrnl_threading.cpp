@@ -562,19 +562,16 @@ u32 NtCreateEvent_entry(mapped_u32 handle_ptr, ppc_ptr_t<X_OBJECT_ATTRIBUTES> ob
 }
 
 uint32_t xeNtSetEvent(uint32_t handle, rex::be<uint32_t>* previous_state_ptr) {
-  X_STATUS result = X_STATUS_SUCCESS;
-
-  auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(handle);
-  if (ev) {
-    int32_t was_signalled = ev->Set(0, false);
-    if (previous_state_ptr) {
-      *previous_state_ptr = static_cast<uint32_t>(was_signalled);
-    }
-  } else {
-    result = X_STATUS_INVALID_HANDLE;
+  int32_t was_signalled = 0;
+  if (!REX_KERNEL_OBJECTS()->WithObject<XEvent>(handle, [&](XEvent* ev) {
+        was_signalled = ev->Set(0, false);
+      })) {
+    return X_STATUS_INVALID_HANDLE;
   }
-
-  return result;
+  if (previous_state_ptr) {
+    *previous_state_ptr = static_cast<uint32_t>(was_signalled);
+  }
+  return X_STATUS_SUCCESS;
 }
 
 u32 NtSetEvent_entry(u32 handle, mapped_u32 previous_state_ptr) {
@@ -582,32 +579,23 @@ u32 NtSetEvent_entry(u32 handle, mapped_u32 previous_state_ptr) {
 }
 
 u32 NtPulseEvent_entry(u32 handle, mapped_u32 previous_state_ptr) {
-  X_STATUS result = X_STATUS_SUCCESS;
-
-  auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(handle);
-  if (ev) {
-    int32_t was_signalled = ev->Pulse(0, false);
-    if (previous_state_ptr) {
-      *previous_state_ptr = static_cast<uint32_t>(was_signalled);
-    }
-  } else {
-    result = X_STATUS_INVALID_HANDLE;
+  int32_t was_signalled = 0;
+  if (!REX_KERNEL_OBJECTS()->WithObject<XEvent>(handle, [&](XEvent* ev) {
+        was_signalled = ev->Pulse(0, false);
+      })) {
+    return X_STATUS_INVALID_HANDLE;
   }
-
-  return result;
+  if (previous_state_ptr) {
+    *previous_state_ptr = static_cast<uint32_t>(was_signalled);
+  }
+  return X_STATUS_SUCCESS;
 }
 
 uint32_t xeNtClearEvent(uint32_t handle) {
-  X_STATUS result = X_STATUS_SUCCESS;
-
-  auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(handle);
-  if (ev) {
-    ev->Reset();
-  } else {
-    result = X_STATUS_INVALID_HANDLE;
+  if (!REX_KERNEL_OBJECTS()->WithObject<XEvent>(handle, [](XEvent* ev) { ev->Reset(); })) {
+    return X_STATUS_INVALID_HANDLE;
   }
-
-  return result;
+  return X_STATUS_SUCCESS;
 }
 
 u32 NtClearEvent_entry(u32 handle) {
@@ -692,13 +680,11 @@ u32 NtReleaseSemaphore_entry(u32 sem_handle, u32 release_count, mapped_u32 previ
   X_STATUS result = X_STATUS_SUCCESS;
   int32_t previous_count = 0;
 
-  auto sem = REX_KERNEL_OBJECTS()->LookupObject<XSemaphore>(sem_handle);
-  if (sem) {
-    bool success = sem->ReleaseSemaphore(static_cast<int32_t>(release_count), &previous_count);
-    if (!success) {
-      result = X_STATUS_SEMAPHORE_LIMIT_EXCEEDED;
-    }
-  } else {
+  if (!REX_KERNEL_OBJECTS()->WithObject<XSemaphore>(sem_handle, [&](XSemaphore* sem) {
+        if (!sem->ReleaseSemaphore(static_cast<int32_t>(release_count), &previous_count)) {
+          result = X_STATUS_SEMAPHORE_LIMIT_EXCEEDED;
+        }
+      })) {
     result = X_STATUS_INVALID_HANDLE;
   }
   if (previous_count_ptr) {

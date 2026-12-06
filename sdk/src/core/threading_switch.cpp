@@ -999,7 +999,7 @@ int RexSwitchApplyNamedPriority(unsigned handle, const char* name) {
       if (pref < 0 || ((mask & (1u << pref)) == 0u)) {
         pref = __builtin_ctz(mask);
       }
-      if (R_SUCCEEDED(svcSetThreadCoreMask(handle, pref, mask)))
+      if (R_SUCCEEDED(__real_svcSetThreadCoreMask(handle, pref, mask)))
         g_named_applied.fetch_add(1, std::memory_order_relaxed);
     }
   }

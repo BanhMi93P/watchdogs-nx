@@ -331,11 +331,13 @@ uint64_t g_frames_done = 0;
 uint64_t g_fences_done = 0;  // fence completions written, plus callbacks reached
 uint64_t g_callbacks_reached = 0;
 uint64_t g_callbacks_run = 0;
-// Fence completions waiting for their callbacks, in order.
+uint64_t g_vfill_done = 0;
+// Fence completions waiting for their callbacks and async vertex fills, in order.
 struct PendingFence {
   u32 completion_va;
   u32 fence;
   uint64_t after_callback;
+  uint64_t after_vfill;
 };
 std::vector<PendingFence> g_pending_fences;
 
@@ -1312,14 +1314,15 @@ void QueuePrefetched(const void *prefetch0, const void *prefetch1, std::function
 void QueueFenceCompletion(u32 completion_va, u32 fence, uint64_t after_callback) {
   QueueUnlocked([completion_va, fence, after_callback] {
     ::renut::gpu::SettleExportsForFence();  // port 170 (banjo_fence_waits_exports; nothing when off)
+    const uint64_t after_vfill = ::renut::gpu::Video::PendingVertexFillTicket();
     bool wake;
     {
       std::lock_guard lock(g_mutex);
       // Fences complete in order: behind one still waiting, this one waits too.
-      if (g_pending_fences.empty() && after_callback <= g_callbacks_run)
+      if (g_pending_fences.empty() && after_callback <= g_callbacks_run && after_vfill <= g_vfill_done)
         WriteFence(completion_va, fence);
       else
-        g_pending_fences.push_back({completion_va, fence, after_callback});
+        g_pending_fences.push_back({completion_va, fence, after_callback, after_vfill});
       wake = g_done_waiters > 0 || DoneNotifyAll();  // banjo-nx (from sa2-nx)
     }
     if (wake)
@@ -1354,12 +1357,33 @@ void CallbacksRun(uint64_t seq) {
     size_t written = 0;
     for (; written < g_pending_fences.size(); ++written) {
       const PendingFence &p = g_pending_fences[written];
-      if (p.after_callback > g_callbacks_run)
+      if (p.after_callback > g_callbacks_run || p.after_vfill > g_vfill_done)
         break;
       WriteFence(p.completion_va, p.fence);
     }
     g_pending_fences.erase(g_pending_fences.begin(), g_pending_fences.begin() + written);
     wake = g_done_waiters > 0 || DoneNotifyAll();  // banjo-nx (from sa2-nx)
+  }
+  if (wake)
+    g_done_cv.notify_all();
+}
+
+void OnVertexFillsDone(uint64_t ticket) {
+  if (!ticket)
+    return;
+  bool wake;
+  {
+    std::lock_guard lock(g_mutex);
+    g_vfill_done = std::max(g_vfill_done, ticket);
+    size_t written = 0;
+    for (; written < g_pending_fences.size(); ++written) {
+      const PendingFence &p = g_pending_fences[written];
+      if (p.after_callback > g_callbacks_run || p.after_vfill > g_vfill_done)
+        break;
+      WriteFence(p.completion_va, p.fence);
+    }
+    g_pending_fences.erase(g_pending_fences.begin(), g_pending_fences.begin() + written);
+    wake = g_done_waiters > 0 || DoneNotifyAll();
   }
   if (wake)
     g_done_cv.notify_all();
@@ -1519,6 +1543,8 @@ void Drain() {
   ++g_done_waiters;  // banjo-nx (from sa2-nx) (banjo_renut_done_notify_waiters)
   g_done_cv.wait(lock, [target] { return !g_running || g_items_done >= target; });
   --g_done_waiters;
+  lock.unlock();
+  ::renut::gpu::Video::WaitPendingVertexFills();
 }
 
 WaitScope::WaitScope() : start_(Clock::now()), counted_(t_render_thread) {}
