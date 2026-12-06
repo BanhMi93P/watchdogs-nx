@@ -166,8 +166,14 @@ namespace plume {
         return heapFree;
     }
     uint64_t Deko3DHeapRoomBytes() {  // plume_deko3d.h
+        // Include newlib's O(1) top free chunk (keepcost) alongside untouched sbrk room so freed top-of-heap
+        // memory is immediately visible to the CPU memory governor without calling mallinfo().
+        __malloc_lock(_REENT);
+        const size_t *top = static_cast<const size_t *>(__malloc_av_[2]);
+        const size_t keepcost = top ? (top[1] & ~size_t(3)) : 0;
+        __malloc_unlock(_REENT);
         char *brk = static_cast<char *>(sbrk(0));
-        return fake_heap_end > brk ? uint64_t(fake_heap_end - brk) : 0;
+        return uint64_t(keepcost) + (fake_heap_end > brk ? uint64_t(fake_heap_end - brk) : 0);
     }
     static std::atomic<bool> g_memoryEmergency{false};  // Deko3DTakeMemoryEmergency
     bool Deko3DTakeMemoryEmergency() { return g_memoryEmergency.exchange(false, std::memory_order_relaxed); }
@@ -3409,8 +3415,8 @@ namespace plume {
     // vertex shader's outputs (905: all written) and the pixel shader's zero inputs (906: read, zero), early depth (909:
     // after the shader). The configuration's (907, 908, 910-913) stay: skin-once (913) writes rows other draws read.
     static bool isConfigSpec(uint32_t id) {
-        return id == 907 || id == 908 || (id >= 910 && id <= 914) || id == 925 || id == 927 ||
-               id == 928 || id == 930 || id == 975 || id == 976;
+        return id == 907 || id == 908 || (id >= 910 && id <= 914) || id == 924 || id == 925 || id == 927 ||
+               id == 928 || id == 930 || id == 975 || id == 976 || id == 990;
     }
 
     static bool genericDrops(uint32_t id) {

@@ -1702,3 +1702,589 @@ template <class S>
   return Run(ctx, base, ctx.r3.u32, s);
 }
 }  // namespace n_83945010
+
+// ============================================================================
+// Wave 33: 100% bit-exact pure-code AArch64/NEON hand-natives
+// ============================================================================
+
+// Wave 33: XMemCpy (sub_838E3810; 43+ callers incl. audio n_8392A218/n_8392B900 & streaming).
+namespace n_838E3810 {
+template <class S>
+[[gnu::always_inline]] inline bool Run(uint8_t* base, uint32_t dst, uint32_t src, uint32_t len, S& s) {
+  if (!On(kMemcpy)) [[unlikely]] return false;
+  if (len == 0u) {
+    s.Hand(kMemcpy, 0u);
+    return true;
+  }
+  if (!detail::Straight(dst, len) || !detail::Straight(src, len) || wd_detail::Overlap(dst, len, src, len)) [[unlikely]]
+    return false;
+  s.Hand(kMemcpy, len);
+  if (!s.Note(dst, len)) [[unlikely]] return true;
+  ::banjo::hot::Card(base, dst, len);
+  uint8_t* d = ::banjo::hot::Raw(base, dst);
+  const uint8_t* p = ::banjo::hot::Raw(base, src);
+  if (len <= 64u)
+    detail::CopySmall(d, p, len);
+  else if (len <= 128u)
+    detail::CopyMedium(d, p, len);
+  else
+    std::memcpy(d, p, len);
+  return true;
+}
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  return Run(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, s);
+}
+}  // namespace n_838E3810
+
+// Wave 33: Pure-leaf AABB-vs-Frustum visibility test (sub_8241F768; inlined in n_8241F828.h).
+namespace n_8241F768 {
+template <class S>
+[[gnu::always_inline]] inline bool Compute(uint8_t* base, uint32_t frustum_va, uint32_t aabb_va, S& s,
+                                           uint64_t& out_r3) {
+  if (!On(kWdHashLookup)) [[unlikely]] return false;
+#if defined(__aarch64__)
+  if (!detail::Straight(frustum_va, 288u) || !detail::Straight(aabb_va, 24u)) [[unlikely]] return false;
+  const uint32_t count = wd_detail::Load32(base, frustum_va + 284u) + 6u;
+  if (count == 0u) {
+    s.Hand(kWdHashLookup, 0u);
+    out_r3 = 1ull;
+    return true;
+  }
+  if (count > 256u || !detail::Straight(frustum_va, count * 16u)) [[unlikely]] return false;
+  s.Hand(kWdHashLookup, count);
+  const uint8_t* const bp = ::banjo::hot::Raw(base, aabb_va);
+  const float min_arr[4] = {wd_detail::LoadF32(bp + 0), wd_detail::LoadF32(bp + 4), wd_detail::LoadF32(bp + 8), 1.0f};
+  const float max_arr[4] = {wd_detail::LoadF32(bp + 12), wd_detail::LoadF32(bp + 16), wd_detail::LoadF32(bp + 20), 1.0f};
+  const float32x4_t vmin = vld1q_f32(min_arr);
+  const float32x4_t vmax = vld1q_f32(max_arr);
+  const float32x4_t zero = vdupq_n_f32(0.0f);
+  const uint8_t* pp = ::banjo::hot::Raw(base, frustum_va);
+  for (uint32_t i = 0u; i < count; ++i, pp += 16) {
+    const float32x4_t p = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(pp)));
+    const uint32x4_t mask = vcgeq_f32(p, zero);
+    const float32x4_t sel = vbslq_f32(mask, vmulq_f32(p, vmin), vmulq_f32(p, vmax));
+    const float32x4_t pair = vpaddq_f32(sel, sel);
+    const float dot = vgetq_lane_f32(vpaddq_f32(pair, pair), 0);
+    if (dot > 0.0f) {
+      out_r3 = 0ull;
+      return true;
+    }
+  }
+  out_r3 = 1ull;
+  return true;
+#else
+  (void)base;
+  (void)frustum_va;
+  (void)aabb_va;
+  (void)s;
+  (void)out_r3;
+  return false;
+#endif
+}
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  return Compute(base, ctx.r3.u32, ctx.r4.u32, s, ctx.r3.u64);
+}
+}  // namespace n_8241F768
+
+// Wave 33: Pure-leaf LZ77/deflate longest_match (sub_82424E48, Rank #2 overall; inlined in n_82424F90 & n_82425208).
+namespace n_82424E48 {
+template <class S>
+[[gnu::always_inline]] inline bool Run(uint8_t* base, uint32_t s_va, uint32_t cur_match, uint32_t chain_len, S& s) {
+  if (!On(kWdHashLookup)) [[unlikely]] return false;
+  if (chain_len == 0u) {
+    s.Hand(kWdHashLookup, 0u);
+    return true;
+  }
+  if (!detail::Straight(s_va, 320000u)) [[unlikely]] return false;
+  uint8_t* const sp = ::banjo::hot::Raw(base, s_va);
+  const uint32_t strstart = wd_detail::Load32(base, s_va + 340u);
+  uint32_t best_len = wd_detail::Load32(base, s_va + 28u);
+  const uint32_t lookahead = wd_detail::Load32(base, s_va + 36u);
+  const uint32_t nice_match = wd_detail::Load32(base, s_va + 16u);
+  if (strstart > 65536u || lookahead > 4096u || best_len == 0u || best_len > lookahead || cur_match > 65535u) [[unlikely]]
+    return false;
+  s.Hand(kWdHashLookup, chain_len);
+  const uint8_t* const win = sp + 364;
+  const uint8_t* const scan = win + strstart;
+  const uint8_t scan0 = scan[0];
+  const uint8_t scan1 = scan[1];
+  uint8_t scan_end1 = scan[best_len - 1u];
+  uint8_t scan_end = scan[best_len];
+  bool wrote = false;
+  do {
+    const uint8_t* const m = win + cur_match;
+    --chain_len;
+    if (m[best_len - 1u] == scan_end1 && m[best_len] == scan_end && m[0] == scan0 && m[1] == scan1) {
+      // Original skips byte index 2 (guaranteed by 3-byte hash) and compares from index 3 up to lookahead - 1.
+      uint32_t len = 3u;
+      while (len + 8u <= lookahead) {
+        uint64_t a, b;
+        std::memcpy(&a, scan + len, 8);
+        std::memcpy(&b, m + len, 8);
+        if (a != b) {
+          len += uint32_t(__builtin_ctzll(a ^ b) >> 3);
+          goto wd_lm_matched;
+        }
+        len += 8u;
+      }
+      while (len < lookahead && scan[len] == m[len])
+        ++len;
+    wd_lm_matched:
+      if (len < 34u) {
+        const uint32_t off = (len + 47u) << 2;
+        uint32_t cur_be;
+        std::memcpy(&cur_be, sp + off, 4);
+        if (cur_be == 0u) {
+          const uint32_t v = __builtin_bswap32(cur_match + 1u);
+          std::memcpy(sp + off, &v, 4);
+          wrote = true;
+        }
+      }
+      if (len > best_len) {
+        best_len = len;
+        const uint32_t len_be = __builtin_bswap32(len);
+        const uint32_t m_be = __builtin_bswap32(cur_match);
+        std::memcpy(sp + 28, &len_be, 4);
+        std::memcpy(sp + 184, &m_be, 4);
+        wrote = true;
+        if (len == lookahead || len >= nice_match)
+          break;
+        uint16_t lim_be;
+        std::memcpy(&lim_be, sp + ((cur_match + 94389u) << 1), 2);
+        if (len > uint32_t(__builtin_bswap16(lim_be)))
+          break;
+        scan_end1 = scan[len - 1u];
+        scan_end = scan[len];
+      }
+    }
+    uint16_t next_be;
+    std::memcpy(&next_be, sp + ((cur_match + 43190u) << 1), 2);
+    cur_match = __builtin_bswap16(next_be);
+  } while (chain_len != 0u);
+  if (wrote)
+    ::banjo::hot::Card(base, s_va, 364u);
+  return true;
+}
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  return Run(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, s);
+}
+}  // namespace n_82424E48
+
+// Wave 33: Pure-leaf binary search over sorted 8-byte {BE u16 key, ...} entries (sub_836ED278, Rank #61).
+namespace n_836ED278 {
+template <class S>
+[[gnu::always_inline]] inline bool Compute(uint8_t* base, uint32_t table_va, uint32_t key_va, uint32_t idx, S& s,
+                                           uint64_t& out_r3) {
+  if (!On(kWdHashLookup)) [[unlikely]] return false;
+  const uint32_t slot = table_va + (idx << 3);
+  if (!detail::Straight(slot, 36u) || !detail::Straight(key_va, 2u)) [[unlikely]] return false;
+  const uint32_t ptr = wd_detail::Load32(base, slot + 28u);
+  const uint32_t n = (wd_detail::Load32(base, slot + 32u) >> 14) & 0x3FFFFu;
+  s.Hand(kWdHashLookup, n);
+  if (n == 0u) {
+    out_r3 = uint64_t(ptr);
+    return true;
+  }
+  if (!detail::Straight(ptr, n * 8u)) [[unlikely]] return false;
+  uint16_t target_be;
+  std::memcpy(&target_be, ::banjo::hot::Raw(base, key_va), 2);
+  const uint16_t target = __builtin_bswap16(target_be);
+  const uint8_t* const p = ::banjo::hot::Raw(base, ptr);
+  uint32_t lo = 0u, rem = n;
+  while (rem > 0u) {
+    const uint32_t half = rem >> 1;
+    uint16_t k_be;
+    std::memcpy(&k_be, p + (lo + half) * 8u, 2);
+    if (__builtin_bswap16(k_be) < target) {
+      lo += half + 1u;
+      rem -= half + 1u;
+    } else {
+      rem = half;
+    }
+  }
+  out_r3 = uint64_t(ptr + lo * 8u);
+  return true;
+}
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  return Compute(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, s, ctx.r3.u64);
+}
+}  // namespace n_836ED278
+
+// Wave 33: Entity/asset CRC32 + binary-search lookup (sub_836ED490, Rank #6 overall; inlined in n_836FBBD8.h).
+namespace n_836ED490 {
+template <class S>
+[[gnu::always_inline]] inline bool Compute(uint8_t* base, uint32_t table_va, uint64_t key64, uint32_t field_idx,
+                                           uint32_t out_va, S& s, uint64_t& out_r3) {
+  if (!On(kWdHashLookup)) [[unlikely]] return false;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+  if (!detail::Straight(table_va, 28u) || !detail::Straight(out_va, 2u)) [[unlikely]] return false;
+  const uint32_t base_ptr = wd_detail::Load32(base, table_va + 12u);
+  const uint32_t n = (wd_detail::Load32(base, table_va + 16u) >> 14) & 0x3FFFFu;
+  if (n > 0u && !detail::Straight(base_ptr, n * 8u)) [[unlikely]] return false;
+  if (field_idx > 1u) [[unlikely]] return false;
+  s.Hand(kWdHashLookup, n);
+  if (!s.Note(out_va, 2u)) [[unlikely]] return true;
+  uint8_t* const out_p = ::banjo::hot::Raw(base, out_va);
+  const uint16_t zero = 0u;
+  std::memcpy(out_p, &zero, 2);
+  ::banjo::hot::Card(base, out_va, 2u);
+  const uint32_t crc = ~__crc32d(0xFFFFFFFFu, __builtin_bswap64(key64));
+  const uint8_t* const p = ::banjo::hot::Raw(base, base_ptr);
+  uint32_t lo = 0u, rem = n;
+  while (rem > 0u) {
+    const uint32_t half = rem >> 1;
+    uint32_t h_be;
+    std::memcpy(&h_be, p + (lo + half) * 8u, 4);
+    if (__builtin_bswap32(h_be) < crc) {
+      lo += half + 1u;
+      rem -= half + 1u;
+    } else {
+      rem = half;
+    }
+  }
+  if (lo == n) {
+    out_r3 = 0ull;
+    return true;
+  }
+  uint32_t hit_be;
+  std::memcpy(&hit_be, p + lo * 8u, 4);
+  if (__builtin_bswap32(hit_be) != crc) {
+    out_r3 = 0ull;
+    return true;
+  }
+  bool collision = false;
+  if (lo + 1u < n) {
+    uint32_t next_be;
+    std::memcpy(&next_be, p + (lo + 1u) * 8u, 4);
+    collision = (__builtin_bswap32(next_be) == crc);
+  }
+  if (!collision) {
+    std::memcpy(out_p, p + lo * 8u + ((field_idx + 2u) << 1), 2);
+    out_r3 = 1ull;
+    return true;
+  }
+  const uint32_t col_ptr = wd_detail::Load32(base, table_va + 20u);
+  const uint32_t col_n = (wd_detail::Load32(base, table_va + 24u) >> 14) & 0x3FFFFu;
+  if (col_n == 0u) {
+    out_r3 = 0ull;
+    return true;
+  }
+  if (!detail::Straight(col_ptr, col_n * 16u)) [[unlikely]] return false;
+  const uint8_t* cp = ::banjo::hot::Raw(base, col_ptr);
+  const uint64_t key_be = __builtin_bswap64(key64);
+  for (uint32_t k = 0u; k < col_n; ++k, cp += 16) {
+    uint64_t k_be;
+    std::memcpy(&k_be, cp, 8);
+    if (k_be == key_be) {
+      std::memcpy(out_p, cp + ((field_idx + 4u) << 1), 2);
+      out_r3 = 1ull;
+      return true;
+    }
+  }
+  out_r3 = 0ull;
+  return true;
+#else
+  (void)base;
+  (void)table_va;
+  (void)key64;
+  (void)field_idx;
+  (void)out_va;
+  (void)s;
+  (void)out_r3;
+  return false;
+#endif
+}
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  return Compute(base, ctx.r3.u32, ctx.r4.u64, ctx.r5.u32, ctx.r6.u32, s, ctx.r3.u64);
+}
+}  // namespace n_836ED490
+
+// Wave 33: Xbox 360 LZX Decompressor fast interior kernels (sub_838F91D0 Aligned #1 & sub_838F8A68 Verbatim #16).
+namespace wd_lzx {
+[[gnu::always_inline]] inline int16_t LoadI16Be(const uint8_t* p) {
+  uint16_t v;
+  std::memcpy(&v, p, 2);
+  return int16_t(__builtin_bswap16(v));
+}
+
+[[gnu::always_inline]] inline uint32_t LoadU32Be(const uint8_t* p) {
+  uint32_t v;
+  std::memcpy(&v, p, 4);
+  return __builtin_bswap32(v);
+}
+
+[[gnu::always_inline]] inline void StoreU32Be(uint8_t* p, uint32_t v) {
+  v = __builtin_bswap32(v);
+  std::memcpy(p, &v, 4);
+}
+
+template <bool kAligned, class S>
+[[gnu::always_inline]] inline bool RunFast(uint8_t* base, uint32_t ctx_va, int32_t bufpos, int32_t amount, S& s,
+                                           uint64_t& out_r3) {
+  if (!On(kWdHashLookup)) [[unlikely]] return false;
+  if (amount <= 0 || bufpos < 0 || !detail::Straight(ctx_va, 12300u)) [[unlikely]] return false;
+  uint8_t* const cp = ::banjo::hot::Raw(base, ctx_va);
+  const uint32_t window_va = LoadU32Be(cp + 0);
+  const uint32_t window_mask = LoadU32Be(cp + 8);
+  const uint32_t win_size = window_mask + 1u;
+  if (win_size == 0u || (window_mask & win_size) != 0u || win_size > 0x04000000u) [[unlikely]] return false;
+  const int64_t endpos64 = int64_t(bufpos) + int64_t(amount);
+  if (endpos64 <= 0ll || endpos64 + 288ll > int64_t(win_size) + 512ll) [[unlikely]] return false;
+  const uint32_t inpos_init = LoadU32Be(cp + 11012);
+  const uint32_t inend_va = LoadU32Be(cp + 11016);
+  if (inpos_init > inend_va || (inend_va - inpos_init) > 0x04000000u) [[unlikely]] return false;
+  if (!detail::Straight(window_va, win_size + 512u) ||
+      !detail::Straight(inpos_init, (inend_va - inpos_init) + 16u)) [[unlikely]]
+    return false;
+  s.Hand(kWdHashLookup, uint32_t(amount));
+
+  uint8_t* const win = ::banjo::hot::Raw(base, window_va);
+  const uint8_t* const in_base = ::banjo::hot::Raw(base, inpos_init);
+  const uint8_t* inpos = in_base;
+  const uint8_t* const inend = in_base + (inend_va - inpos_init);
+  const uint8_t* const main_tbl = cp + 24;
+  const uint8_t* const len_tbl = cp + 2072;
+  const uint8_t* const main_len = cp + 2584;
+  const uint8_t* const len_len = cp + 3256;
+  const uint8_t* const aligned_tbl = cp + 3508;
+  const uint8_t* const aligned_len = cp + 3636;
+  const uint8_t* const main_lr = cp + 3644;
+  const uint8_t* const len_lr = cp + 9020;
+  const uint8_t* const extra_bits = cp + 12004;
+  const uint8_t* const pos_base = cp + 12056;
+
+  uint32_t r0 = LoadU32Be(cp + 12);
+  uint32_t r1 = LoadU32Be(cp + 16);
+  uint32_t r2 = LoadU32Be(cp + 20);
+  uint32_t bitbuf = LoadU32Be(cp + 11952);
+  int32_t bitcount = int8_t(cp[11956]);
+
+  const int32_t start_bufpos = bufpos;
+  const int32_t endpos = int32_t(endpos64);
+
+  auto refill16 = [&]() [[gnu::always_inline]] {
+    const uint32_t w = uint32_t(inpos[0]) | (uint32_t(inpos[1]) << 8);
+    inpos += 2;
+    const uint32_t sh = uint32_t(-bitcount);
+    bitbuf |= (sh & 32u) ? 0u : (w << (sh & 31u));
+    bitcount = int8_t(bitcount + 16);
+  };
+
+  while (bufpos < endpos) {
+    int32_t sym = LoadI16Be(main_tbl + ((bitbuf >> 21) & 0x7FEu));
+    if (sym < 0) {
+      uint32_t mask = 1u << 21;
+      do {
+        const uint32_t bit = (bitbuf & mask) != 0u ? 1u : 0u;
+        mask >>= 1;
+        sym = LoadI16Be(main_lr + (uint32_t(bit - uint32_t(sym << 1)) << 1));
+      } while (sym < 0);
+    }
+    if (inpos >= inend) [[unlikely]] {
+      StoreU32Be(cp + 12, r0);
+      StoreU32Be(cp + 16, r1);
+      StoreU32Be(cp + 20, r2);
+      if (bufpos > start_bufpos)
+        ::banjo::hot::Card(base, window_va + uint32_t(start_bufpos), uint32_t(bufpos - start_bufpos));
+      ::banjo::hot::Card(base, ctx_va + 12u, 12u);
+      out_r3 = ~0ull;
+      return true;
+    }
+    {
+      const uint32_t nb = main_len[uint32_t(sym)];
+      bitbuf = (nb & 32u) ? 0u : (bitbuf << (nb & 31u));
+      bitcount = int8_t(bitcount - int32_t(nb));
+      if (bitcount <= 0)
+        refill16();
+    }
+    if (sym < 256) {
+      win[bufpos++] = uint8_t(sym);
+      continue;
+    }
+    const int32_t code = sym - 256;
+    uint32_t len_hdr = uint32_t(code) & 7u;
+    if (len_hdr == 7u) {
+      int32_t lsym = LoadI16Be(len_tbl + ((bitbuf >> 23) & 0x1FEu));
+      if (lsym < 0) {
+        uint32_t mask = 1u << 23;
+        do {
+          const uint32_t bit = (bitbuf & mask) != 0u ? 1u : 0u;
+          mask >>= 1;
+          lsym = LoadI16Be(len_lr + (uint32_t(bit - uint32_t(lsym << 1)) << 1));
+        } while (lsym < 0);
+      }
+      const uint32_t nb = len_len[uint32_t(lsym)];
+      bitbuf = (nb & 32u) ? 0u : (bitbuf << (nb & 31u));
+      bitcount = int8_t(bitcount - int32_t(nb));
+      if (bitcount <= 0)
+        refill16();
+      len_hdr = uint32_t(lsym) + 7u;
+    }
+    const int32_t slot = int8_t(code >> 3);
+    uint32_t offset;
+    if (slot > 2) {
+      if constexpr (kAligned) {
+        const uint32_t eb = extra_bits[uint32_t(slot)];
+        if (eb >= 3u) {
+          uint32_t vbits = 0u;
+          if (eb > 3u) {
+            const uint32_t n = eb - 3u;
+            const uint32_t rsh = 35u - eb;
+            vbits = (rsh & 32u) ? 0u : (bitbuf >> (rsh & 31u));
+            bitbuf = (n & 32u) ? 0u : (bitbuf << (n & 31u));
+            bitcount = int8_t(bitcount - int32_t(n));
+            if (bitcount <= 0)
+              refill16();
+          }
+          const int32_t asym = int8_t(aligned_tbl[bitbuf >> 25]);
+          const uint32_t alen = aligned_len[uint32_t(asym)];
+          bitbuf = (alen & 32u) ? 0u : (bitbuf << (alen & 31u));
+          bitcount = int8_t(bitcount - int32_t(alen));
+          if (bitcount <= 0)
+            refill16();
+          offset = LoadU32Be(pos_base + uint32_t(slot) * 4u) + (vbits << 3) + uint32_t(asym);
+        } else if (eb != 0u) {
+          const uint32_t rsh = 32u - eb;
+          const uint32_t vbits = (rsh & 32u) ? 0u : (bitbuf >> (rsh & 31u));
+          bitbuf = (eb & 32u) ? 0u : (bitbuf << (eb & 31u));
+          bitcount = int8_t(bitcount - int32_t(eb));
+          if (bitcount <= 0)
+            refill16();
+          offset = LoadU32Be(pos_base + uint32_t(slot) * 4u) + vbits;
+        } else {
+          offset = LoadU32Be(pos_base + uint32_t(slot) * 4u);
+        }
+      } else {
+        if (slot > 3) {
+          const uint32_t eb = extra_bits[uint32_t(slot)];
+          const uint32_t rsh = 32u - eb;
+          const uint32_t vbits = (rsh & 32u) ? 0u : (bitbuf >> (rsh & 31u));
+          bitbuf = (eb & 32u) ? 0u : (bitbuf << (eb & 31u));
+          bitcount = int8_t(bitcount - int32_t(eb));
+          if (bitcount <= 0) {
+            refill16();
+            if (bitcount <= 0)
+              refill16();
+          }
+          offset = LoadU32Be(pos_base + uint32_t(slot) * 4u) + vbits;
+        } else {
+          offset = LoadU32Be(pos_base + 12u);
+        }
+      }
+      r2 = r1;
+      r1 = r0;
+      r0 = offset;
+    } else if (slot == 0) {
+      offset = r0;
+    } else if (slot == 1) {
+      offset = r1;
+      r1 = r0;
+      r0 = offset;
+    } else {
+      offset = r2;
+      r2 = r0;
+      r0 = offset;
+    }
+
+    const uint32_t match_len = len_hdr + 2u;
+    const uint32_t match_src = (uint32_t(bufpos) - offset) & window_mask;
+    const uint32_t dist = uint32_t(bufpos) - match_src;
+    uint8_t* dst = win + uint32_t(bufpos);
+    const uint8_t* src = win + match_src;
+    if (dist < match_len && dist < 16u) {
+      if (dist == 1u) {
+        std::memset(dst, src[0], match_len);
+      } else {
+        for (uint32_t k = 0u; k < match_len; ++k)
+          dst[k] = src[k];
+      }
+    } else {
+      uint32_t rem = match_len;
+#if defined(__aarch64__)
+      while (rem >= 16u) {
+        vst1q_u8(dst, vld1q_u8(src));
+        dst += 16;
+        src += 16;
+        rem -= 16u;
+      }
+#else
+      while (rem >= 16u) {
+        std::memcpy(dst, src, 16);
+        dst += 16;
+        src += 16;
+        rem -= 16u;
+      }
+#endif
+      if (rem >= 8u) {
+        uint64_t v;
+        std::memcpy(&v, src, 8);
+        std::memcpy(dst, &v, 8);
+        dst += 8;
+        src += 8;
+        rem -= 8u;
+      }
+      if (rem >= 4u) {
+        uint32_t v;
+        std::memcpy(&v, src, 4);
+        std::memcpy(dst, &v, 4);
+        dst += 4;
+        src += 4;
+        rem -= 4u;
+      }
+      while (rem--)
+        *dst++ = *src++;
+    }
+    bufpos += int32_t(match_len);
+  }
+
+  StoreU32Be(cp + 12, r0);
+  StoreU32Be(cp + 16, r1);
+  StoreU32Be(cp + 20, r2);
+  cp[11956] = uint8_t(bitcount);
+  StoreU32Be(cp + 11952, bitbuf);
+  StoreU32Be(cp + 11012, inpos_init + uint32_t(inpos - in_base));
+  StoreU32Be(cp + 11960, uint32_t(bufpos) & window_mask);
+  ::banjo::hot::Card(base, window_va + uint32_t(start_bufpos), uint32_t(bufpos - start_bufpos));
+  ::banjo::hot::Card(base, ctx_va + 12u, 12u);
+  ::banjo::hot::Card(base, ctx_va + 11012u, 4u);
+  ::banjo::hot::Card(base, ctx_va + 11952u, 12u);
+  out_r3 = uint64_t(uint32_t(bufpos - endpos));
+  return true;
+}
+}  // namespace wd_lzx
+
+namespace n_838F91D0 {
+template <class S>
+[[gnu::always_inline]] inline bool Compute(uint8_t* base, uint32_t ctx_va, int32_t bufpos, int32_t amount, S& s,
+                                           uint64_t& out_r3) {
+  return wd_lzx::RunFast<true>(base, ctx_va, bufpos, amount, s, out_r3);
+}
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  return Compute(base, ctx.r3.u32, ctx.r4.s32, ctx.r5.s32, s, ctx.r3.u64);
+}
+}  // namespace n_838F91D0
+
+namespace n_838F8A68 {
+template <class S>
+[[gnu::always_inline]] inline bool Compute(uint8_t* base, uint32_t ctx_va, int32_t bufpos, int32_t amount, S& s,
+                                           uint64_t& out_r3) {
+  return wd_lzx::RunFast<false>(base, ctx_va, bufpos, amount, s, out_r3);
+}
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  return Compute(base, ctx.r3.u32, ctx.r4.s32, ctx.r5.s32, s, ctx.r3.u64);
+}
+}  // namespace n_838F8A68

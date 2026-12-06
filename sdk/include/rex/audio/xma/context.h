@@ -271,11 +271,13 @@ class XmaContext {
 
   int Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr);
   bool Work();
+  bool WorkInline();
 
   void Enable();
   bool Block(bool poll);
   void Clear();
   void Disable();
+  void DisableInline();
   void Release();
 
   memory::Memory* memory() const { return memory_; }
@@ -321,6 +323,7 @@ class XmaContext {
   uint8_t* GetCurrentInputBuffer(XMA_CONTEXT_DATA* data);
   void AdvanceInputPacket(XMA_CONTEXT_DATA* data, uint32_t next_packet_index);
 
+  bool WorkLocked();
   void Decode(XMA_CONTEXT_DATA* data);
   uint32_t Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data);
   void UpdateLoopStatus(XMA_CONTEXT_DATA* data);

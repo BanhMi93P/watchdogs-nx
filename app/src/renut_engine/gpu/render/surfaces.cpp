@@ -910,7 +910,22 @@ void LatchResolutionScaleLocked() {
     // side's own room, the heap's and the region's free bottom (newlib can have that back; the free space inside the
     // region it cannot). UINT32_MAX with the watch off, so its marks never trip.
     const bool cpu_watch = banjo::renut_gpu::CpuGovernorOn();
-    const uint64_t cpu_room = heap + (region.on ? uint64_t(region.freeBottom) : 0);
+    uint64_t cpu_room = heap + (region.on ? uint64_t(region.freeBottom) : 0);
+    // Avoid permanent MemoryLow trap when sbrk stays high after trimming CPU caches (range-cache / XMA):
+    // sample mallinfo().fordblks lazily (at most once every 300 frames, only when sbrk+keepcost alone dips below low).
+    static uint64_t g_cached_fordblks = 0;
+    static uint64_t g_fordblks_frame = 0;
+    const uint64_t cpu_low_bytes = uint64_t(banjo::renut_gpu::CpuLowMarkMb()) << 20;
+    if (cpu_watch && (cpu_room < cpu_low_bytes || emergency)) {
+      if (emergency || g_fordblks_frame == 0 || g_sasrt_frames - g_fordblks_frame >= 300) {
+        const uint64_t heap_free = plume::Deko3DHeapFreeBytes();
+        g_cached_fordblks = heap_free > heap ? (heap_free - heap) : 0;
+        g_fordblks_frame = g_sasrt_frames;
+      }
+      cpu_room += g_cached_fordblks;
+    } else if (cpu_room >= cpu_low_bytes) {
+      g_cached_fordblks = 0;
+    }
     const uint32_t cpu_mb = cpu_watch ? uint32_t(std::min<uint64_t>(cpu_room >> 20, 0xFFFFFFF0ull)) : UINT32_MAX;
     const bool was_low = banjo::renut_gpu::MemoryLow(), was_critical = banjo::renut_gpu::MemoryCritical();
     banjo::renut_gpu::g_heap_free_mb.store(mb, std::memory_order_relaxed);
@@ -932,12 +947,18 @@ void LatchResolutionScaleLocked() {
                   "(sasrt_memory_governor)", heap >> 20, given >> 20);
     }
     if (low) {
-      // the I/O range cache's entries (heap; a range is read again)
-      const uint64_t dropped = rex::filesystem::TrimRangeCache(0);
-      static uint32_t dropped_logged = 0;
-      if (dropped && dropped_logged++ < 32)
-        RGPU_INFO("[renut] {} MB free: the I/O range cache's {} MB dropped (sasrt_memory_governor)", mb,
-                  dropped >> 20);
+      // Scale range-cache trim by pressure tier and cooldown-gate non-emergency trims so routine low pressure
+      // never wipes range-cache back to 0 MB every 10 frames.
+      static uint64_t g_last_range_trim_frame = 0;
+      if (emergency || g_last_range_trim_frame == 0 || g_sasrt_frames - g_last_range_trim_frame >= 120) {
+        const size_t keep_bytes = emergency ? 0ull : (critical ? (24ull << 20) : (64ull << 20));
+        const uint64_t dropped = rex::filesystem::TrimRangeCache(keep_bytes);
+        g_last_range_trim_frame = g_sasrt_frames;
+        static uint32_t dropped_logged = 0;
+        if (dropped && dropped_logged++ < 32)
+          RGPU_INFO("[renut] {} MB free: the I/O range cache's {} MB dropped (target {} MB; sasrt_memory_governor)", mb,
+                    dropped >> 20, keep_bytes >> 20);
+      }
       // the image heap's empty chunks back to the GPU region (for buffers too)
       const uint64_t freed = plume::Deko3DReleaseEmptyImageChunks(critical || emergency);
       static uint32_t freed_logged = 0;
@@ -958,9 +979,9 @@ void LatchResolutionScaleLocked() {
     // size while memory is low, a quarter while critical; with twice the low marks free again it may grow back whole.
     if (banjo::renut_gpu::XmaCacheGovernorOn()) {  // renut-ultimate port 329: blur_xma_cache_governor
       static uint32_t xma_percent = 100;
-      const bool plenty = mb >= 2 * banjo::renut_gpu::MemoryLowMarkMb() &&
-                          (!cpu_watch || cpu_mb >= 2 * banjo::renut_gpu::CpuLowMarkMb());
-      const uint32_t want = critical ? 25u : low ? std::min(xma_percent, 50u) : plenty ? 100u : xma_percent;
+      const bool xma_low = critical || emergency || (low && mb < 200u);
+      const bool plenty = mb >= 200u && (!cpu_watch || cpu_mb >= banjo::renut_gpu::CpuLowMarkMb() + 32u);
+      const uint32_t want = critical ? 25u : xma_low ? std::min(xma_percent, 50u) : plenty ? 100u : xma_percent;
       if (want != xma_percent) {
         const uint64_t freed = rex::audio::LimitXmaFrameCache(want);
         static uint32_t xma_logged = 0;
@@ -1270,6 +1291,25 @@ void ColorAliasesLocked(const HostSurface *surface, std::vector<HostSurface *> &
         (key & kViewMask) == (own & kViewMask))
       out.push_back(target.get());
   }
+}
+
+const std::vector<HostSurface *> &ColorAliasesRefLocked(const HostSurface *surface) {
+  static const std::vector<HostSurface *> kEmpty;
+  if (!surface || surface->depth)
+    return kEmpty;
+  const bool memo = sasrt::gpu_round::On(sasrt::gpu_round::kRt2ColorAliasMemo);
+  if (memo) {
+    if (surface->sasrt_alias_epoch == g_sasrt_table_epoch) {
+      sasrt::gpu_round::Count(sasrt::gpu_round::kRt2ColorAliasMemo);
+      return surface->sasrt_aliases;
+    }
+    static std::vector<HostSurface *> scratch;
+    ColorAliasesLocked(surface, scratch);
+    return surface->sasrt_aliases;
+  }
+  static std::vector<HostSurface *> scratch;
+  ColorAliasesLocked(surface, scratch);
+  return scratch;
 }
 
 // asura-nx (asura_renut_clear_aliases_32bpp):

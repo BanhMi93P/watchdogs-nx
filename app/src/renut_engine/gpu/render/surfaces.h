@@ -191,6 +191,8 @@ struct HostSurface {
   // looked for other views' writes over its EDRAM (InheritEdramBeforeDrawLocked, render/draw.cpp): none since, it need
   // not look again.
   uint64_t blur_inherit_checked = 0;
+  // g_blur_color_write_last when SyncColorViewBeforeDrawLocked last checked this target: none since, skip alias scan.
+  uint64_t view_sync_checked = 0;
 
   // gpu_profile labels of draws with it as the first target: color only,
   // color with depth, depth only. Made on first use.
@@ -310,6 +312,8 @@ void SweepUnusedTargetsLocked();
 // pitch, samples and scale), in another host format: on the console one
 // memory, so what a clear writes through one is what the others then hold.
 void ColorAliasesLocked(const HostSurface *surface, std::vector<HostSurface *> &out);
+// Zero-copy view of ColorAliasesLocked's memoized list (valid until the next target table change or call).
+const std::vector<HostSurface *> &ColorAliasesRefLocked(const HostSurface *surface);
 
 // asura-nx: overlapping 32bpp/7e3 colour targets at the same EDRAM base, pitch, sample count and scale as depth target
 // 'depth' (asura_renut_clear_aliases_32bpp).
