@@ -1675,6 +1675,7 @@ template <class S>
   if (strstart > 65536u || lookahead > 4096u || best_len == 0u || best_len > lookahead || cur_match > 65535u) [[unlikely]]
     return false;
   s.Hand(kWdHashLookup, chain_len);
+  if (!s.Note(s_va, 364u)) [[unlikely]] return true;
   const uint8_t* const win = sp + 364;
   const uint8_t* const scan = win + strstart;
   const uint8_t scan0 = scan[0];

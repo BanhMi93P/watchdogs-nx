@@ -15149,8 +15149,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     if (device_ps) {
       const uint64_t h = device_ps->hash;
       if (h == 0x2F36770769087F99ull || h == 0xC92BA80672FB9774ull || h == 0xB3C10F3D80EF61E2ull ||
-          h == 0xD40EBF0336F89333ull)
-        return FastMiss(kFastSpecial);  // the fur family: shells and skinning stay DrawStateLocked's
+          h == 0xD40EBF0336F89333ull || h == 0xC4E58BA58E59608Eull)
+        return FastMiss(kFastSpecial);  // fur family + Watch Dogs denorm-UV GI copy stay DrawStateLocked's
     }
   } else if (!f.shaders_fast) {
     return FastMiss(kFastSpecial);
@@ -16440,7 +16440,7 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
     if (fast && device_ps) {
       const uint64_t h = device_ps->hash;
       fast = !(h == 0x2F36770769087F99ull || h == 0xC92BA80672FB9774ull || h == 0xB3C10F3D80EF61E2ull ||
-               h == 0xD40EBF0336F89333ull);
+               h == 0xD40EBF0336F89333ull || h == 0xC4E58BA58E59608Eull);
     }
     f.shaders_fast = fast;
     f.draw_texture_mask = texture_mask;  // the draw's own (after its depth-only answer)
@@ -16517,7 +16517,7 @@ bool MergeableShadersLocked(const u8 *device_state) {
     const auto &p = DrawSummaryOf(*ps);
     const uint64_t h = ps->hash;
     if (p.exports || p.composite || h == 0x2F36770769087F99ull || h == 0xC92BA80672FB9774ull ||
-        h == 0xB3C10F3D80EF61E2ull || h == 0xD40EBF0336F89333ull)
+        h == 0xB3C10F3D80EF61E2ull || h == 0xD40EBF0336F89333ull || h == 0xC4E58BA58E59608Eull)
       return false;
   }
   return true;
@@ -16531,7 +16531,7 @@ bool ShaderSortableByHash(uint64_t hash, const ShaderCacheEntry *entry, bool pix
   if (!pixel)
     return !IsSkinOnceVs(hash) && !IsFurVs(hash);
   return !(CompositePs(hash) || hash == 0x2F36770769087F99ull || hash == 0xC92BA80672FB9774ull ||
-           hash == 0xB3C10F3D80EF61E2ull || hash == 0xD40EBF0336F89333ull);
+           hash == 0xB3C10F3D80EF61E2ull || hash == 0xD40EBF0336F89333ull || hash == 0xC4E58BA58E59608Eull);
 }
 bool SortableShadersLocked(u32 vs_va, u32 ps_va) {
   ShaderRecord *vs = FindShaderLocked(vs_va, RecordKind::VertexShader);
@@ -16548,7 +16548,7 @@ bool SortableShadersLocked(u32 vs_va, u32 ps_va) {
   const auto &p = DrawSummaryOf(*ps);
   const uint64_t h = ps->hash;
   return !(p.exports || p.composite || h == 0x2F36770769087F99ull || h == 0xC92BA80672FB9774ull ||
-           h == 0xB3C10F3D80EF61E2ull || h == 0xD40EBF0336F89333ull);
+           h == 0xB3C10F3D80EF61E2ull || h == 0xD40EBF0336F89333ull || h == 0xC4E58BA58E59608Eull);
 }
 uint64_t g_merged_draws = 0, g_merged_ops = 0;  // the 10 s line's (WholeBuffersReport)
 void CountMergedDraws(uint64_t draws, uint64_t ops) {
@@ -19621,7 +19621,15 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   SetShared(sc, sc.viewport_size, viewport.guest_size);
   SetShared(sc, sc.resolution_scale, targets.scale.Factor());
   SetShared(sc, sc.pad_1352[1], std::bit_cast<float>(InternalHeightsWord()));  // banjo-nx (2026-10-21): the shaders' codes 4 and 6
-  SetShared(sc, sc.pixel_origin, viewport.pixel_origin);  // Renut upstream 574b488
+  if (ps && ps->hash == 0xC4E58BA58E59608Eull) {
+    // Watch Dogs GI clipmap copy shader samples 120x2176 with point filter using denormalized integer
+    // pixel coordinates (no +0.5 texel center offset); shift pixel_origin by (-0.5, -0.5) so r4.xy lands
+    // at exact texel centers (x+0.5, y+0.5) instead of rounding down to (x-1, y-1).
+    const float po[2] = {viewport.pixel_origin[0] - 0.5f, viewport.pixel_origin[1] - 0.5f};
+    SetShared(sc, sc.pixel_origin, po);
+  } else {
+    SetShared(sc, sc.pixel_origin, viewport.pixel_origin);  // Renut upstream 574b488
+  }
   if (call.primitive == kPointList) {
     float point_state[4];
     PointStateOf(dev, point_state);  // bangaio-nx (2026-10-29): shared with FastDrawLocked
@@ -20457,7 +20465,8 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   // too (the only draws not pushed when pushing is on).
   const bool point_ring = !pushed && call.primitive == kPointList && s.point_sprite_gs && IsDeko3D() &&
                           banjo::renut_gpu::PushConstantsOn() && PointFastStateOn();
-  const bool fast_usable = (pushed || point_ring) && persistent_sc && !(ps && DrawSummaryOf(*ps).composite);
+  const bool fast_usable = (pushed || point_ring) && persistent_sc && !(ps && DrawSummaryOf(*ps).composite) &&
+                           !(ps && ps->hash == 0xC4E58BA58E59608Eull);
   StoreFastStateLocked(call, vs, store_device_ps, store_depth_only, declaration, shader_strides, declaration_va != 0,
                        targets, viewport, key, pipeline, texture_mask, nullptr, sc.alpha_test_func,
                        geometry.per_instance, fast_usable);

@@ -515,7 +515,7 @@ REXCVAR_DEFINE_BOOL(renut_occlusion_real, false, "Banjo/Renut",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace {
-constexpr u32 kOcclusionPairs = 4096;  // ~100 queries a frame: a pair is handed out again ~40 frames later
+constexpr u32 kOcclusionPairs = 8192;  // Wave 35: 8192 pairs so in-flight GPU bursts never wrap before readback
 std::unique_ptr<plume::RenderQueryPool> g_occlusion_pool;           // render thread
 std::atomic<const volatile uint64_t *> g_occlusion_words{nullptr};  // its memory (CPU uncached), 2 words a report
 std::atomic<bool> g_occlusion_pool_asked{false};
@@ -523,6 +523,7 @@ std::mutex g_occlusion_mutex;
 struct OcclusionPair {
   u32 pair = 0;
   bool ended = false;
+  uint64_t seq = 0;  // monotonic issue sequence; detects ring wrap before reading stale reports
   // pgr3-nx (2026-12-01, OcclusionLatest): the ended pairs this query object had before, newest first. A game that
   // issues the same query every frame and reads it before issuing it again (PGR3's sun glare) would never find its
   // newest pair in: under Renut the render thread and the GPU run a frame or two behind the game.
@@ -531,7 +532,7 @@ struct OcclusionPair {
   uint64_t begun_ns = 0;  // pgr3-nx: when the newest pair's BEGIN was issued (steady clock), for OcclusionLatest
 };
 std::unordered_map<u32, OcclusionPair> g_occlusion_queries;  // by query object; g_occlusion_mutex
-u32 g_occlusion_next = 0;
+uint64_t g_occlusion_next = 0;
 std::atomic<uint64_t> g_occlusion_counts[4];  // answered with a count above 0, with 0, not in yet, without a pair
 // pgr3-nx (2026-12-01): host samples per guest sample of each pair's draws (the render thread's
 // g_occlusion_draw_ratio at its END; 0: no draw between, taken as 1).
@@ -601,10 +602,11 @@ void NoteOcclusionIssue(u32 query, u32 flags) {
   {
     std::lock_guard lock(g_occlusion_mutex);
     if (flags & 2) {  // BEGIN
-      const u32 pair = g_occlusion_next++ % kOcclusionPairs;
+      const uint64_t seq = g_occlusion_next++;
+      const u32 pair = u32(seq % kOcclusionPairs);
       auto *w = const_cast<uint64_t *>(words) + size_t(pair) * 4;  // both reports' value and timestamp words
       w[0] = w[1] = w[2] = w[3] = 0;
-      OcclusionPair next{pair, false};
+      OcclusionPair next{pair, false, seq};
       next.begun_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                    std::chrono::steady_clock::now().time_since_epoch()).count());
       // pgr3-nx (2026-12-01): the query's earlier pairs kept, newest first (OcclusionLatest); OcclusionSamples (Gears)
@@ -777,6 +779,107 @@ bool AnswerOcclusionQuery(u32 query) {
                 "does (blur_renut_occlusion_queries)", query, blocks, kQueryFakeSamples);
   }
   return answered;
+}
+
+// Watch Dogs TU1 (Wave 35): poll real deko3d occlusion query reports without prematurely answering S_OK + 1000
+// while the render thread and GPU are 1-2 frames behind. Watch Dogs's caller (sub_836D3308) explicitly handles
+// S_FALSE (1) by retaining previous visibility and polling next frame when waitFlag == 0, and loops when
+// waitFlag != 0 (caught immediately by the tight-spin guard so it can never stall or deadlock).
+// Returns true if the GetData hook should return S_FALSE (1) immediately; false to call original GetData.
+bool PollWatchdogsOcclusionQuery(u32 query) {
+  if (!banjo::renut_gpu::OcclusionQueriesOn())
+    return false;
+  u8 *q = GuestPtr<u8>(query);
+  if (!q || QueryBe(q + 4) != 9 || !(q[20] & 0x40))
+    return false;
+  if (!RealOcclusionOn()) {
+    AnswerOcclusionQuery(query);
+    return false;
+  }
+  const volatile uint64_t *words = g_occlusion_words.load(std::memory_order_acquire);
+  u32 pair = 0;
+  uint64_t seq = 0, next_seq = 0, begun_ns = 0;
+  bool known = false, ended = false;
+  {
+    std::lock_guard lock(g_occlusion_mutex);
+    next_seq = g_occlusion_next;
+    if (const auto it = g_occlusion_queries.find(query); it != g_occlusion_queries.end()) {
+      known = true;
+      ended = it->second.ended;
+      pair = it->second.pair;
+      seq = it->second.seq;
+      begun_ns = it->second.begun_ns;
+    }
+  }
+  const bool fresh = known && words && (next_seq - seq) < kOcclusionPairs;
+  bool have_gpu = false;
+  u32 samples = kQueryFakeSamples;
+  if (fresh && ended) {
+    const volatile uint64_t *w = words + size_t(pair) * 4;
+    if (w[1] && w[3]) {
+      std::atomic_thread_fence(std::memory_order_acquire);
+      const uint64_t a = w[0], b = w[2];
+      if (b >= a) {
+        float ratio = g_occlusion_ratio[pair].load(std::memory_order_acquire);
+        if (!(ratio > 0.0f))
+          ratio = 1.0f;
+        samples = (b == a) ? 0u : u32(std::min(std::max(1.0, double(b - a) / double(ratio) + 0.5), double(0xFFFFFFFFu)));
+        g_occlusion_counts[samples ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+        have_gpu = true;
+      }
+    }
+  }
+  static std::atomic<uint32_t> wd_calls{0};
+  const uint32_t call_n = wd_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (!have_gpu && fresh) {
+    const uint64_t now_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch()).count());
+    if (now_ns - begun_ns < 1'000'000'000ull) {
+      thread_local u32 last_pending_q = 0;
+      thread_local uint64_t last_pending_ns = 0;
+      const bool tight_spin = (last_pending_q == query) && (now_ns - last_pending_ns < 1'000'000ull);
+      if (!tight_spin) {
+        last_pending_q = query;
+        last_pending_ns = now_ns;
+        g_occlusion_counts[2].fetch_add(1, std::memory_order_relaxed);
+        if (call_n % 5000 == 0)
+          RGPU_INFO("[renut] occlusion queries (renut_occlusion_real, poll), so far: {} answered with GPU count "
+                    "({} culled), {} pending (S_FALSE), {} fallback (visible)",
+                    g_occlusion_counts[0].load() + g_occlusion_counts[1].load(), g_occlusion_counts[1].load(),
+                    g_occlusion_counts[2].load(), g_occlusion_counts[3].load());
+        return true;  // S_FALSE: keep previous visibility & poll again next frame
+      }
+    }
+  }
+  if (!have_gpu)
+    g_occlusion_counts[3].fetch_add(1, std::memory_order_relaxed);
+  if (call_n % 5000 == 0)
+    RGPU_INFO("[renut] occlusion queries (renut_occlusion_real, poll), so far: {} answered with GPU count "
+              "({} culled), {} pending (S_FALSE), {} fallback (visible)",
+              g_occlusion_counts[0].load() + g_occlusion_counts[1].load(), g_occlusion_counts[1].load(),
+              g_occlusion_counts[2].load(), g_occlusion_counts[3].load());
+  const u32 blocks = std::min<u32>(QueryBe(q + 148), 30);
+  u32 write_samples = samples;
+  bool answered = false;
+  for (u32 i = 0; i < blocks; ++i) {
+    const u32 pointer = QueryBe(q + 28 + 4 * i);
+    if (!pointer)
+      continue;
+    u8 *block = GuestPhysicalPtr<u8>(QueryBlockPhysical(pointer));
+    std::memset(block, 0, 64);
+    QueryLe(block + 0, write_samples);   // Total_A
+    QueryLe(block + 16, write_samples);  // ZPass_A
+    write_samples = 0;
+    answered = true;
+  }
+  if (answered) {
+    std::memset(q + 24, 0, 4);
+    static uint32_t logged = 0;
+    if (logged++ < 4)
+      RGPU_INFO("[renut] occlusion query {:08X}: {} block(s) answered with {} samples passed ({})", query, blocks,
+                samples, have_gpu ? "GPU" : "fallback");
+  }
+  return false;
 }
 }  // namespace renut::gpu::native
 
@@ -1061,7 +1164,8 @@ WD_RENUT_HOOK(sub_824D5318, SetSamplerStateHook<19>);
 #define WD_D3DQUERY_GETDATA_HOOK(subroutine)                                                                      \
   REX_IMPORT(__imp__##subroutine, renut_query_get_data_original_##subroutine, u32(u32, u32, u32, u32));           \
   static u32 renut_query_get_data_##subroutine(u32 query, u32 data, u32 size, u32 flags) {                        \
-    ::renut::gpu::native::AnswerOcclusionQuery(query);                                                            \
+    if (::renut::gpu::native::PollWatchdogsOcclusionQuery(query))                                                 \
+      return 1u;                                                                                                  \
     return renut_query_get_data_original_##subroutine(query, data, size, flags);                                  \
   }                                                                                                               \
   WD_RENUT_HOOK(subroutine, renut_query_get_data_##subroutine)

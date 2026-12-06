@@ -60,7 +60,7 @@ banjo_system_core = 1
 banjo_system_core_xma = true
 system_core_duty_cap_pct = 0
 switch_thread_priorities = "Main XThread=0x2F,@83939668=0x2D,@839396C8=0x2D,Dare::AudioRend=0x30,Dare::XAudio2Vo=0x32,@838CA2A8=0x30"
-switch_thread_cores = "Main XThread=0x1,Dare::CommandEx=0x4,@83939668=0x8,@839396C8=0x8,@838CA2A8=0xD@2"
+switch_thread_cores = "Main XThread=0x1,Dare::CommandEx=0x4,@83939668=0x8,@839396C8=0x8,@838CA2A8=0xE@2"
 audio_xma_in_worker = 3
 audio_maxqframes = 16
 audio_switch_frames_in_queue = 16
@@ -122,7 +122,7 @@ watchdogs_texture_cache_cap_mb = 608
 banjo_renut_texture_park = true
 blur_small_alloc_mb = 32
 banjo_xma_frame_cache_mb = 64
-masseffect_io_ranges_mb = 160
+masseffect_io_ranges_mb = 192
 masseffect_io_ranges_min_kb = 4
 switch_guest_stack_mb = 2
 switch_thread_stack_pool = 1
