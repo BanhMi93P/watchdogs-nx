@@ -1217,10 +1217,10 @@ template <class S>
       const float32x4_t R4 = vdupq_lane_f32(lr, 1);
       const float32x2_t L2 = vdup_lane_f32(lr, 0);
       const float32x2_t R2 = vdup_lane_f32(lr, 1);
-      float32x4_t r03 = vaddq_f32(vmulq_f32(L4, vgL03), load4(dp_cur));
-      r03 = vaddq_f32(r03, vmulq_f32(R4, vgR03));
-      float32x2_t r45 = vadd_f32(vmul_f32(L2, vgL45), load2(dp_cur + 16u));
-      r45 = vadd_f32(r45, vmul_f32(R2, vgR45));
+      float32x4_t r03 = vfmaq_f32(load4(dp_cur), L4, vgL03);
+      r03 = vfmaq_f32(r03, R4, vgR03);
+      float32x2_t r45 = vfma_f32(load2(dp_cur + 16u), L2, vgL45);
+      r45 = vfma_f32(r45, R2, vgR45);
       store4(dp_cur, r03);
       store2(dp_cur + 16u, r45);
       vgL03 = vaddq_f32(vgL03, vsL03);
@@ -1237,8 +1237,8 @@ template <class S>
       const float32x4_t R4 = vdupq_lane_f32(lr, 1);
       const float32x2_t L2 = vdup_lane_f32(lr, 0);
       const float32x2_t R2 = vdup_lane_f32(lr, 1);
-      const float32x4_t r03 = vaddq_f32(vmulq_f32(L4, vgL03), vmulq_f32(R4, vgR03));
-      const float32x2_t r45 = vadd_f32(vmul_f32(L2, vgL45), vmul_f32(R2, vgR45));
+      const float32x4_t r03 = vfmaq_f32(vmulq_f32(L4, vgL03), R4, vgR03);
+      const float32x2_t r45 = vfma_f32(vmul_f32(L2, vgL45), R2, vgR45);
       store4(dp_cur, r03);
       store2(dp_cur + 16u, r45);
       vgL03 = vaddq_f32(vgL03, vsL03);
@@ -1283,3 +1283,106 @@ template <class S>
   return wd_audio_mix_6ch::RunStereo<S>(ctx, base, s);
 }
 }  // namespace n_839410E0
+
+// Wave 31: IEEE 802.3 CRC32 (poly 0xEDB88320, LUT @ 0x83FF27A0) using ARMv8 hardware crc32 instructions.
+namespace n_82545200 {
+template <class S>
+[[gnu::always_inline]] inline bool Compute(uint8_t* base, uint32_t ptr, int32_t len, S& s, uint64_t& out_r3) {
+  if (!On(kWdHashLookup)) [[unlikely]] return false;
+  if (len <= 0) {
+    s.Hand(kWdHashLookup, 0);
+    out_r3 = 0ull;  // l_r11.s64 = -1; ~l_r11.u64 = 0
+    return true;
+  }
+  const uint32_t n = uint32_t(len);
+  if (!detail::Straight(ptr, n)) [[unlikely]] return false;
+  s.Hand(kWdHashLookup, n);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+  const uint8_t* p = ::banjo::hot::Raw(base, ptr);
+  uint32_t crc = 0xFFFFFFFFu;
+  uint32_t rem = n;
+  while (rem >= 8u) {
+    uint64_t v;
+    std::memcpy(&v, p, 8);
+    crc = __crc32d(crc, v);
+    p += 8;
+    rem -= 8u;
+  }
+  if (rem >= 4u) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    crc = __crc32w(crc, v);
+    p += 4;
+    rem -= 4u;
+  }
+  if (rem >= 2u) {
+    uint16_t v;
+    std::memcpy(&v, p, 2);
+    crc = __crc32h(crc, v);
+    p += 2;
+    rem -= 2u;
+  }
+  if (rem != 0u) {
+    crc = __crc32b(crc, *p);
+  }
+  // Loop zero-extends 32-bit LUT result into r11.u64; PPC `not r3, r11` sets upper 32 bits to 0xFFFFFFFF.
+  out_r3 = ~uint64_t(crc);
+  return true;
+#else
+  return false;
+#endif
+}
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  return Compute(base, ctx.r3.u32, ctx.r4.s32, s, ctx.r3.u64);
+}
+}  // namespace n_82545200
+
+// Wave 31: XDK memmove (234 direct callers; replaces scalar backward overlap loop with std::memmove).
+namespace n_838C82D0 {
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  if (!On(kMemcpy)) [[unlikely]] return false;
+  const uint32_t dst = ctx.r3.u32;
+  const uint32_t src = ctx.r4.u32;
+  const uint32_t n = ctx.r5.u32;
+  if (dst == src || n == 0u) {
+    s.Hand(kMemcpy, 0);
+    return true;
+  }
+  if (!detail::Straight(dst, n) || !detail::Straight(src, n)) [[unlikely]] return false;
+  s.Hand(kMemcpy, n);
+  if (!s.Note(dst, n)) [[unlikely]] return true;
+  ::banjo::hot::Card(base, dst, n);
+  std::memmove(::banjo::hot::Raw(base, dst), ::banjo::hot::Raw(base, src), n);
+  return true;
+}
+}  // namespace n_838C82D0
+
+// Wave 31: 128-byte unaligned VMX block copy loop (#28 in hot_functions.txt).
+namespace n_838EFB80 {
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  if (!On(kMemcpy)) [[unlikely]] return false;
+  const uint32_t dst = ctx.r3.u32;
+  const uint32_t src = ctx.r4.u32;
+  const uint32_t n = ctx.r5.u32;
+  if (n < 128u) {
+    s.Hand(kMemcpy, 0);
+    return true;
+  }
+  if ((dst & 15u) != 0u) [[unlikely]] return false;
+  const uint32_t total = n & ~127u;
+  if (!detail::Straight(dst, total) || !detail::Straight(src, total)) [[unlikely]] return false;
+  if (wd_detail::Overlap(dst, total, src, total)) [[unlikely]] return false;
+  s.Hand(kMemcpy, total);
+  if (!s.Note(dst, total)) [[unlikely]] return true;
+  ::banjo::hot::Card(base, dst, total);
+  std::memcpy(::banjo::hot::Raw(base, dst), ::banjo::hot::Raw(base, src), total);
+  ctx.r3.u64 += total;
+  ctx.r4.u64 += total;
+  ctx.r5.u64 -= total;
+  return true;
+}
+}  // namespace n_838EFB80

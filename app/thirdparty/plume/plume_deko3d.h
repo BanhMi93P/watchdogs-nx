@@ -525,6 +525,7 @@ namespace plume {
         std::vector<std::pair<DkMemBlock, uint32_t>> uploadMemory;
         size_t uploadMemoryUsed = 0;
         bool preambleHasCopies = false;
+        bool preambleHasLeadBarrier = false;
         uint64_t listSerial = 0;
         uint64_t statPreambleUploads = 0;
         bool open = false;

@@ -120,6 +120,14 @@ REXCVAR_DEFINE_STRING(watchdogs_perf_preset, "off", "WatchDogs/Performance",
 REXCVAR_DEFINE_BOOL(watchdogs_disable_paraboloid_reflections, false, "WatchDogs/Performance",
                     "Set CRenderConfig DisableParaboloidReflection=1 when watchdogs_perf_preset != off.")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(watchdogs_disable_depth_prepass, false, "WatchDogs/Performance",
+                    "Set CRenderDepthPassConfig::DepthPassMode (+956) = 0 (none) so opaque/G-buffer passes write depth "
+                    "directly without cloning solid draws into a Z-prepass.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(watchdogs_spots_cast_shadows, true, "WatchDogs/Performance",
+                    "Keep CRenderShadowConfig::SpotsCastShadows (+2076) enabled. false: skip dynamic spotlight shadow "
+                    "map passes while preserving 100% of deferred spotlight lighting.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace {
 
@@ -233,6 +241,13 @@ void StoreCfgF32(u8 *p, u32 off, float v) {
 
 constexpr u32 kGuestRenderConfigGlobalVa = 0x840AB330u;
 constexpr u32 kGuestRendererGlobalVa = 0x840AAC80u;
+constexpr u32 kGuestEngineConfigGlobalVa = 0x84093DD8u;
+constexpr u32 kGuestRealtreeConfigGlobalVa = 0x84096964u;
+constexpr u32 kVtEngineConfig = 0x82157E68u;
+constexpr u32 kVtPhysicConfig = 0x82157E24u;
+constexpr u32 kVtPhysicQuality = 0x82156E14u;
+constexpr u32 kVtRealtreeConfig = 0x8216581Cu;
+constexpr u32 kVtRealtreeSub = 0x82164438u;
 constexpr u32 kVtRenderConfig = 0x821F55E4u;
 constexpr u32 kVtRenderer = 0x821BEDE0u;
 constexpr u32 kVtRainSplashes = 0x821F5454u;
@@ -253,8 +268,12 @@ constexpr u32 kVtDeferredFX = 0x821F5320u;
 std::mutex g_wd_preset_mutex;
 std::atomic<int8_t> g_wd_preset_mode{-1};  // -1 uninit, 0 off, 1 balanced, 2 performance
 std::atomic<int8_t> g_wd_disable_para{-1};
+std::atomic<int8_t> g_wd_disable_depth_prepass{-1};
+std::atomic<int8_t> g_wd_spots_cast_shadows{-1};
 u32 g_wd_patched_cfg = 0;
 u32 g_wd_patched_copy = 0;
+u32 g_wd_patched_engine_cfg = 0;
+u32 g_wd_patched_realtree_cfg = 0;
 float g_wd_expected_lod_scale = -1.0f;
 bool g_wd_sizes_locked = false;
 
@@ -279,6 +298,132 @@ bool WatchdogsDisableParaboloid() {
     g_wd_disable_para.store(v, std::memory_order_relaxed);
   }
   return v != 0;
+}
+
+bool WatchdogsDisableDepthPrepass() {
+  int8_t v = g_wd_disable_depth_prepass.load(std::memory_order_relaxed);
+  if (v < 0) {
+    v = REXCVAR_GET(watchdogs_disable_depth_prepass) ? 1 : 0;
+    g_wd_disable_depth_prepass.store(v, std::memory_order_relaxed);
+  }
+  return v != 0;
+}
+
+bool WatchdogsSpotsCastShadows() {
+  int8_t v = g_wd_spots_cast_shadows.load(std::memory_order_relaxed);
+  if (v < 0) {
+    v = REXCVAR_GET(watchdogs_spots_cast_shadows) ? 1 : 0;
+    g_wd_spots_cast_shadows.store(v, std::memory_order_relaxed);
+  }
+  return v != 0;
+}
+
+bool IsWatchdogsRenderConfigPatched(const u8 *ptr, bool perf, bool disable_paraboloid, bool disable_depth_prepass,
+                                    bool spots_cast_shadows, float expected_lod) {
+  if (!ptr || expected_lod <= 0.0f || u32(LoadCfgI32(ptr, 0)) != kVtRenderConfig)
+    return false;
+  if (LoadCfgI32(ptr, 820 + 96) != 1 || LoadCfgI32(ptr, 1744 + 296) != 0 ||
+      LoadCfgI32(ptr, 1168 + 12) != (disable_paraboloid ? 1 : 0))
+    return false;
+  if (u32(LoadCfgI32(ptr, 1680)) == kVtLodDithering && LoadCfgI32(ptr, 1680 + 12) != 1)
+    return false;
+  if (u32(LoadCfgI32(ptr, 1256)) == kVtVegetation && LoadCfgI32(ptr, 1256 + 28) != 0)
+    return false;
+  if (disable_depth_prepass && u32(LoadCfgI32(ptr, 944)) == kVtDepthPass && LoadCfgI32(ptr, 944 + 12) != 0)
+    return false;
+  if (perf && !spots_cast_shadows && LoadCfgI32(ptr, 1744 + 332) != 0)
+    return false;
+  return std::abs(LoadCfgF32(ptr, 1408 + 60) - expected_lod) < 1e-3f;
+}
+
+bool PatchWatchdogsEngineConfig(u8 *cfg, u32 va, const char *tag, bool perf) {
+  if (!cfg || u32(LoadCfgI32(cfg, 0)) != kVtEngineConfig)
+    return false;
+  if (u32(LoadCfgI32(cfg, 8)) != kVtPhysicConfig || u32(LoadCfgI32(cfg, 44)) != kVtPhysicQuality)
+    return false;
+  const u32 o_sn = u32(LoadCfgI32(cfg, 52)), o_sh = u32(LoadCfgI32(cfg, 56));
+  const u32 o_rn = u32(LoadCfgI32(cfg, 60)), o_rh = u32(LoadCfgI32(cfg, 64));
+  const u32 o_pn = u32(LoadCfgI32(cfg, 68)), o_ph = u32(LoadCfgI32(cfg, 72));
+  const u32 o_bdn = u32(LoadCfgI32(cfg, 76)), o_bdh = u32(LoadCfgI32(cfg, 80));
+  const u32 o_bsn = u32(LoadCfgI32(cfg, 84)), o_bsh = u32(LoadCfgI32(cfg, 88));
+  const float o_tn = LoadCfgF32(cfg, 92), o_th = LoadCfgF32(cfg, 96);
+
+  const u32 n_sn = std::min<u32>(o_sn, perf ? 20u : 30u), n_sh = std::min<u32>(o_sh, perf ? 10u : 15u);
+  const u32 n_rn = std::min<u32>(o_rn, perf ? 6u : 8u), n_rh = std::min<u32>(o_rh, perf ? 3u : 4u);
+  const u32 n_pn = std::min<u32>(o_pn, perf ? 20u : 25u), n_ph = std::min<u32>(o_ph, perf ? 12u : 16u);
+  const u32 n_bdn = std::min<u32>(o_bdn, perf ? 48u : 70u), n_bdh = std::min<u32>(o_bdh, perf ? 24u : 36u);
+  const u32 n_bsn = std::min<u32>(o_bsn, perf ? 16u : 24u), n_bsh = std::min<u32>(o_bsh, perf ? 12u : 20u);
+  const float n_tn = (o_tn > 0.1f) ? std::min(o_tn, perf ? 3.5f : 4.5f) : o_tn;
+  const float n_th = (o_th > 0.1f) ? std::min(o_th, perf ? 5.0f : 6.0f) : o_th;
+
+  const bool changed = (n_sn != o_sn || n_sh != o_sh || n_rn != o_rn || n_rh != o_rh ||
+                        n_pn != o_pn || n_ph != o_ph || n_bdn != o_bdn || n_bdh != o_bdh ||
+                        n_bsn != o_bsn || n_bsh != o_bsh || n_tn != o_tn || n_th != o_th);
+  StoreCfgI32(cfg, 52, i32(n_sn));
+  StoreCfgI32(cfg, 56, i32(n_sh));
+  StoreCfgI32(cfg, 60, i32(n_rn));
+  StoreCfgI32(cfg, 64, i32(n_rh));
+  StoreCfgI32(cfg, 68, i32(n_pn));
+  StoreCfgI32(cfg, 72, i32(n_ph));
+  StoreCfgI32(cfg, 76, i32(n_bdn));
+  StoreCfgI32(cfg, 80, i32(n_bdh));
+  StoreCfgI32(cfg, 84, i32(n_bsn));
+  StoreCfgI32(cfg, 88, i32(n_bsh));
+  StoreCfgF32(cfg, 92, n_tn);
+  StoreCfgF32(cfg, 96, n_th);
+  if (changed || g_wd_patched_engine_cfg != va) {
+    RGPU_INFO("[renut] WatchDogs CEngineConfig::CPhysicConfig {} ({:#010x}): "
+              "Simple {}/{}->{}/{} Ragdoll {}/{}->{}/{} Pickup {}/{}->{}/{} "
+              "BrkDyn {}/{}->{}/{} BrkStat {}/{}->{}/{} PhysMs {:.1f}/{:.1f}->{:.1f}/{:.1f}",
+              tag, va, o_sn, o_sh, n_sn, n_sh, o_rn, o_rh, n_rn, n_rh, o_pn, o_ph, n_pn, n_ph,
+              o_bdn, o_bdh, n_bdn, n_bdh, o_bsn, o_bsh, n_bsn, n_bsh, o_tn, o_th, n_tn, n_th);
+  }
+  return true;
+}
+
+bool PatchWatchdogsRealtreeConfig(u8 *cfg, u32 va, const char *tag, bool perf) {
+  if (!cfg || u32(LoadCfgI32(cfg, 0)) != kVtRealtreeConfig)
+    return false;
+  constexpr u32 kSlots[6] = {12u, 96u, 180u, 264u, 348u, 432u};  // Custom, Ultra, High, Med, Low, Active
+  const bool low_ok = u32(LoadCfgI32(cfg, 348u)) == kVtRealtreeSub;
+  const bool act_ok = u32(LoadCfgI32(cfg, 432u)) == kVtRealtreeSub;
+  if (!low_ok || !act_ok)
+    return false;
+  const float low_leaves = LoadCfgF32(cfg, 348u + 72u);
+  const float act_leaves = LoadCfgF32(cfg, 432u + 72u);
+  const float act_sh_leaves = LoadCfgF32(cfg, 432u + 76u);
+  const u32 low_budget = u32(LoadCfgI32(cfg, 348u + 24u));
+  const u32 act_budget = u32(LoadCfgI32(cfg, 432u + 24u));
+  const bool copy_low = (low_leaves >= 0.05f && low_leaves <= 2.0f &&
+                         std::isfinite(LoadCfgF32(cfg, 348u + 12u)) &&
+                         std::isfinite(LoadCfgF32(cfg, 348u + 16u)));
+  u32 patched_slots = 0;
+  for (u32 off : kSlots) {
+    if (u32(LoadCfgI32(cfg, off)) != kVtRealtreeSub)
+      continue;
+    if (copy_low && off != 348u)
+      std::memcpy(cfg + off + 8u, cfg + 348u + 8u, 76u);
+    const float r_s = LoadCfgF32(cfg, off + 28u);
+    const float r_m = LoadCfgF32(cfg, off + 32u);
+    const float r_l = LoadCfgF32(cfg, off + 36u);
+    if (r_s > (perf ? 1.5f : 2.0f)) StoreCfgF32(cfg, off + 28u, perf ? 1.5f : 2.0f);
+    if (r_m > (perf ? 1.0f : 1.5f)) StoreCfgF32(cfg, off + 32u, perf ? 1.0f : 1.5f);
+    if (r_l > (perf ? 0.5f : 0.75f)) StoreCfgF32(cfg, off + 36u, perf ? 0.5f : 0.75f);
+    const float lv = LoadCfgF32(cfg, off + 72u);
+    const float slv = LoadCfgF32(cfg, off + 76u);
+    if (lv > (perf ? 0.65f : 0.80f)) StoreCfgF32(cfg, off + 72u, perf ? 0.65f : 0.80f);
+    if (slv > (perf ? 0.30f : 0.50f)) StoreCfgF32(cfg, off + 76u, perf ? 0.30f : 0.50f);
+    ++patched_slots;
+  }
+  RGPU_INFO("[renut] WatchDogs CRealtreeConfig {} ({:#010x}) slots={} copyLow={}: "
+            "TreeLOD={:.2f}/{:.2f} PlantLOD={:.2f}/{:.2f} Budget={}/{} "
+            "Leaves {:.2f}->{:.2f} ShLeaves {:.2f}->{:.2f}",
+            tag, va, patched_slots, copy_low ? 1 : 0,
+            LoadCfgF32(cfg, 348u + 12u), LoadCfgF32(cfg, 432u + 12u),
+            LoadCfgF32(cfg, 348u + 16u), LoadCfgF32(cfg, 432u + 16u),
+            low_budget, act_budget, act_leaves, LoadCfgF32(cfg, 432u + 72u),
+            act_sh_leaves, LoadCfgF32(cfg, 432u + 76u));
+  return patched_slots > 0;
 }
 
 bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, bool disable_paraboloid,
@@ -318,8 +463,12 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   const i32 o_dof = LoadCfgI32(cfg, 820 + 32);
   const i32 o_mb = LoadCfgI32(cfg, 820 + 36);
   const i32 o_fxaa = LoadCfgI32(cfg, 820 + 80);
+  const i32 o_depth_mode = (vt_depth == kVtDepthPass) ? LoadCfgI32(cfg, 944 + 12) : -1;
   const i32 o_depth_pass = (vt_depth == kVtDepthPass) ? LoadCfgI32(cfg, 944 + 16) : -1;
   const i32 o_depth_alpha = (vt_depth == kVtDepthPass) ? LoadCfgI32(cfg, 944 + 20) : -1;
+  const i32 o_spots_sh = LoadCfgI32(cfg, 1744 + 332);
+  const bool disable_depth_prepass = WatchdogsDisableDepthPrepass();
+  const bool spots_cast_shadows = WatchdogsSpotsCastShadows();
   const float o_lod = LoadCfgF32(cfg, 1408 + 60);
   const float o_kill = LoadCfgF32(cfg, 1408 + 68);
   const float o_trees = LoadCfgF32(cfg, 1408 + 52);
@@ -379,8 +528,14 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   StoreCfgI32(cfg, 820 + 84, 0);            // UseSSAO
   StoreCfgI32(cfg, 820 + 96, 1);            // FogHalfRes
 
-  // CRenderDepthPassConfig (+944, vt 0x821F4EE4): skip alpha-test discard draws in Z-prepass
+  // CRenderDepthPassConfig (+944, vt 0x821F4EE4): DepthPassMode (+12) is the real runtime Z-prepass gate
+  // (0=none, 1=partial, 2=full); DepthPass (+16) is dead/unread. Skip alpha-test discard draws unconditionally.
+  i32 new_depth_mode = o_depth_mode;
   if (vt_depth == kVtDepthPass) {
+    if (disable_depth_prepass && o_depth_mode != 0) {
+      StoreCfgI32(cfg, 944 + 12, 0);  // DepthPassMode = none (sub_835C84B0 enables G-buffer depth write)
+      new_depth_mode = 0;
+    }
     StoreCfgI32(cfg, 944 + 20, 0);  // DepthPassEnableAlpha
   }
 
@@ -541,8 +696,10 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
     StoreCfgF32(cfg, 1744 + 104 + i * 4, std::max(LoadCfgF32(cfg, 1744 + 104 + i * 4) * csm_min_mul, obj_csm_floor[i]));
     StoreCfgF32(cfg, 1744 + 120 + i * 4, std::max(LoadCfgF32(cfg, 1744 + 120 + i * 4) * csm_min_mul, tree_csm_floor[i]));
   }
-  StoreCfgI32(cfg, 1744 + 368, std::min(LoadCfgI32(cfg, 1744 + 368), perf ? 2 : 4));  // MaxStaticShadowMaps
-  StoreCfgF32(cfg, 1744 + 400, std::max(LoadCfgF32(cfg, 1744 + 400) * (perf ? 2.5f : 1.5f), perf ? 0.15f : 0.08f));
+  if (perf && !spots_cast_shadows)
+    StoreCfgI32(cfg, 1744 + 332, 0);  // SpotsCastShadows (preserves 100% of deferred spotlight lighting)
+  StoreCfgI32(cfg, 1744 + 368, std::min(LoadCfgI32(cfg, 1744 + 368), perf ? 1 : 4));  // MaxStaticShadowMaps
+  StoreCfgF32(cfg, 1744 + 400, std::max(LoadCfgF32(cfg, 1744 + 400) * (perf ? 3.5f : 1.5f), perf ? 0.40f : 0.08f));
   StoreCfgF32(cfg, 1744 + 420, LoadCfgF32(cfg, 1744 + 420) * (perf ? 0.50f : 0.75f));
   StoreCfgI32(cfg, 1744 + 440, perf ? 1 : 0);  // LRShadowDisable
   StoreCfgF32(cfg, 1744 + 492, LoadCfgF32(cfg, 1744 + 492) * (perf ? 0.55f : 0.75f));
@@ -571,7 +728,7 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
             "LeavesRatio {:.2f}->{:.2f} SceneObjMin {:.3f}->{:.3f} BldgSwitch {:.1f}->{:.1f} | "
             "Cascades {}->{} ShMap {}->{} CSM {}->{} FSM {}->{} SoftShadows {}->0 ShBlur {}->0 LRShadowDisable {}->{} "
             "SunRange ({:.1f},{:.1f},{:.1f},{:.1f})->({:.1f},{:.1f},{:.1f},{:.1f}) | "
-            "DepthPass={} DepthAlpha {}->0 NoLodDither={} NoVegDisp={} NoSSS/Hair={}",
+            "DepthMode {}->{} DepthPass={} DepthAlpha {}->0 SpotsSh {}->{} NoLodDither={} NoVegDisp={} NoSSS/Hair={}",
             tag, va, perf ? "performance" : "balanced", allow_tex_size ? 1 : 0,
             o_ssao, o_fog_hr, o_dof, o_mb, o_fxaa, perf ? 0 : 1, disable_paraboloid ? 1 : 0,
             o_lod, new_lod, o_kill, new_kill, o_trees, new_trees, o_leaves, new_leaves,
@@ -580,7 +737,8 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
             o_soft, o_sh_blur, o_lr_dis, perf ? 1 : 0,
             o_sun0, o_sun1, o_sun2, o_sun3,
             n_sun[0], n_sun[1], n_sun[2], n_sun[3],
-            o_depth_pass, o_depth_alpha,
+            o_depth_mode, new_depth_mode, o_depth_pass, o_depth_alpha,
+            o_spots_sh, (perf && !spots_cast_shadows) ? 0 : o_spots_sh,
             vt_dith == kVtLodDithering ? 1 : 0,
             vt_veg == kVtVegetation ? 1 : 0, vt_dfx == kVtDeferredFX ? 1 : 0);
   return true;
@@ -591,13 +749,31 @@ void OnWatchdogsConfigLoaded(uint8_t *base, u32 cfg_va, const char *reason) {
   if (mode == 0 || !IsValidGuestPtrVa(cfg_va))
     return;
   u8 *cfg = base + cfg_va;
-  if (u32(LoadCfgI32(cfg, 0)) != kVtRenderConfig)
+  const u32 vt = u32(LoadCfgI32(cfg, 0));
+  const bool perf = (mode == 2);
+  if (vt == kVtEngineConfig) {
+    std::lock_guard<std::mutex> lock(g_wd_preset_mutex);
+    if (PatchWatchdogsEngineConfig(cfg, cfg_va, reason, perf))
+      g_wd_patched_engine_cfg = cfg_va;
+    return;
+  }
+  if (vt == kVtRealtreeConfig) {
+    std::lock_guard<std::mutex> lock(g_wd_preset_mutex);
+    if (PatchWatchdogsRealtreeConfig(cfg, cfg_va, reason, perf))
+      g_wd_patched_realtree_cfg = cfg_va;
+    return;
+  }
+  if (vt != kVtRenderConfig)
     return;
   std::lock_guard<std::mutex> lock(g_wd_preset_mutex);
-  const bool perf = (mode == 2);
   const bool disable_paraboloid = WatchdogsDisableParaboloid();
+  const bool disable_depth_prepass = WatchdogsDisableDepthPrepass();
+  const bool spots_cast_shadows = WatchdogsSpotsCastShadows();
   // Lock target shadow/reflection sizes synchronously on CConfig::Load and re-stamp identical sizes on CConfig::Reload.
-  if (PatchOneWatchdogsRenderConfig(cfg, cfg_va, reason, perf, disable_paraboloid, true, g_wd_expected_lod_scale)) {
+  if (IsWatchdogsRenderConfigPatched(cfg, perf, disable_paraboloid, disable_depth_prepass, spots_cast_shadows,
+                                     g_wd_expected_lod_scale)) {
+    g_wd_patched_cfg = cfg_va;
+  } else if (PatchOneWatchdogsRenderConfig(cfg, cfg_va, reason, perf, disable_paraboloid, true, g_wd_expected_lod_scale)) {
     g_wd_patched_cfg = cfg_va;
     g_wd_sizes_locked = true;
   }
@@ -607,10 +783,17 @@ void OnWatchdogsConfigLoaded(uint8_t *base, u32 cfg_va, const char *reason) {
     if (u32(LoadCfgI32(rend_ptr, 0)) == kVtRenderer) {
       const u32 copy_va = u32(LoadCfgI32(rend_ptr, 20));
       if (IsValidGuestPtrVa(copy_va) && copy_va != cfg_va) {
-        float ignored = 0.0f;
-        if (PatchOneWatchdogsRenderConfig(base + copy_va, copy_va, "CRenderer::config(sync)", perf,
-                                          disable_paraboloid, true, ignored)) {
+        u8 *copy_ptr = base + copy_va;
+        // Wave 31: guard against double-scaling CRenderer::config when CConfig::Reload only reset global.
+        if (IsWatchdogsRenderConfigPatched(copy_ptr, perf, disable_paraboloid, disable_depth_prepass,
+                                           spots_cast_shadows, g_wd_expected_lod_scale)) {
           g_wd_patched_copy = copy_va;
+        } else {
+          float ignored = 0.0f;
+          if (PatchOneWatchdogsRenderConfig(copy_ptr, copy_va, "CRenderer::config(sync)", perf,
+                                            disable_paraboloid, true, ignored)) {
+            g_wd_patched_copy = copy_va;
+          }
         }
       }
     }
@@ -624,6 +807,8 @@ void TryApplyWatchdogsRenderConfigPreset() {
   std::lock_guard<std::mutex> lock(g_wd_preset_mutex);
   const bool perf = (mode == 2);
   const bool disable_paraboloid = WatchdogsDisableParaboloid();
+  const bool disable_depth_prepass = WatchdogsDisableDepthPrepass();
+  const bool spots_cast_shadows = WatchdogsSpotsCastShadows();
 
   static u32 verify_tick = 0;
 
@@ -638,21 +823,29 @@ void TryApplyWatchdogsRenderConfigPreset() {
     }
   }
 
-  // Periodically verify CRenderConfig wasn't reset by an unhooked reload path.
+  // Periodically verify CRenderConfig / CEngineConfig / CRealtreeConfig weren't reset by UpdateCurrentQuality/reload.
   bool force_recheck = false;
-  if (g_wd_patched_copy != 0 && copy_va == g_wd_patched_copy && g_wd_expected_lod_scale > 0.0f &&
-      (++verify_tick % 60u) == 0u) {
-    if (u8 *copy_ptr = GuestPtr<u8>(copy_va)) {
-      if (u32(LoadCfgI32(copy_ptr, 0)) == kVtRenderConfig &&
-          (LoadCfgI32(copy_ptr, 820 + 96) != 1 || LoadCfgI32(copy_ptr, 1744 + 296) != 0 ||
-           LoadCfgI32(copy_ptr, 1168 + 12) != (disable_paraboloid ? 1 : 0) ||
-           (u32(LoadCfgI32(copy_ptr, 1680)) == kVtLodDithering && LoadCfgI32(copy_ptr, 1680 + 12) != 1) ||
-           (u32(LoadCfgI32(copy_ptr, 1256)) == kVtVegetation && LoadCfgI32(copy_ptr, 1256 + 28) != 0) ||
-           std::abs(LoadCfgF32(copy_ptr, 1408 + 60) - g_wd_expected_lod_scale) > 1e-3f)) {
-        g_wd_patched_cfg = 0;
-        g_wd_patched_copy = 0;
-        force_recheck = true;
+  if ((++verify_tick % 60u) == 0u) {
+    if (g_wd_patched_copy != 0 && copy_va == g_wd_patched_copy && g_wd_expected_lod_scale > 0.0f) {
+      if (u8 *copy_ptr = GuestPtr<u8>(copy_va)) {
+        if (u32(LoadCfgI32(copy_ptr, 0)) == kVtRenderConfig &&
+            !IsWatchdogsRenderConfigPatched(copy_ptr, perf, disable_paraboloid, disable_depth_prepass,
+                                            spots_cast_shadows, g_wd_expected_lod_scale)) {
+          g_wd_patched_cfg = 0;
+          g_wd_patched_copy = 0;
+          force_recheck = true;
+        }
       }
+    }
+    const u32 eng_va = LoadGuestU32(kGuestEngineConfigGlobalVa);
+    if (IsValidGuestPtrVa(eng_va)) {
+      if (u8 *eng_ptr = GuestPtr<u8>(eng_va); PatchWatchdogsEngineConfig(eng_ptr, eng_va, "global(check)", perf))
+        g_wd_patched_engine_cfg = eng_va;
+    }
+    const u32 rt_va = LoadGuestU32(kGuestRealtreeConfigGlobalVa);
+    if (rt_va != g_wd_patched_realtree_cfg && IsValidGuestPtrVa(rt_va)) {
+      if (u8 *rt_ptr = GuestPtr<u8>(rt_va); PatchWatchdogsRealtreeConfig(rt_ptr, rt_va, "global", perf))
+        g_wd_patched_realtree_cfg = rt_va;
     }
   }
 
@@ -661,8 +854,12 @@ void TryApplyWatchdogsRenderConfigPreset() {
 
   const bool allow_sz = g_wd_sizes_locked || (g_wd_patched_copy == 0 && copy_va == 0);
   if (cfg_va != g_wd_patched_cfg && IsValidGuestPtrVa(cfg_va)) {
-    if (PatchOneWatchdogsRenderConfig(GuestPtr<u8>(cfg_va), cfg_va, "global", perf, disable_paraboloid, allow_sz,
-                                      g_wd_expected_lod_scale)) {
+    u8 *cfg_ptr = GuestPtr<u8>(cfg_va);
+    if (IsWatchdogsRenderConfigPatched(cfg_ptr, perf, disable_paraboloid, disable_depth_prepass,
+                                       spots_cast_shadows, g_wd_expected_lod_scale)) {
+      g_wd_patched_cfg = cfg_va;
+    } else if (PatchOneWatchdogsRenderConfig(cfg_ptr, cfg_va, "global", perf, disable_paraboloid, allow_sz,
+                                             g_wd_expected_lod_scale)) {
       g_wd_patched_cfg = cfg_va;
       if (allow_sz)
         g_wd_sizes_locked = true;
@@ -673,14 +870,9 @@ void TryApplyWatchdogsRenderConfigPreset() {
       g_wd_patched_copy = copy_va;
     } else if (u8 *copy_ptr = GuestPtr<u8>(copy_va)) {
       const bool already_scaled =
-          g_wd_patched_cfg != 0 && g_wd_expected_lod_scale > 0.0f &&
-          u32(LoadCfgI32(copy_ptr, 0)) == kVtRenderConfig &&
-          LoadCfgI32(copy_ptr, 820 + 96) == 1 &&
-          LoadCfgI32(copy_ptr, 1744 + 296) == 0 &&
-          LoadCfgI32(copy_ptr, 1168 + 12) == (disable_paraboloid ? 1 : 0) &&
-          (u32(LoadCfgI32(copy_ptr, 1680)) != kVtLodDithering || LoadCfgI32(copy_ptr, 1680 + 12) == 1) &&
-          (u32(LoadCfgI32(copy_ptr, 1256)) != kVtVegetation || LoadCfgI32(copy_ptr, 1256 + 28) == 0) &&
-          std::abs(LoadCfgF32(copy_ptr, 1408 + 60) - g_wd_expected_lod_scale) < 1e-4f;
+          g_wd_patched_cfg != 0 &&
+          IsWatchdogsRenderConfigPatched(copy_ptr, perf, disable_paraboloid, disable_depth_prepass,
+                                         spots_cast_shadows, g_wd_expected_lod_scale);
       if (already_scaled) {
         g_wd_patched_copy = copy_va;
         RGPU_INFO("[renut] WatchDogs CRenderConfig CRenderer::config ({:#010x}) already carries preset (LodScale={:.2f})",

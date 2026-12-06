@@ -869,6 +869,15 @@ bool FetchSpecialised(const PipelineKey &key) {
 // compiled at once on the prebuild worker (no rest), the draws on the generic pipeline meanwhile as before. Same
 // pixels: a pipeline draws the same with its generic or its own variants; only when its own arrive changes. Not for the
 // pipeline list's boot prebuild (no draw has asked for those yet).
+REXCVAR_DEFINE_BOOL(watchdogs_renut_prebuild_cached_only, false, "WatchDogs/GPU",
+                    "Skip uncached cold pipeline-list prebuild jobs (!for_draw) so prebuild never triggers "
+                    "speculative uam compiles during gameplay.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(watchdogs_gpu_fetch_urgent, true, "WatchDogs/GPU",
+                    "Force blocking urgent uam compiles for fetch-specialised for_draw pipelines in PrebuildWorker. "
+                    "false: queue them asynchronously so live draw variants are never starved.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_BOOL(ssasr_gpu_round_urgent, true, "SSASR/GPU",
                     "deko3d renderer: a specialised pipeline a draw asked for (alpha function, plain fetches, 1x, "
                     "stacked 3D, fetch conversion words) compiles its missing shader variants at once on the prebuild "
@@ -1289,19 +1298,29 @@ void PrebuildWorker() {
     g_prebuild.queue.erase(pick_it);
     if (job.stage != Job::Stage::Pending)
       continue;  // the render thread claimed it (TakePrebuilt)
-    job.stage = Job::Stage::Building;
-    ++g_prebuild.building;
     PipelineInputs inputs;
     inputs.vertex_shader = PrebuildShader(static_cast<const ShaderCacheEntry *>(job.key.vertex_shader));
     inputs.pixel_shader = PrebuildShader(static_cast<const ShaderCacheEntry *>(job.key.pixel_shader));
     inputs.layout = &job.layout->layout;
     const bool shaders = inputs.vertex_shader && (!job.key.pixel_shader || inputs.pixel_shader);
     const bool for_draw = job.for_draw;
+    static const bool prebuild_cached_only = REXCVAR_GET(watchdogs_renut_prebuild_cached_only);
+    if (prebuild_cached_only && !for_draw && shaders && !PipelineVariantsCached(job.key, inputs)) {
+      job.pipeline.reset();
+      job.stage = Job::Stage::Done;
+      if (g_prebuild.building == 0 && g_prebuild.queue.empty())
+        g_prebuild.shaders.clear();
+      g_prebuild.done.notify_all();
+      continue;
+    }
+    job.stage = Job::Stage::Building;
+    ++g_prebuild.building;
     // banjo-nx (2026-11-01): a pipeline with the draw's own vertex fetch or patch kind (banjo_gpu_fetch_spec: here the terrain) is
     // built with its own variants, compiled now on this thread (plume::Deko3DSetUrgentVariants); the draws use the generic
     // pipeline meanwhile. Queued in the background, a console run might never get to it (banjo-nx: one variant every 30-40 s).
     // Now requires job.for_draw: unused list entries must not starve real draw builds.
-    const bool fetch_urgent = job.for_draw && FetchSpecialised(job.key);
+    static const bool fetch_urgent_on = REXCVAR_GET(watchdogs_gpu_fetch_urgent);
+    const bool fetch_urgent = fetch_urgent_on && job.for_draw && FetchSpecialised(job.key);
     static const bool round_urgent_on = REXCVAR_GET(ssasr_gpu_round_urgent);  // ssasr-nx (2026-11-25)
     const bool round_urgent = !fetch_urgent && round_urgent_on && job.for_draw && RoundSpecialised(job.key);
     const bool urgent = fetch_urgent || round_urgent;

@@ -235,9 +235,8 @@ namespace plume {
             dkCmdBufClear(uploadCmd);
             uploadMemoryUsed = 0;
             addUploadMemory(0);
-            // One leading Full barrier before the preamble batch ensures any previous list's 3D reads of these textures complete first.
-            dkCmdBufBarrier(uploadCmd, DkBarrier_Full, 0);
             preambleHasCopies = true;
+            preambleHasLeadBarrier = false;
         }
     }
 
@@ -275,6 +274,7 @@ namespace plume {
         listSerial = g_deko3dListSerial.fetch_add(1, std::memory_order_relaxed);  // watchdogs-nx Wave 12
         uploadList = 0;
         preambleHasCopies = false;
+        preambleHasLeadBarrier = false;
         statPreambleUploads = 0;
         sampleMaskSet = 0xFFFFFFFFu;  // port 166
         srgbSet = 0xFFu;  // dmc_devil-nx (Deko3DOptions::srgbRegisterKept): unknown in a new list
@@ -405,7 +405,7 @@ namespace plume {
             uploadList = dkCmdBufFinishList(uploadCmd);
             if (g_deko3dCounts) {
                 Deko3DStats &st = GetDeko3DStats();
-                st.barriersFull.store(st.barriersFull.load(std::memory_order_relaxed) + 2, std::memory_order_relaxed);
+                st.barriersFull.store(st.barriersFull.load(std::memory_order_relaxed) + (preambleHasLeadBarrier ? 2u : 1u), std::memory_order_relaxed);
                 st.barriersImageInvalidate.store(st.barriersImageInvalidate.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             }
         }
@@ -2019,6 +2019,10 @@ namespace plume {
             if (Deko3DGetOptions().preambleUploads && !isTarget && b->desc.heapType == RenderHeapType::UPLOAD &&
                 t->usedInList != listSerial) {
                 ensureUploadCmd();
+                if (!preambleHasLeadBarrier && (t->usedInList != 0 || t->preambleList != 0)) {
+                    dkCmdBufBarrier(uploadCmd, DkBarrier_Full, 0);
+                    preambleHasLeadBarrier = true;
+                }
                 markUsed(dstLoc.texture, 0);
                 t->preambleList = listSerial;
                 GetDeko3DStats().copyUpload.store(GetDeko3DStats().copyUpload.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);

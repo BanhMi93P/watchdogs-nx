@@ -1780,7 +1780,10 @@ inline uint64_t ChangedGroups(uint64_t dirty, const u8 *bytes, const u8 *shadow,
   marks = 0;
   const uint64_t tag_states = uint64_t(device->m_Pending[2]), tag_fetch = uint64_t(device->m_Pending[3]),
                  tag_misc = uint64_t(device->m_Pending[4]);
-  const uint64_t tagged = native::TagChunks(tag_states, tag_fetch, tag_misc) & kReadTouchBits;
+  const uint64_t tagged =
+      (native::TagChunks(tag_states, tag_fetch, tag_misc) | native::TouchBits(0x2A70, 26) |
+       native::TouchBits(0x2B34, 8)) &
+      kReadTouchBits;
   const uint64_t vs = c.vs | uint64_t(device->m_Pending[0]);
   const uint64_t ps = c.ps | uint64_t(device->m_Pending[1]);
   c.vs = c.ps = 0;
@@ -2005,7 +2008,9 @@ bool StagingOn() {
   marks = 0;
   const uint64_t st = uint64_t(device->m_Pending[2]), ft = uint64_t(device->m_Pending[3]),
                  mt = uint64_t(device->m_Pending[4]);  // (N18's census reads them after the clear below)
-  const uint64_t tagged = native::TagChunks(st, ft, mt) & kReadTouchBits;
+  const uint64_t tagged =
+      (native::TagChunks(st, ft, mt) | native::TouchBits(0x2A70, 26) | native::TouchBits(0x2B34, 8)) &
+      kReadTouchBits;
   const uint64_t vs = c.vs | uint64_t(device->m_Pending[0]);
   const uint64_t ps = c.ps | uint64_t(device->m_Pending[1]);
   c.vs = c.ps = 0;

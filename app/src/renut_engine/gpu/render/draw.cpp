@@ -1911,7 +1911,8 @@ private:
 };
 
 struct CachedStream {
-  uint64_t whole_seen = UINT64_MAX;  // banjo-nx (2026-10-26, stage 2): g_flush_serial its whole range was clean from
+  uint64_t whole_seen = UINT64_MAX;     // banjo-nx (2026-10-26, stage 2): g_flush_serial its whole range was clean from
+  uint64_t whole_checked = UINT64_MAX;  // Wave 31: last g_flush_serial WholeRangeHeld scanned cards in
   uint64_t hash = 0;  // guest bytes at the last conversion, or of the copy
   u32 stable = 0;     // flushes in a row that converted the same bytes
   u32 drops = 0;      // copies dropped because the guest bytes changed
@@ -6886,7 +6887,8 @@ struct IndexKeyHash {
   }
 };
 struct CachedIndices {
-  uint64_t whole_seen = UINT64_MAX;  // banjo-nx (2026-10-26, stage 2): as CachedStream's
+  uint64_t whole_seen = UINT64_MAX;     // banjo-nx (2026-10-26, stage 2): as CachedStream's
+  uint64_t whole_checked = UINT64_MAX;  // Wave 31: last g_flush_serial WholeRangeHeld scanned cards in
   uint64_t hash = 0;
   u32 stable = 0;  // frames in a row the range hashed the same
   u32 drops = 0;   // copies dropped because the guest range changed
@@ -7614,7 +7616,7 @@ uint64_t BoundStreamsHash() {
 // Unleashed census), so a whole buffer's copy is made once the store cards show it unwritten for kWholeStableFlushes
 // kicks, and proven at each kick's first use as the range copies are (or dropped, and the draw takes the ranges).
 // ---------------------------------------------------------------------------
-constexpr uint64_t kWholeStableFlushes = 2;
+constexpr uint64_t kWholeStableFlushes = 3;
 constexpr u32 kWholeIndexPrimitive = 0x80000000u;  // a whole index buffer's key (not a draw's range)
 
 // A copy proven for this kick (the range copies' rule: the cards, or the exact hash); false when it is gone.
@@ -7635,6 +7637,7 @@ bool ProveStreamCopy(const StreamKey &key, CachedStream &c) {
         c.stable = 0;
         c.checked_frame = UINT64_MAX;
         c.whole_seen = UINT64_MAX;
+        c.whole_checked = UINT64_MAX;
         c.dynamic = ++c.drops >= kMaxCacheDrops;
         return false;
       }
@@ -7663,6 +7666,7 @@ bool ProveIndexCopy(const IndexKey &key, CachedIndices &c) {
         c.stable = 0;
         c.checked_frame = UINT64_MAX;
         c.whole_seen = UINT64_MAX;
+        c.whole_checked = UINT64_MAX;
         c.dynamic = ++c.drops >= kMaxCacheDrops;
         return false;
       }
@@ -7677,10 +7681,18 @@ bool ProveIndexCopy(const IndexKey &key, CachedIndices &c) {
 
 // Whether a whole range is due its copy: unwritten (the cards) since 'seen', kWholeStableFlushes kicks ago or more;
 // 'seen' restarts when it was written.
-bool WholeRangeHeld(const u8 *data, size_t bytes, uint64_t &seen) {
-  if (seen == UINT64_MAX || !PagesClean(data, bytes, seen)) {
+bool WholeRangeHeld(const u8 *data, size_t bytes, uint64_t &seen, uint64_t &checked) {
+  if (seen == UINT64_MAX) {
     seen = g_flush_serial;
+    checked = g_flush_serial;
     return false;
+  }
+  if (checked != g_flush_serial) {
+    checked = g_flush_serial;
+    if (!PagesClean(data, bytes, seen)) {
+      seen = g_flush_serial;
+      return false;
+    }
   }
   return g_flush_serial >= seen + kWholeStableFlushes;
 }
@@ -7825,8 +7837,7 @@ const FetchPoolEntry *FetchPoolCopy(const u8 *src, u32 size) {
   if (e.dynamic || e.looked == g_flush_serial || !banjo::renut_gpu::StoreCardsOn() ||
       !banjo::renut_gpu::ExactStreamsOn())
     return nullptr;
-  if (!WholeRangeHeld(src, size, e.seen)) {
-    e.looked = g_flush_serial;
+  if (!WholeRangeHeld(src, size, e.seen, e.looked)) {
     return nullptr;
   }
   if (g_stream_cache_bytes + size > banjo::renut_gpu::StreamCacheMaxBytes(kStreamCacheMaxBytes)) {
@@ -7957,7 +7968,7 @@ bool BoundStreamHostRange(const GuestDevice &device, u32 fetch_index, const u8 *
     return false;
   const u32 cpu_base = vb_words[0] & ~3u;
   const u32 vb_size = vb_words[1] & 0x3FFFFFCu;
-  if (cpu_base < 0x20000000u || !vb_size || vb_size > (32u << 20))
+  if (cpu_base < 0x20000000u || !vb_size || vb_size > (8u << 20))
     return false;
   const u32 gpu_base = d3d::CpuToGpuAddress(cpu_base);
   const u32 vb_lead = (fetch_lead && gpu_base >= 256 && vb_size + 256u <= kMaxFetchCopyBytes) ? 256u : 0u;
@@ -8149,11 +8160,13 @@ bool WholeOverlapsLive(const StreamKey &key, const u8 *lo, const u8 *hi) {
 struct WholeSighting {
   uint64_t hash = 0;
   uint64_t seen = UINT64_MAX;
+  uint64_t checked = UINT64_MAX;
+  u8 dirty_streak = 0;
 };
 constexpr u32 kWholeSightingSlots = 16384;
 WholeSighting g_whole_sightings[kWholeSightingSlots];
 
-CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs) {
+CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs, bool *out_dirty = nullptr) {
   WholeLastStream &last = g_whole_last_stream[key.stream % kMaxVertexStreams];
   if (!last.c || !(last.key == key)) {
     const size_t kh = StreamKeyHash{}(key);
@@ -8166,16 +8179,30 @@ CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs) 
       if (ws.hash != tag) {
         ws.hash = tag;
         ws.seen = g_flush_serial;
+        ws.checked = g_flush_serial;
+        ws.dirty_streak = 1;
         return WholeMiss<CachedStream>(kWhyStreamWritten);
       }
+      if (ws.checked == g_flush_serial) {
+        if (out_dirty && ws.seen == g_flush_serial && ws.dirty_streak >= 2)
+          *out_dirty = true;
+        return WholeMiss<CachedStream>(kWhyStreamWritten);
+      }
+      ws.checked = g_flush_serial;
       if (!PagesClean(key.guest, size_t(key.count) * key.stride, ws.seen)) {
         ws.seen = g_flush_serial;
+        if (ws.dirty_streak < 255u)
+          ++ws.dirty_streak;
+        if (out_dirty && ws.dirty_streak >= 2)
+          *out_dirty = true;
         return WholeMiss<CachedStream>(kWhyStreamWritten);
       }
+      ws.dirty_streak = 0;
       if (g_flush_serial < ws.seen + kWholeStableFlushes)
         return WholeMiss<CachedStream>(kWhyStreamWritten);
       existing = g_stream_memo.Make(g_stream_cache, key, kh);
       existing->second.whole_seen = ws.seen;
+      existing->second.whole_checked = g_flush_serial;
     }
     last = {key, &existing->second};
   }
@@ -8186,7 +8213,7 @@ CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs) 
     return ProveStreamCopy(key, c) ? &c : WholeMiss<CachedStream>(kWhyStreamDropped);
   if (c.dynamic || !banjo::renut_gpu::StoreCardsOn() || !banjo::renut_gpu::ExactStreamsOn())
     return WholeMiss<CachedStream>(kWhyStreamDynamic);
-  if (!WholeRangeHeld(key.guest, size_t(key.count) * key.stride, c.whole_seen))
+  if (!WholeRangeHeld(key.guest, size_t(key.count) * key.stride, c.whole_seen, c.whole_checked))
     return WholeMiss<CachedStream>(kWhyStreamWritten);
   const u32 bytes = key.count * hs.host_stride;
   // sasrt-nx (2026-12-02, sasrt_whole_no_overlap): not a copy of what a live whole copy mostly holds already, for a
@@ -8251,7 +8278,7 @@ CachedIndices *WholeIndexCopy(const IndexKey &key) {
   if (c.dynamic || !banjo::renut_gpu::StoreCardsOn() || !banjo::renut_gpu::ExactStreamsOn())
     return WholeMiss<CachedIndices>(kWhyIndexDynamic);
   const size_t guest_bytes = size_t(key.count) * (key.is32 ? 4 : 2);
-  if (!WholeRangeHeld(key.src, guest_bytes, c.whole_seen))
+  if (!WholeRangeHeld(key.src, guest_bytes, c.whole_seen, c.whole_checked))
     return WholeMiss<CachedIndices>(kWhyIndexWritten);
   const u32 bytes = u32(guest_bytes);
   if (!WholeCopyFits(bytes)) {
@@ -8882,8 +8909,10 @@ bool WholeRepeatHit(const GuestDevice &device, const DrawCall &call, const Shade
 
 bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs,
                       const u32 *shader_strides, const HostVertexLayout &layout, uint64_t layout_hash, Geometry &g,
-                      CachedStream *copies[kMaxVertexStreams]) {
+                      CachedStream *copies[kMaxVertexStreams], u32 *dynamic_written_mask = nullptr) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kWholeGeometry);  // blur-nx (2026-11-17)
+  if (dynamic_written_mask)
+    *dynamic_written_mask = 0;
   g_whole_why_last = kWhyKind;
   static const bool on = REXCVAR_GET(banjo_renut_whole_buffers);
   // A/B target 22 (banjo_renut_ab_targets) turns it off for a half.
@@ -9063,8 +9092,11 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
   u32 first_miss_why = kWhyCount;
   for (u32 i = 0; i < key_count; ++i) {
     const u32 stream = key_streams[i];
-    CachedStream *c = WholeStreamCopy(keys[i], layout.streams[stream]);
+    bool stream_dirty = false;
+    CachedStream *c = WholeStreamCopy(keys[i], layout.streams[stream], &stream_dirty);
     if (!c) {
+      if (stream_dirty && dynamic_written_mask)
+        *dynamic_written_mask |= (1u << stream);
       if (all_streams) {
         all_streams = false;
         first_miss_why = g_whole_why_last;
@@ -9187,8 +9219,8 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
 }
 bool WholeGeometryLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs,
                          const u32 *shader_strides, const HostVertexLayout &layout, uint64_t layout_hash, Geometry &g,
-                         CachedStream *copies[kMaxVertexStreams]) {
-  if (WholeGeometryTry(device, call, vs, shader_strides, layout, layout_hash, g, copies))
+                         CachedStream *copies[kMaxVertexStreams], u32 *dynamic_written_mask = nullptr) {
+  if (WholeGeometryTry(device, call, vs, shader_strides, layout, layout_hash, g, copies, dynamic_written_mask))
     return true;
   ++g_whole_why[g_whole_why_last];
   return false;
@@ -9323,7 +9355,7 @@ bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies
 bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs,
                  const u32 *shader_strides, const HostVertexLayout &layout, uint64_t layout_hash,
                  const Geometry &g, const GpuStreams &gpu_streams, const StreamSource *sources = nullptr,
-                 CachedStream *const *partial_whole = nullptr) {
+                 CachedStream *const *partial_whole = nullptr, u32 dynamic_written_mask = 0) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kBindStreams);  // blur-nx (2026-11-17)
   plume::RenderCommandList *cmd = State().command_list;
   g_bound_stream_count = 0;
@@ -9389,7 +9421,10 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     const bool dumped = stream_dump && StreamDumpLog(vs, stream, src, hs, guest, first, count, call);
     // bangaio-nx (2026-10-29, banjo_renut_stream_second_sighting): none on a range's first sighting; it converts below as
     // a fresh entry's draw does, uncached.
-    CachedStream *const cached = queued && src.stride && !src.held ? RangeEntry(key) : nullptr;  // sasrt-nx: a kept export's is not cached
+    const bool skip_range_entry =
+        ((dynamic_written_mask >> stream) & 1u) != 0u && first == 0u && count == src.vertex_count;
+    CachedStream *const cached =
+        queued && src.stride && !src.held && !skip_range_entry ? RangeEntry(key) : nullptr;  // sasrt-nx: a kept export's is not cached
     if (cached) {
       cached->last_used = g_stream_cache_frame;
       if (cached->copy && banjo::renut_gpu::ExactStreamsOn()) {
@@ -12800,16 +12835,20 @@ GeometryObject *FindGeometryObject(GeometrySlot<kWords> *table, u32 slots, std::
       if (g_geometry_objects_made.load(std::memory_order_relaxed) >= kGeometryObjects)
         return nullptr;  // full: avoid shared sighting stores & CAS contention across recording cores
       if (sightings) {
-        const u32 tag = (uint32_t(h >> 32) & ~3u) | 4u;
+        // Wave 31: require 3 DISTINCT frames (not 3 draws in one frame) so multi-pass dynamic ring VBs
+        // (shadow + depth + G-buffer) never saturate g_geometry_objects[kGeometryObjects].
+        const u32 tag = (uint32_t(h >> 32) & 0xFFFFC000u) | 0x4000u;
+        const u32 f12 = (u32(__atomic_load_n(&g_stream_cache_frame, __ATOMIC_RELAXED)) & 0xFFFu) << 2;
         std::atomic<u32> &seen = sightings[h & (kGeoSightingSlots - 1)];
         const u32 cur = seen.load(std::memory_order_relaxed);
-        if ((cur & ~3u) != tag) {
-          seen.store(tag | 1u, std::memory_order_relaxed);
+        if ((cur & 0xFFFFC000u) != tag) {
+          seen.store(tag | f12 | 1u, std::memory_order_relaxed);
           return nullptr;
         }
         const u32 hits = cur & 3u;
         if (hits < 3u) {
-          seen.store(tag | (hits + 1u), std::memory_order_relaxed);
+          if ((cur & 0x3FFCu) != f12)
+            seen.store(tag | f12 | (hits + 1u), std::memory_order_relaxed);
           return nullptr;
         }
       }
@@ -15141,8 +15180,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
 #else
   const bool reads_vertex_id = true;
 #endif
+  u32 whole_dirty_mask = 0;
   const bool whole = WholeGeometryLocked(device, call, *vs, shader_strides, declaration->layout,
-                                         declaration->layout_hash, geometry, whole_copies);
+                                         declaration->layout_hash, geometry, whole_copies, &whole_dirty_mask);
   if (!whole && !PrepareGeometry(device, call, geometry, !reads_vertex_id))
     return FastMiss(kFastGeometry);
   // banjo-nx (2026-10-27, render thread night, A/B 30): a whole-buffer draw whose vertex shader never reads the vertex
@@ -16183,10 +16223,10 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
                                 geometry.zero_stride_mask)
             : export_streams ? !BindStreams(device, call, *vs, shader_strides, declaration->layout,
                                             declaration->layout_hash, geometry, export_gpu_streams, nullptr,
-                                            whole_copies)
+                                            whole_copies, whole_dirty_mask)
                              : !BindStreams(device, call, *vs, shader_strides, declaration->layout,
                                             declaration->layout_hash, geometry, GpuStreams{}, nullptr,
-                                            whole_copies))
+                                            whole_copies, whole_dirty_mask))
     return -1;
   if (targets_changed || (key_inputs && banjo::renut_gpu::DiagGpuShadersOn()) || SasrtProfileVsOn())
     f.profile_label = UINT32_MAX;  // the label reads the targets (and with the shaders' breakdown the shader and key)
@@ -18580,13 +18620,18 @@ bool PingPongCoverLocked(const GuestDevice &device, const DrawCall &call, const 
                          const VertexDeclarationRecord *declaration, const u32 *shader_strides, const Targets &t,
                          plume::RenderRect &cover) {
   constexpr uint64_t kFullScreenVs = 0xA2FA447B39FB3C75ull;
+  constexpr uint64_t kWdRectVs = 0xF8C8C9385D039F4Aull;   // verified GLSL: in.xy * c74.xy + c74.zw, z=0, w=1
+  constexpr uint64_t kWdFlipYVs = 0x793395BDBC0250CAull;  // verified GLSL: (in.x, -in.y), z=0, w=1
+  const bool is_wd_rect = vs.hash == kWdRectVs;
+  const bool is_wd_flipy = vs.hash == kWdFlipYVs;
+  const bool is_fs_vs = vs.hash == kFullScreenVs || is_wd_rect || is_wd_flipy;
   // (The game draws its rectangle from memory it passes with the call, DrawPrimitiveUP: GetStreamSource gives the copy taken
   // at the call, which is what the GPU reads.)
-  if (vs.hash != kFullScreenVs || call.primitive != kRectangleList || call.indexed || call.count != 3 ||
+  if (!is_fs_vs || call.primitive != kRectangleList || call.indexed || call.count != 3 ||
       call.tessellation || t.color_count != 1 || !t.colors[0] || t.colors[0]->depth ||
-      t.colors[0]->samples != plume::RenderSampleCount::COUNT_1 || t.colors[0]->scale.Factor() != 1.0f || !declaration) {
+      t.colors[0]->samples != plume::RenderSampleCount::COUNT_1 || !declaration) {
     static u32 logged = 0;  // diagnostic: the first refusals of the full-screen shader, with what the test compared
-    if (vs.hash == kFullScreenVs && LogLimited(logged, 12))
+    if (is_fs_vs && LogLimited(logged, 12))
       RGPU_INFO("[renut] post ping-pong: cover refused: vs {:016X} prim {} indexed {} count {} tess {} colours {} depth {} "
                 "samples {} scale {} declaration {}", vs.hash, call.primitive, call.indexed, call.count,
                 call.tessellation, t.color_count, t.color_count && t.colors[0] ? t.colors[0]->depth : false,
@@ -18598,6 +18643,12 @@ bool PingPongCoverLocked(const GuestDevice &device, const DrawCall &call, const 
     return PingPongWhy(1);
   const d3d::Device &dev = device.dev();
   const d3d::ControlPacket &cp = dev.m_ControlPacket;
+  const float c74x = is_wd_rect ? float(dev.m_Constants.VertexShaderF[74][0]) : 1.0f;
+  const float c74y = is_wd_rect ? float(dev.m_Constants.VertexShaderF[74][1]) : (is_wd_flipy ? -1.0f : 1.0f);
+  const float c74z = is_wd_rect ? float(dev.m_Constants.VertexShaderF[74][2]) : 0.0f;
+  const float c74w = is_wd_rect ? float(dev.m_Constants.VertexShaderF[74][3]) : 0.0f;
+  if (!std::isfinite(c74x) || !std::isfinite(c74y) || !std::isfinite(c74z) || !std::isfinite(c74w))
+    return PingPongWhy(8);
   const u32 color_control = u32(cp.ColorControl);
   if (((color_control & 8u) && (color_control & 7u) != 7u) || ((color_control >> 4) & 1u))
     return PingPongWhy(2);  // an alpha test that can fail, or alpha to coverage
@@ -18625,7 +18676,8 @@ bool PingPongCoverLocked(const GuestDevice &device, const DrawCall &call, const 
     const u8 *v = src.data + size_t(call.start_vertex + i) * src.stride;
     const u32 xw = (u32(v[0]) << 24) | (u32(v[1]) << 16) | (u32(v[2]) << 8) | v[3];
     const u32 yw = (u32(v[4]) << 24) | (u32(v[5]) << 16) | (u32(v[6]) << 8) | v[7];
-    const float x = std::bit_cast<float>(xw), y = std::bit_cast<float>(yw);
+    const float ix = std::bit_cast<float>(xw), iy = std::bit_cast<float>(yw);
+    const float x = ix * c74x + c74z, y = iy * c74y + c74w;
     if ((x != -1.0f && x != 1.0f) || (y != -1.0f && y != 1.0f)) {
       // ssasr-nx (2026-11-28, diagnostic): the corners the game drew instead (the post passes' refusals: item 3).
       static u32 corner_logged = 0;
@@ -18663,6 +18715,10 @@ bool PingPongCoverLocked(const GuestDevice &device, const DrawCall &call, const 
   r = std::min(r, int32_t(t.colors[0]->width));
   b = std::min(b, int32_t(t.colors[0]->height));
   if (r <= l || b <= tp)
+    return PingPongWhy(9);
+  // Scaled targets (e.g. 540p = 0.75x) allow colour-only ping-pong hand-over only on exact full-target overwrite.
+  if (t.colors[0]->scale.Factor() != 1.0f &&
+      (l != 0 || tp != 0 || r != int32_t(t.colors[0]->width) || b != int32_t(t.colors[0]->height)))
     return PingPongWhy(9);
   cover = plume::RenderRect(l, tp, r, b);
   return true;
@@ -19569,8 +19625,9 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   u32 tessellation[4] = {};
   // banjo-nx (2026-10-26, API-level stage 2): from whole-buffer copies when every stream and the indices have one.
   CachedStream *whole_copies[kMaxVertexStreams] = {};
+  u32 whole_dirty_mask = 0;
   const bool whole = WholeGeometryLocked(device, call, *vs, shader_strides, declaration->layout,
-                                         declaration->layout_hash, geometry, whole_copies);
+                                         declaration->layout_hash, geometry, whole_copies, &whole_dirty_mask);
   whole_seq = whole ? index_hint.seq : 0;  // banjo-nx (2026-10-26, stage 4): see likely_whole
   if (whole) {
     ++g_whole_draws;
@@ -20206,7 +20263,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
 
   if (whole ? !BindWholeStreams(declaration->layout, whole_copies, geometry.whole_base, geometry.zero_stride_mask)
             : !BindStreams(device, call, *vs, shader_strides, declaration->layout, declaration->layout_hash, geometry,
-                           gpu_streams, stream_sources, whole_copies)) {
+                           gpu_streams, stream_sources, whole_copies, whole_dirty_mask)) {
     return false;
   }
 #if defined(PLUME_DEKO3D)
@@ -22612,13 +22669,17 @@ REXCVAR_DEFINE_BOOL(ssasr_handover_pingpong, false, "SSASR/GPU",
                     "pixel of a rect gives the image to the destination, the rest copied (same texels; A/B 303). false: "
                     "those resolves drawn")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(watchdogs_color_handover_pingpong, false, "WatchDogs/GPU",
+                    "deko3d renderer: strictly colour-only ping-pong resolve hand-over using verified Watch Dogs "
+                    "fullscreen VS hashes (depth targets excluded; scaled targets require exact full-target cover).")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool SsasrPingPongOn() {
-  static const bool on = REXCVAR_GET(ssasr_handover_pingpong) && IsDeko3D();
+  static const bool on = (REXCVAR_GET(ssasr_handover_pingpong) || REXCVAR_GET(watchdogs_color_handover_pingpong)) && IsDeko3D();
   const int ab = banjo::renut_gpu::g_ab_off_plain;
   return on && ab != 303 && ab != 421 && ab != 450;
 }
 bool SsasrPingPongKeyOn() {  // port 454
-  static const bool on = REXCVAR_GET(ssasr_handover_pingpong) && IsDeko3D();
+  static const bool on = (REXCVAR_GET(ssasr_handover_pingpong) || REXCVAR_GET(watchdogs_color_handover_pingpong)) && IsDeko3D();
   return on;
 }
 // ssasr-nx (2026-12-01, the shader-cost goal's batch 2; A/B 318): the ping-pong's row hand-over (above) for one

@@ -2510,20 +2510,46 @@ void AdvanceTextureFrameLocked() {
   static const int32_t cap_mb = REXCVAR_GET(watchdogs_texture_cache_cap_mb);
   if (cap_mb > 0 && IsDeko3D() && g_frame % kColdCheckFrames == 0) {
     const uint64_t cap_bytes = uint64_t(cap_mb) << 20;
-    if (plume::GetDeko3DStats().imageBytes > cap_bytes) {
+    const uint64_t cur_bytes = plume::GetDeko3DStats().imageBytes;
+    if (cur_bytes > cap_bytes) {
       DropParkedTexturesLocked();
-      std::vector<u32> stale;
+      struct StaleTex {
+        u32 va;
+        uint64_t used_frame;
+        uint64_t est_bytes;
+      };
+      std::vector<StaleTex> stale;
       for (const auto &[va, t] : g_textures) {
         if (!t || t->gpu_written)
           continue;
-        if (g_frame - t->used_frame >= 180u)
-          stale.push_back(va);
+        if (g_frame - t->used_frame >= 600u) {
+          const uint64_t est = std::max<uint64_t>(
+              t->sample_known ? (uint64_t(t->sample_sizes[0]) + uint64_t(t->sample_sizes[1]))
+                              : (uint64_t(t->alloc_width) * uint64_t(t->alloc_height)),
+              4096u);
+          stale.push_back({va, t->used_frame, est});
+        }
       }
-      for (u32 va : stale)
-        ReleaseHostTextureLocked(va);
       if (!stale.empty()) {
+        std::sort(stale.begin(), stale.end(),
+                  [](const StaleTex &a, const StaleTex &b) { return a.used_frame < b.used_frame; });
+        const uint64_t target_reclaim = (cur_bytes - cap_bytes) + (32ull << 20);
+        uint64_t reclaimed = 0;
+        size_t evicted = 0;
+        for (const StaleTex &s : stale) {
+          ReleaseHostTextureLocked(s.va);
+          reclaimed += s.est_bytes;
+          ++evicted;
+          if (reclaimed >= target_reclaim)
+            break;
+        }
         plume::Deko3DReleaseEmptyImageChunks(false);
         plume::Deko3DRegionGiveBack();
+        static uint32_t cap_logged = 0;
+        if (cap_logged++ < 32) {
+          RGPU_INFO("Textures: cache cap {} MB (imageBytes {} MB) evicted {}/{} stale (>=600f) textures (~{} MB est)",
+                    cap_mb, cur_bytes >> 20, evicted, stale.size(), reclaimed >> 20);
+        }
       }
     }
   }

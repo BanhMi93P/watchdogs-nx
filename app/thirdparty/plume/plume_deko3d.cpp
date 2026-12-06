@@ -2831,9 +2831,24 @@ namespace plume {
                         break;
                     const uint64_t now = armTicksToNs(armGetSystemTick());
                     if (compileRestUntilNs <= now) {
+                        // Wave 31: strict priority after rest:
+                        // 1) live-draw async variants (stuck on generic fallback),
+                        // 2) background async variants,
+                        // 3) non-draw-waiting urgent prebuild compiles,
+                        // 4) oldest remaining queued job.
                         pick = std::find_if(compileQueue.begin(), compileQueue.end(), [](const CompileJob *j) {
-                            return !j->async && j->urgent;
+                            return j->async && !j->background;
                         });
+                        if (pick == compileQueue.end()) {
+                            pick = std::find_if(compileQueue.begin(), compileQueue.end(), [](const CompileJob *j) {
+                                return j->async;
+                            });
+                        }
+                        if (pick == compileQueue.end()) {
+                            pick = std::find_if(compileQueue.begin(), compileQueue.end(), [](const CompileJob *j) {
+                                return !j->async && j->urgent;
+                            });
+                        }
                         if (pick == compileQueue.end())
                             pick = compileQueue.begin();
                         break;
@@ -3040,13 +3055,18 @@ namespace plume {
         job.urgent = t_urgentVariants;  // banjo-nx (2026-11-20): no compile rest (see the uam loop)
         // banjo-nx (2026-10-18): the waiting thread's priority, lent to the uam thread while it waits (the render
         // thread must not wait behind the game's threads for a low-priority compile).
+        // Only draw-waiting compiles jump ahead of async live-draw jobs and lend waiter priority.
         s32 waiterPriority = 0;
-        bool lend = g_deko3dOptions.compilePriority > 0 && R_SUCCEEDED(svcGetThreadPriority(&waiterPriority, CUR_THREAD_HANDLE));
+        bool lend = job.drawWaits && g_deko3dOptions.compilePriority > 0 &&
+                    R_SUCCEEDED(svcGetThreadPriority(&waiterPriority, CUR_THREAD_HANDLE));
         const uint64_t waitStart = armTicksToNs(armGetSystemTick());
         {
             std::lock_guard<std::mutex> lock(compileMutex);
-            // banjo-nx (2026-10-21): ahead of the background compiles (a draw waits for this one).
-            auto at = std::find_if(compileQueue.begin(), compileQueue.end(), [](const CompileJob *j) { return j->async; });
+            auto at = job.drawWaits
+                          ? std::find_if(compileQueue.begin(), compileQueue.end(),
+                                         [](const CompileJob *j) { return j->async || !j->drawWaits; })
+                          : std::find_if(compileQueue.begin(), compileQueue.end(),
+                                         [](const CompileJob *j) { return !j->async && !j->drawWaits; });
             compileQueue.insert(at, &job);
             // 2026-10-23: against the priority the uam thread has (the one asked may have been refused).
             lend = lend && compileThreadHandle != 0 && waiterPriority < compileBasePriority;
@@ -3376,13 +3396,19 @@ namespace plume {
     // mask drops them), the alpha function (903: SharedConstants.alpha_test_func), the tessellation kind (904), the
     // vertex shader's outputs (905: all written) and the pixel shader's zero inputs (906: read, zero), early depth (909:
     // after the shader). The configuration's (907, 908, 910-913) stay: skin-once (913) writes rows other draws read.
+    static bool isConfigSpec(uint32_t id) {
+        return id == 907 || id == 908 || (id >= 910 && id <= 914) || id == 925 || id == 927 ||
+               id == 928 || id == 930 || id == 975 || id == 976;
+    }
+
     static bool genericDrops(uint32_t id) {
-        // banjo-nx (2026-10-31): 920-923, the tessellated draws' fetch types (banjo_gpu_fetch_spec): the generic variant
-        // reads them at run time, the same values.
-        // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec): 929, the user clip distance (written by default; the draws that set
-        // the clip slot off ignore it).
+        // Pure runtime-fold specializations: leaving them at their default reads the same values from SharedConstants
+        // at run time. Visual/config constants (907, 908, 910-914, 924, 925, 927, 928, 930, 975, 976, 990) stay kept.
         return (id >= 1000 && id <= 1255) || id == 900 || id == 901 || id == 903 || id == 904 || id == 905 || id == 906 ||
-               id == 909 || (id >= 920 && id <= 923) || id == 929;
+               id == 909 || (id >= 920 && id <= 923) || id == 926 || id == 929 || id == 932 ||
+               (id >= 934 && id <= 945) || (id >= 950 && id <= 973) || id == 977 || (id >= 980 && id <= 984) ||
+               (id >= 1308 && id <= 1347) || (id >= 1350 && id <= 1355) || (id >= 1360 && id <= 1378) ||
+               (id >= 1389 && id <= 1395) || (id >= 1400 && id <= 1410);
     }
 
     void Deko3DSetBackgroundThread(bool background) { t_backgroundThread = background; }
@@ -3623,6 +3649,20 @@ namespace plume {
                     kept.push_back(specConstants[i]);
             }
             g_deko3dStats.variantFallbacks++;
+            // Probe cached fallback tiers before allowing any synchronous throwaway hybrid compile.
+            if (const DkShader *cached = loadVariant(base, kept.data(), uint32_t(kept.size()), nullptr, true))
+                return cached;
+            if (!kept.empty()) {
+                std::vector<RenderSpecConstant> cfgOnly;
+                for (const RenderSpecConstant &sc : kept) {
+                    if (isConfigSpec(sc.index))
+                        cfgOnly.push_back(sc);
+                }
+                if (cfgOnly.size() < kept.size()) {
+                    if (const DkShader *bare = loadVariant(base, cfgOnly.data(), uint32_t(cfgOnly.size()), nullptr, true))
+                        return bare;
+                }
+            }
             return loadVariant(base, kept.data(), uint32_t(kept.size()), nullptr);
         };
         bool failed = false;
