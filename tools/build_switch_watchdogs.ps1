@@ -33,6 +33,7 @@ if ($Reconfigure -or -not (Test-Path -LiteralPath (Join-Path $bdir 'CMakeCache.t
         "-DCMAKE_TOOLCHAIN_FILE=$toolchainFwd" `
         "-DREXSDK_DIR=$sdkFwd" `
         -DREXGLUE_SWITCH_NVK=OFF `
+        -DREX_THREADING_HORIZON_WAITS=ON `
         -DBANJO_RENUT_RENDERER=ON `
         -DWATCHDOGS_RENUT_HOOKS=ON `
         -DKATAMARI_RENUT_HOOKS=OFF `

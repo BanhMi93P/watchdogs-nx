@@ -80,7 +80,8 @@ enum : uint32_t {
   kWdLockFreePool = 8,
   kWdHashLookup = 9,
   kWdAudioDeint = 10,
-  kNatives = 11
+  kWdAudioMix = 11,
+  kNatives = 12
 };
 extern uint8_t g_state[kNatives];
 uint8_t Init(uint32_t which);

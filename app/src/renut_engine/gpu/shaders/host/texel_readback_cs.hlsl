@@ -31,5 +31,10 @@ RWByteAddressBuffer g_Words : register(u0, space1);
 void main(uint3 id : SV_DispatchThreadID)
 {
     const float4 texel = g_Textures[NonUniformResourceIndex(g_Push.textureIndex)].Load(int3(0, 0, 0));
-    g_Words.Store(g_Push.destOffset, asuint(texel.r));
+    if (g_Push.pad0 == 4u)
+        g_Words.Store4(g_Push.destOffset, asuint(texel));
+    else if (g_Push.pad0 == 2u)
+        g_Words.Store2(g_Push.destOffset, asuint(texel.rg));
+    else
+        g_Words.Store(g_Push.destOffset, asuint(texel.r));
 }

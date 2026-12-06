@@ -39,6 +39,42 @@ namespace wd_detail {
   return __builtin_bswap32(out);
 }
 
+#if defined(__aarch64__)
+[[gnu::always_inline]] inline uint32x4_t CopyFloat32BitsAny4(uint32x4_t raw_be) {
+  const uint32x4_t u = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(raw_be)));
+  const uint32x4_t mag = vandq_u32(u, vdupq_n_u32(0x7FFFFFFFu));
+  const uint32x4_t is_zero = vceqq_u32(mag, vdupq_n_u32(0u));
+  const uint32x4_t is_norm = vcltq_u32(vsubq_u32(mag, vdupq_n_u32(0x00800000u)), vdupq_n_u32(0x7F000000u));
+  if (vminvq_u32(vorrq_u32(is_zero, is_norm)) != 0u) [[likely]]
+    return raw_be;
+  alignas(16) uint32_t lanes[4];
+  vst1q_u32(lanes, raw_be);
+  for (int i = 0; i < 4; ++i)
+    lanes[i] = CopyFloat32BitsAny(lanes[i]);
+  return vld1q_u32(lanes);
+}
+#endif
+
+[[gnu::always_inline]] inline float LoadF32(const uint8_t* p) {
+  uint32_t v;
+  std::memcpy(&v, p, 4);
+  v = __builtin_bswap32(v);
+  float f;
+  std::memcpy(&f, &v, 4);
+  return f;
+}
+
+[[gnu::always_inline]] inline void StoreF32(uint8_t* p, float f) {
+  uint32_t v;
+  std::memcpy(&v, &f, 4);
+  v = __builtin_bswap32(v);
+  std::memcpy(p, &v, 4);
+}
+
+[[gnu::always_inline]] inline bool Overlap(uint32_t a, uint32_t n, uint32_t b, uint32_t m) {
+  return uint64_t(a) < uint64_t(b) + m && uint64_t(b) < uint64_t(a) + n;
+}
+
 }  // namespace wd_detail
 
 // sub_838C7698 - XDK short/medium memcpy: r3 = dst, r4 = src, r5 = n.
@@ -406,16 +442,93 @@ template <bool kInterleave, class C, class S>
       uint32_t* tmp_u32 = reinterpret_cast<uint32_t*>(::banjo::hot::Raw(base, buf_tmp));
       if constexpr (kInterleave) {
         // sub_8398BAB8: planar src[c * frames + j] -> interleaved tmp[j * ch + c]
-        uint32_t* dst_p = tmp_u32;
-        for (uint32_t j = 0; j < frames; ++j) {
+        uint32_t j = 0;
+#if defined(__aarch64__)
+        if (ch == 2u) {
+          const uint32_t* p0 = src_u32;
+          const uint32_t* p1 = src_u32 + frames;
+          for (; j + 4u <= frames; j += 4u) {
+            uint32x4x2_t v;
+            v.val[0] = wd_detail::CopyFloat32BitsAny4(vld1q_u32(p0 + j));
+            v.val[1] = wd_detail::CopyFloat32BitsAny4(vld1q_u32(p1 + j));
+            vst2q_u32(tmp_u32 + j * 2u, v);
+          }
+        } else if (ch == 4u) {
+          const uint32_t* p0 = src_u32;
+          const uint32_t* p1 = src_u32 + frames;
+          const uint32_t* p2 = src_u32 + frames * 2u;
+          const uint32_t* p3 = src_u32 + frames * 3u;
+          for (; j + 4u <= frames; j += 4u) {
+            uint32x4x4_t v;
+            v.val[0] = wd_detail::CopyFloat32BitsAny4(vld1q_u32(p0 + j));
+            v.val[1] = wd_detail::CopyFloat32BitsAny4(vld1q_u32(p1 + j));
+            v.val[2] = wd_detail::CopyFloat32BitsAny4(vld1q_u32(p2 + j));
+            v.val[3] = wd_detail::CopyFloat32BitsAny4(vld1q_u32(p3 + j));
+            vst4q_u32(tmp_u32 + j * 4u, v);
+          }
+        } else if (ch == 3u) {
+          const uint32_t* p0 = src_u32;
+          const uint32_t* p1 = src_u32 + frames;
+          const uint32_t* p2 = src_u32 + frames * 2u;
+          for (; j + 4u <= frames; j += 4u) {
+            uint32x4x3_t v;
+            v.val[0] = wd_detail::CopyFloat32BitsAny4(vld1q_u32(p0 + j));
+            v.val[1] = wd_detail::CopyFloat32BitsAny4(vld1q_u32(p1 + j));
+            v.val[2] = wd_detail::CopyFloat32BitsAny4(vld1q_u32(p2 + j));
+            vst3q_u32(tmp_u32 + j * 3u, v);
+          }
+        } else if (ch == 1u) {
+          for (; j + 4u <= frames; j += 4u)
+            vst1q_u32(tmp_u32 + j, wd_detail::CopyFloat32BitsAny4(vld1q_u32(src_u32 + j)));
+        }
+#endif
+        uint32_t* dst_p = tmp_u32 + j * ch;
+        for (; j < frames; ++j) {
           for (uint32_t c = 0; c < ch; ++c) {
             *dst_p++ = wd_detail::CopyFloat32BitsAny(src_u32[c * frames + j]);
           }
         }
       } else {
         // sub_8398BB80: interleaved src[j * ch + c] -> planar tmp[c * frames + j]
-        const uint32_t* src_p = src_u32;
-        for (uint32_t j = 0; j < frames; ++j) {
+        uint32_t j = 0;
+#if defined(__aarch64__)
+        if (ch == 2u) {
+          uint32_t* d0 = tmp_u32;
+          uint32_t* d1 = tmp_u32 + frames;
+          for (; j + 4u <= frames; j += 4u) {
+            const uint32x4x2_t v = vld2q_u32(src_u32 + j * 2u);
+            vst1q_u32(d0 + j, wd_detail::CopyFloat32BitsAny4(v.val[0]));
+            vst1q_u32(d1 + j, wd_detail::CopyFloat32BitsAny4(v.val[1]));
+          }
+        } else if (ch == 4u) {
+          uint32_t* d0 = tmp_u32;
+          uint32_t* d1 = tmp_u32 + frames;
+          uint32_t* d2 = tmp_u32 + frames * 2u;
+          uint32_t* d3 = tmp_u32 + frames * 3u;
+          for (; j + 4u <= frames; j += 4u) {
+            const uint32x4x4_t v = vld4q_u32(src_u32 + j * 4u);
+            vst1q_u32(d0 + j, wd_detail::CopyFloat32BitsAny4(v.val[0]));
+            vst1q_u32(d1 + j, wd_detail::CopyFloat32BitsAny4(v.val[1]));
+            vst1q_u32(d2 + j, wd_detail::CopyFloat32BitsAny4(v.val[2]));
+            vst1q_u32(d3 + j, wd_detail::CopyFloat32BitsAny4(v.val[3]));
+          }
+        } else if (ch == 3u) {
+          uint32_t* d0 = tmp_u32;
+          uint32_t* d1 = tmp_u32 + frames;
+          uint32_t* d2 = tmp_u32 + frames * 2u;
+          for (; j + 4u <= frames; j += 4u) {
+            const uint32x4x3_t v = vld3q_u32(src_u32 + j * 3u);
+            vst1q_u32(d0 + j, wd_detail::CopyFloat32BitsAny4(v.val[0]));
+            vst1q_u32(d1 + j, wd_detail::CopyFloat32BitsAny4(v.val[1]));
+            vst1q_u32(d2 + j, wd_detail::CopyFloat32BitsAny4(v.val[2]));
+          }
+        } else if (ch == 1u) {
+          for (; j + 4u <= frames; j += 4u)
+            vst1q_u32(tmp_u32 + j, wd_detail::CopyFloat32BitsAny4(vld1q_u32(src_u32 + j)));
+        }
+#endif
+        const uint32_t* src_p = src_u32 + j * ch;
+        for (; j < frames; ++j) {
           for (uint32_t c = 0; c < ch; ++c) {
             tmp_u32[c * frames + j] = wd_detail::CopyFloat32BitsAny(*src_p++);
           }
@@ -466,3 +579,335 @@ template <class C, class S>
   return audio_deint::TransposeAudio<false, C, S>(ctx, base, s);
 }
 }  // namespace n_8398BB80
+
+// sub_8241A750 - XDK vectorized XMemSet: r3 = dst, r4 = fill_byte, r5 = n.
+// Saves r29-r31 & lr at [r1-32, r1-4), leaves r3/r29/r30/r31 untouched, fills [dst, dst+n) with r4.u8.
+namespace n_8241A750 {
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
+  if (!On(kMemset)) [[unlikely]] return false;
+  if (ctx.r5.u64 >> 32) [[unlikely]] return false;
+  const uint32_t dst = ctx.r3.u32, n = ctx.r5.u32;
+  const uint32_t slot = ctx.r1.u32 - 32u;
+  if (!detail::Straight(slot, 28u)) [[unlikely]] return false;
+  if (n != 0u) {
+    if (!detail::Straight(dst, n) || wd_detail::Overlap(dst, n, slot, 28u)) [[unlikely]] return false;
+  }
+  s.Hand(kMemset, n);
+  if (!s.Note(slot, 28u)) [[unlikely]] return true;
+  wd_detail::Store64(base, slot, ctx.r29.u64);
+  wd_detail::Store64(base, slot + 8u, ctx.r30.u64);
+  wd_detail::Store64(base, slot + 16u, ctx.r31.u64);
+  wd_detail::Store32(base, slot + 24u, uint32_t(ctx.lr));
+  if (n == 0u) return true;
+  if (!s.Note(dst, n)) [[unlikely]] return true;
+  ::banjo::hot::Card(base, dst, n);
+  uint8_t* d = ::banjo::hot::Raw(base, dst);
+  if (n <= 64u) {
+    detail::FillSmall(d, ctx.r4.u8, n);
+  } else {
+    std::memset(d, int(ctx.r4.u8), n);
+  }
+  return true;
+}
+
+}  // namespace n_8241A750
+
+// sub_839414D8 (float32 -> float32) and sub_839437E0 (int16 PCM -> float32):
+// Dare/XAudio2 ramped 1/2/4-channel gain mixers (pure leaf VMX loops).
+namespace wd_audio_mix {
+
+template <bool kPcm16, class S>
+[[gnu::always_inline]] inline bool Run(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
+  if (!On(kWdAudioMix)) [[unlikely]] return false;
+  const uint32_t params = ctx.r3.u32;
+  const uint32_t r1_orig = ctx.r1.u32;
+  const uint32_t stack_lo = r1_orig - 64u;
+  if (!detail::Straight(params, 40u) || !detail::Straight(stack_lo, 64u)) [[unlikely]] return false;
+
+  uint32_t src = wd_detail::Load32(base, params + 0u);
+  uint32_t dst = wd_detail::Load32(base, params + 4u);
+  const uint32_t gain_ptr = wd_detail::Load32(base, params + 8u);
+  const uint32_t step_ptr = wd_detail::Load32(base, params + 12u);
+  uint32_t count = wd_detail::Load32(base, params + 20u);
+  const uint32_t mode = wd_detail::Load32(base, params + 24u);
+  const int32_t accum = int32_t(wd_detail::Load32(base, params + 32u));
+  const int32_t mono_flag = int32_t(wd_detail::Load32(base, params + 36u));
+
+  const bool is_mode1 = (mono_flag != 0) || (mode == 1u);
+  if (!is_mode1 && mode != 2u && mode != 4u) [[unlikely]] return false;
+  if ((dst & 3u) != 0u) [[unlikely]] return false;
+  if constexpr (kPcm16) {
+    if ((src & 1u) != 0u) [[unlikely]] return false;
+  }
+
+  const uint32_t gain_span = is_mode1 ? 4u : (mode == 2u ? 16u : 64u);
+  if (!detail::Straight(gain_ptr, gain_span)) [[unlikely]] return false;
+  if (step_ptr != 0u && !detail::Straight(step_ptr, gain_span)) [[unlikely]] return false;
+  if (count > 0x0FFFFFFFu) [[unlikely]] return false;
+  const uint32_t src_bytes = count * (kPcm16 ? 2u : 4u);
+  const uint32_t dst_bytes = count * 4u;
+  if (count != 0u) {
+    if (!detail::Straight(src, src_bytes) || !detail::Straight(dst, dst_bytes)) [[unlikely]] return false;
+    if (wd_detail::Overlap(dst, dst_bytes, stack_lo, 64u)) [[unlikely]] return false;
+    if constexpr (kPcm16) {
+      if (wd_detail::Overlap(dst, dst_bytes, src, src_bytes)) [[unlikely]] return false;
+    } else {
+      if (dst != src && wd_detail::Overlap(dst, dst_bytes, src, src_bytes)) [[unlikely]] return false;
+    }
+  }
+
+  s.Hand(kWdAudioMix, count);
+
+  // Build initial 4-lane gain (g) and per-4-sample step (st) vectors identically to PPC prologue.
+  float gv[4], sv[4];
+  const uint8_t* gp = ::banjo::hot::Raw(base, gain_ptr);
+  const uint8_t* sp = step_ptr ? ::banjo::hot::Raw(base, step_ptr) : nullptr;
+  if (is_mode1) {
+    const uint32_t g0_raw = rex::ppc::QuietSingleBits(wd_detail::Load32(base, gain_ptr));
+    float g0;
+    std::memcpy(&g0, &g0_raw, 4);
+    if (!sp) {
+      gv[0] = gv[1] = gv[2] = gv[3] = g0;
+      sv[0] = sv[1] = sv[2] = sv[3] = 0.0f;
+    } else {
+      ctx.fpscr.disableFlushMode();
+      const double ds = double(wd_detail::LoadF32(sp));
+      const double dg = double(wd_detail::LoadF32(gp));
+      const float g1 = float(dg + ds);
+      const float g2 = float(REX_FMADDS(ds, 2.0, dg));
+      const float g3 = float(REX_FMADDS(ds, 3.0, dg));
+      const float s4 = float(ds * 4.0);
+      gv[0] = g0;
+      gv[1] = g1;
+      gv[2] = g2;
+      gv[3] = g3;
+      sv[0] = sv[1] = sv[2] = sv[3] = s4;
+    }
+  } else if (mode == 2u) {
+    const uint32_t g0_raw = rex::ppc::QuietSingleBits(wd_detail::Load32(base, gain_ptr));
+    const uint32_t g1_raw = rex::ppc::QuietSingleBits(wd_detail::Load32(base, gain_ptr + 12u));
+    float g0, g1;
+    std::memcpy(&g0, &g0_raw, 4);
+    std::memcpy(&g1, &g1_raw, 4);
+    if (!sp) {
+      gv[0] = gv[2] = g0;
+      gv[1] = gv[3] = g1;
+      sv[0] = sv[1] = sv[2] = sv[3] = 0.0f;
+    } else {
+      ctx.fpscr.disableFlushMode();
+      const double ds0 = double(wd_detail::LoadF32(sp));
+      const double ds1 = double(wd_detail::LoadF32(sp + 12));
+      const double dg0 = double(wd_detail::LoadF32(gp));
+      const double dg1 = double(wd_detail::LoadF32(gp + 12));
+      const float s2_0 = float(ds0 * 2.0);
+      const float s2_1 = float(ds1 * 2.0);
+      gv[0] = g0;
+      gv[1] = g1;
+      gv[2] = float(ds0 + dg0);
+      gv[3] = float(ds1 + dg1);
+      sv[0] = sv[2] = s2_0;
+      sv[1] = sv[3] = s2_1;
+    }
+  } else {
+    for (uint32_t i = 0; i < 4u; ++i) {
+      const uint32_t gr = rex::ppc::QuietSingleBits(wd_detail::Load32(base, gain_ptr + i * 20u));
+      std::memcpy(&gv[i], &gr, 4);
+      if (sp) {
+        const uint32_t sr = rex::ppc::QuietSingleBits(wd_detail::Load32(base, step_ptr + i * 20u));
+        std::memcpy(&sv[i], &sr, 4);
+      } else {
+        sv[i] = 0.0f;
+      }
+    }
+  }
+
+  // Match red-zone stack stores so guarded runs stay byte-identical.
+  if (!s.Note(stack_lo, 64u)) [[unlikely]] return true;
+  uint8_t* st_raw = ::banjo::hot::Raw(base, stack_lo);
+  for (uint32_t i = 0; i < 4u; ++i) {
+    wd_detail::StoreF32(st_raw + i * 4u, gv[i]);
+    wd_detail::StoreF32(st_raw + 16u + i * 4u, sv[i]);
+  }
+  wd_detail::StoreF32(st_raw + 32u, 1.0f);
+  std::memset(st_raw + 36u, 0, 12u);
+  wd_detail::Store64(base, r1_orig - 16u, ctx.r30.u64);
+  wd_detail::Store64(base, r1_orig - 8u, ctx.r31.u64);
+
+  if (count == 0u) return true;
+  if (!s.Note(dst, dst_bytes)) [[unlikely]] return true;
+  ::banjo::hot::Card(base, dst, dst_bytes);
+
+  const uint8_t* sp_cur = ::banjo::hot::Raw(base, src);
+  uint8_t* dp_cur = ::banjo::hot::Raw(base, dst);
+
+  auto step_scalar = [&]() {
+    float sample;
+    if constexpr (kPcm16) {
+      uint16_t raw;
+      std::memcpy(&raw, sp_cur, 2);
+      const int16_t s16 = int16_t(__builtin_bswap16(raw));
+      sample = float(int32_t(s16)) * (1.0f / 32768.0f);
+      sp_cur += 2;
+    } else {
+      sample = wd_detail::LoadF32(sp_cur);
+      sp_cur += 4;
+    }
+    float res = sample * gv[0];
+    if (accum != 0)
+      res = res + wd_detail::LoadF32(dp_cur);
+    wd_detail::StoreF32(dp_cur, res);
+    dp_cur += 4;
+    const float next_g = gv[0] + sv[0];
+    gv[0] = gv[1];
+    gv[1] = gv[2];
+    gv[2] = gv[3];
+    gv[3] = next_g;
+    const float s0 = sv[0];
+    sv[0] = sv[1];
+    sv[1] = sv[2];
+    sv[2] = sv[3];
+    sv[3] = s0;
+  };
+
+  ctx.fpscr.enableFlushMode();
+  if ((dst & 0x3Cu) != 0u && count > 15u) {
+    uint32_t d_align = dst;
+    while ((d_align & 0x3Cu) != 0u) {
+      step_scalar();
+      d_align += 4u;
+      --count;
+    }
+  }
+
+  const uint32_t blocks = count >> 4;
+  if (blocks != 0u) {
+    count &= 15u;
+#if defined(__aarch64__)
+    auto load_f32x4 = [](const uint8_t* p) { return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p))); };
+    auto store_f32x4 = [](uint8_t* p, float32x4_t v) { vst1q_u8(p, vrev32q_u8(vreinterpretq_u8_f32(v))); };
+#if defined(REX_VMX_FUSED_MADD)
+    auto madd = [](float32x4_t a, float32x4_t g, float32x4_t b) { return vfmaq_f32(b, a, g); };
+#else
+    auto madd = [](float32x4_t a, float32x4_t g, float32x4_t b) { return vaddq_f32(vmulq_f32(a, g), b); };
+#endif
+    float32x4_t vg = vld1q_f32(gv);
+    const float32x4_t vs = vld1q_f32(sv);
+    if (accum != 0) {
+      for (uint32_t b = 0; b < blocks; ++b) {
+        float32x4_t a0, a1, a2, a3;
+        if constexpr (kPcm16) {
+          const int16x8_t q0 = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8(sp_cur)));
+          const int16x8_t q1 = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8(sp_cur + 16)));
+          a0 = vcvtq_n_f32_s32(vmovl_s16(vget_low_s16(q0)), 15);
+          a1 = vcvtq_n_f32_s32(vmovl_s16(vget_high_s16(q0)), 15);
+          a2 = vcvtq_n_f32_s32(vmovl_s16(vget_low_s16(q1)), 15);
+          a3 = vcvtq_n_f32_s32(vmovl_s16(vget_high_s16(q1)), 15);
+          sp_cur += 32;
+        } else {
+          a0 = load_f32x4(sp_cur);
+          a1 = load_f32x4(sp_cur + 16);
+          a2 = load_f32x4(sp_cur + 32);
+          a3 = load_f32x4(sp_cur + 48);
+          sp_cur += 64;
+        }
+        const float32x4_t d0 = load_f32x4(dp_cur);
+        const float32x4_t d1 = load_f32x4(dp_cur + 16);
+        const float32x4_t d2 = load_f32x4(dp_cur + 32);
+        const float32x4_t d3 = load_f32x4(dp_cur + 48);
+        const float32x4_t r0 = madd(a0, vg, d0);
+        vg = vaddq_f32(vg, vs);
+        const float32x4_t r1 = madd(a1, vg, d1);
+        vg = vaddq_f32(vg, vs);
+        const float32x4_t r2 = madd(a2, vg, d2);
+        vg = vaddq_f32(vg, vs);
+        const float32x4_t r3 = madd(a3, vg, d3);
+        vg = vaddq_f32(vg, vs);
+        store_f32x4(dp_cur, r0);
+        store_f32x4(dp_cur + 16, r1);
+        store_f32x4(dp_cur + 32, r2);
+        store_f32x4(dp_cur + 48, r3);
+        dp_cur += 64;
+      }
+    } else {
+      for (uint32_t b = 0; b < blocks; ++b) {
+        float32x4_t a0, a1, a2, a3;
+        if constexpr (kPcm16) {
+          const int16x8_t q0 = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8(sp_cur)));
+          const int16x8_t q1 = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8(sp_cur + 16)));
+          a0 = vcvtq_n_f32_s32(vmovl_s16(vget_low_s16(q0)), 15);
+          a1 = vcvtq_n_f32_s32(vmovl_s16(vget_high_s16(q0)), 15);
+          a2 = vcvtq_n_f32_s32(vmovl_s16(vget_low_s16(q1)), 15);
+          a3 = vcvtq_n_f32_s32(vmovl_s16(vget_high_s16(q1)), 15);
+          sp_cur += 32;
+        } else {
+          a0 = load_f32x4(sp_cur);
+          a1 = load_f32x4(sp_cur + 16);
+          a2 = load_f32x4(sp_cur + 32);
+          a3 = load_f32x4(sp_cur + 48);
+          sp_cur += 64;
+        }
+        const float32x4_t r0 = vmulq_f32(a0, vg);
+        vg = vaddq_f32(vg, vs);
+        const float32x4_t r1 = vmulq_f32(a1, vg);
+        vg = vaddq_f32(vg, vs);
+        const float32x4_t r2 = vmulq_f32(a2, vg);
+        vg = vaddq_f32(vg, vs);
+        const float32x4_t r3 = vmulq_f32(a3, vg);
+        vg = vaddq_f32(vg, vs);
+        store_f32x4(dp_cur, r0);
+        store_f32x4(dp_cur + 16, r1);
+        store_f32x4(dp_cur + 32, r2);
+        store_f32x4(dp_cur + 48, r3);
+        dp_cur += 64;
+      }
+    }
+    vst1q_f32(gv, vg);
+#else
+    for (uint32_t b = 0; b < blocks; ++b) {
+      for (uint32_t v = 0; v < 4u; ++v) {
+        float a[4];
+        for (uint32_t k = 0; k < 4u; ++k) {
+          if constexpr (kPcm16) {
+            uint16_t raw;
+            std::memcpy(&raw, sp_cur + k * 2u, 2);
+            a[k] = float(int32_t(int16_t(__builtin_bswap16(raw)))) * (1.0f / 32768.0f);
+          } else {
+            a[k] = wd_detail::LoadF32(sp_cur + k * 4u);
+          }
+        }
+        sp_cur += kPcm16 ? 8 : 16;
+        for (uint32_t k = 0; k < 4u; ++k) {
+          float res = a[k] * gv[k];
+          if (accum != 0)
+            res = res + wd_detail::LoadF32(dp_cur + k * 4u);
+          wd_detail::StoreF32(dp_cur + k * 4u, res);
+          gv[k] = gv[k] + sv[k];
+        }
+        dp_cur += 16;
+      }
+    }
+#endif
+  }
+
+  while (count-- > 0u)
+    step_scalar();
+  return true;
+}
+
+}  // namespace wd_audio_mix
+
+namespace n_839414D8 {
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  return wd_audio_mix::Run<false, S>(ctx, base, s);
+}
+}  // namespace n_839414D8
+
+namespace n_839437E0 {
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  return wd_audio_mix::Run<true, S>(ctx, base, s);
+}
+}  // namespace n_839437E0

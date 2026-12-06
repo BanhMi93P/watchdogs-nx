@@ -118,6 +118,7 @@ uint64_t StreamObjectHash(const u32 key[6]);
 GeometryObject *FindStreamObjectAt(uint64_t hash, const u32 key[6]);
 uint64_t IndexObjectHash(const u32 key[3]);
 GeometryObject *FindIndexObjectAt(uint64_t hash, const u32 key[3]);
+bool GeometryObjectsFull();
 bool LookupTablesOn();  // banjo_renut_record_lookups (command_buffers.cpp RecordResources' batched lookups and memos)
 // banjo-nx (2026-10-28, ARM audit): Replay's stream, a stage further for the resources: an object's lines the draw reads
 // (a geometry object's key line and answers, a texture object's answer lines), an op ahead; then, at the op's own

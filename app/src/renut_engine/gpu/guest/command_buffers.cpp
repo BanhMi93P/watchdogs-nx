@@ -1922,11 +1922,15 @@ struct ResourceMemo {
     u32 ib[3] = {};
     GeometryObject *obj = nullptr;
   };
+  static inline GeometryObject *NoGeoSentinel() { return reinterpret_cast<GeometryObject *>(uintptr_t(1)); }
   struct L2 {
-    static constexpr u32 kTexL2 = 1024, kStreamL2 = 1024, kIbL2 = 256;
-    Tex tex[kTexL2];
-    Geo stream[kStreamL2];
-    Ib ib[kIbL2];
+    static constexpr u32 kTexL2Sets = 1024, kStreamL2Sets = 1024, kIbL2Sets = 512;
+    Tex tex[kTexL2Sets][2];
+    Geo stream[kStreamL2Sets][2];
+    Ib ib[kIbL2Sets][2];
+    u8 tex_rr[kTexL2Sets] = {};
+    u8 stream_rr[kStreamL2Sets] = {};
+    u8 ib_rr[kIbL2Sets] = {};
   };
   Tex tex[d3d::kTextureFetchSlots];
   Geo stream[16];
@@ -1939,16 +1943,16 @@ struct ResourceMemo {
     return *l2;
   }
   static inline u32 TexL2Idx(u32 va, const u32 h[6]) {
-    static_assert(L2::kTexL2 == 1024);
+    static_assert(L2::kTexL2Sets == 1024);
     return ((va * 0x9E3779B1u) ^ (h[0] * 0x85EBCA6Bu) ^ (h[2] * 0xC2B2AE35u)) >> 22;
   }
   static inline u32 StreamL2Idx(const u32 k[6]) {
-    static_assert(L2::kStreamL2 == 1024);
+    static_assert(L2::kStreamL2Sets == 1024);
     return ((k[0] * 0x9E3779B1u) ^ (k[1] * 0x85EBCA6Bu) ^ (k[2] * 0xC2B2AE35u) ^ (k[3] * 0x27D4EB2Fu)) >> 22;
   }
   static inline u32 IbL2Idx(const u32 k[3]) {
-    static_assert(L2::kIbL2 == 256);
-    return ((k[0] * 0x9E3779B1u) ^ (k[1] * 0x85EBCA6Bu) ^ (k[2] * 0xC2B2AE35u)) >> 24;
+    static_assert(L2::kIbL2Sets == 512);
+    return ((k[0] * 0x9E3779B1u) ^ (k[1] * 0x85EBCA6Bu) ^ (k[2] * 0xC2B2AE35u)) >> 23;
   }
   // banjo-nx (2026-10-28, ARM audit): the 10 s line's counts, the device's thread's alone (a load and a store; shared
   // counters took an exclusive-access loop and moved their line between the two recording threads' cores at every op).
@@ -2082,12 +2086,18 @@ void PlanResources(ResourcePlan &p, const u8 *device, uint64_t plain_dirty, OpKi
         object_mask |= 1u << s;
         ++memo_hits;
       } else if (l2) {
-        const ResourceMemo::Geo &e = l2->stream[ResourceMemo::StreamL2Idx(key)];
-        if (e.obj && SameWords<6>(e.key, key)) {
-          std::memcpy(memo->stream[s].key, key, 24);
-          memo->stream[s].obj = e.obj;
-          stream_objects[s] = e.obj;
-          object_mask |= 1u << s;
+        const auto &ways = l2->stream[ResourceMemo::StreamL2Idx(key)];
+        const ResourceMemo::Geo *hit =
+            (ways[0].obj && SameWords<6>(ways[0].key, key))
+                ? &ways[0]
+                : ((ways[1].obj && SameWords<6>(ways[1].key, key)) ? &ways[1] : nullptr);
+        if (hit) {
+          if (hit->obj != ResourceMemo::NoGeoSentinel()) {
+            std::memcpy(memo->stream[s].key, key, 24);
+            memo->stream[s].obj = hit->obj;
+            stream_objects[s] = hit->obj;
+            object_mask |= 1u << s;
+          }
           ++memo_hits;
         } else if (batch) {
           stream_hash[s] = StreamObjectHash(key);
@@ -2106,11 +2116,17 @@ void PlanResources(ResourcePlan &p, const u8 *device, uint64_t plain_dirty, OpKi
         index_object = memo->ib_obj;
         ++memo_hits;
       } else if (l2) {
-        const ResourceMemo::Ib &e = l2->ib[ResourceMemo::IbL2Idx(head.ib)];
-        if (e.obj && SameWords<3>(e.ib, head.ib)) {
-          std::memcpy(memo->ib, head.ib, 12);
-          memo->ib_obj = e.obj;
-          index_object = e.obj;
+        const auto &ways = l2->ib[ResourceMemo::IbL2Idx(head.ib)];
+        const ResourceMemo::Ib *hit =
+            (ways[0].obj && SameWords<3>(ways[0].ib, head.ib))
+                ? &ways[0]
+                : ((ways[1].obj && SameWords<3>(ways[1].ib, head.ib)) ? &ways[1] : nullptr);
+        if (hit) {
+          if (hit->obj != ResourceMemo::NoGeoSentinel()) {
+            std::memcpy(memo->ib, head.ib, 12);
+            memo->ib_obj = hit->obj;
+            index_object = hit->obj;
+          }
           ++memo_hits;
         } else if (batch) {
           index_hash = IndexObjectHash(head.ib);
@@ -2134,12 +2150,17 @@ void PlanResources(ResourcePlan &p, const u8 *device, uint64_t plain_dirty, OpKi
       tex_objects[r] = memo->tex[r].obj;
       ++memo_hits;
     } else if (l2) {
-      const ResourceMemo::Tex &e = l2->tex[ResourceMemo::TexL2Idx(tex_va[r], tex_words[r])];
-      if (e.obj && e.va == tex_va[r] && SameWords<6>(e.header, tex_words[r])) {
+      const auto &ways = l2->tex[ResourceMemo::TexL2Idx(tex_va[r], tex_words[r])];
+      const ResourceMemo::Tex *hit =
+          (ways[0].obj && ways[0].va == tex_va[r] && SameWords<6>(ways[0].header, tex_words[r]))
+              ? &ways[0]
+              : ((ways[1].obj && ways[1].va == tex_va[r] && SameWords<6>(ways[1].header, tex_words[r])) ? &ways[1]
+                                                                                                        : nullptr);
+      if (hit) {
         memo->tex[r].va = tex_va[r];
         std::memcpy(memo->tex[r].header, tex_words[r], sizeof(tex_words[r]));
-        memo->tex[r].obj = e.obj;
-        tex_objects[r] = e.obj;
+        memo->tex[r].obj = hit->obj;
+        tex_objects[r] = hit->obj;
         ++memo_hits;
       } else if (batch) {
         tex_hash[r] = TextureObjectHash(tex_va[r], tex_words[r]);
@@ -2163,6 +2184,7 @@ u32 FinishResources(HostCommandBuffer &buffer, ResourcePlan &p) {
   const u32 stream_lookups = p.stream_lookups, tex_lookups = p.tex_lookups;
   const bool index_lookup = p.index_lookup;
   // Step 3: the tables (their lines asked for in step 2); the memo takes what they gave.
+  const bool geo_full = (stream_lookups || index_lookup) && GeometryObjectsFull();
   for (u32 bits = stream_lookups; bits; bits &= bits - 1) {
     const u32 s = u32(std::countr_zero(bits));
     if (GeometryObject *o = FindStreamObjectAt(p.stream_hash[s], p.stream_keys[s])) {
@@ -2171,20 +2193,34 @@ u32 FinishResources(HostCommandBuffer &buffer, ResourcePlan &p) {
       if (memo) {
         std::memcpy(memo->stream[s].key, p.stream_keys[s], 24);
         memo->stream[s].obj = o;
-        ResourceMemo::Geo &e = l2->stream[ResourceMemo::StreamL2Idx(p.stream_keys[s])];
+        const u32 set = ResourceMemo::StreamL2Idx(p.stream_keys[s]);
+        const u32 w = !l2->stream[set][0].obj ? 0u : (!l2->stream[set][1].obj ? 1u : (l2->stream_rr[set] ^= 1u));
+        ResourceMemo::Geo &e = l2->stream[set][w];
         std::memcpy(e.key, p.stream_keys[s], 24);
         e.obj = o;
       }
+    } else if (memo && geo_full) {
+      const u32 set = ResourceMemo::StreamL2Idx(p.stream_keys[s]);
+      const u32 w = !l2->stream[set][0].obj ? 0u : (!l2->stream[set][1].obj ? 1u : (l2->stream_rr[set] ^= 1u));
+      ResourceMemo::Geo &e = l2->stream[set][w];
+      std::memcpy(e.key, p.stream_keys[s], 24);
+      e.obj = ResourceMemo::NoGeoSentinel();
     }
   }
   if (index_lookup) {
     index_object = FindIndexObjectAt(p.index_hash, head.ib);
-    if (memo && index_object) {
-      std::memcpy(memo->ib, head.ib, 12);
-      memo->ib_obj = index_object;
-      ResourceMemo::Ib &e = l2->ib[ResourceMemo::IbL2Idx(head.ib)];
+    if (memo && (index_object || geo_full)) {
+      const u32 set = ResourceMemo::IbL2Idx(head.ib);
+      const u32 w = !l2->ib[set][0].obj ? 0u : (!l2->ib[set][1].obj ? 1u : (l2->ib_rr[set] ^= 1u));
+      ResourceMemo::Ib &e = l2->ib[set][w];
       std::memcpy(e.ib, head.ib, 12);
-      e.obj = index_object;
+      if (index_object) {
+        std::memcpy(memo->ib, head.ib, 12);
+        memo->ib_obj = index_object;
+        e.obj = index_object;
+      } else {
+        e.obj = ResourceMemo::NoGeoSentinel();
+      }
     }
   }
   for (u32 bits = tex_lookups; bits; bits &= bits - 1) {
@@ -2194,7 +2230,9 @@ u32 FinishResources(HostCommandBuffer &buffer, ResourcePlan &p) {
       memo->tex[r].va = p.tex_va[r];
       std::memcpy(memo->tex[r].header, p.tex_words[r], sizeof(p.tex_words[r]));
       memo->tex[r].obj = p.tex_objects[r];
-      ResourceMemo::Tex &e = l2->tex[ResourceMemo::TexL2Idx(p.tex_va[r], p.tex_words[r])];
+      const u32 set = ResourceMemo::TexL2Idx(p.tex_va[r], p.tex_words[r]);
+      const u32 w = !l2->tex[set][0].obj ? 0u : (!l2->tex[set][1].obj ? 1u : (l2->tex_rr[set] ^= 1u));
+      ResourceMemo::Tex &e = l2->tex[set][w];
       e.va = p.tex_va[r];
       std::memcpy(e.header, p.tex_words[r], sizeof(p.tex_words[r]));
       e.obj = p.tex_objects[r];

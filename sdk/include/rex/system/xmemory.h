@@ -194,9 +194,17 @@ class BaseHeap {
   // Type of specified heap
   HeapType heap_type() const { return heap_type_; }
 
+  static constexpr uint32_t kAccessGenChunks = 64;  // 16 MiB per chunk (covers up to 1 GiB heap)
+
   // Per-heap page access generation bumped on operations that can revoke read access on this heap.
   uint64_t page_access_generation() const {
     return page_access_generation_.load(std::memory_order_acquire);
+  }
+
+  // Per-16 MiB chunk page access generation so revoking pages in one region does not invalidate unrelated memo slots.
+  uint64_t chunk_access_generation(uint32_t address) const {
+    const uint32_t idx = ((address - heap_base_) >> 24) & (kAccessGenChunks - 1u);
+    return chunk_access_gen_[idx].load(std::memory_order_acquire);
   }
 
   // Offset added to the virtual addresses to convert them to host addresses
@@ -326,6 +334,7 @@ class BaseHeap {
   // kept wherever a state goes to or from 0 (AllocFixed, AllocRange, Release, Restore, Reset); AllocRange searches it.
   std::vector<uint64_t> used_bits_;
   std::atomic<uint64_t> page_access_generation_{1};
+  std::atomic<uint64_t> chunk_access_gen_[kAccessGenChunks];
   void RebuildUsedBits();
 };
 

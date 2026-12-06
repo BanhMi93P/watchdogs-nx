@@ -1200,7 +1200,10 @@ uint32_t FromPageAccess(rex::memory::PageAccess protect) {
   return memory::kMemoryProtectNoAccess;
 }
 
-BaseHeap::BaseHeap() : membase_(nullptr), heap_base_(0), heap_size_(0), page_size_(0) {}
+BaseHeap::BaseHeap() : membase_(nullptr), heap_base_(0), heap_size_(0), page_size_(0) {
+  for (auto& g : chunk_access_gen_)
+    g.store(1, std::memory_order_relaxed);
+}
 
 BaseHeap::~BaseHeap() = default;
 
@@ -1212,13 +1215,28 @@ namespace {
 // it goes with it (raised only at the start, such an answer could carry the new value and outlive the change).
 struct PageAccessChange {
   std::atomic<uint64_t>* heap_gen;
+  std::atomic<uint64_t>* chunk_gens;
+  uint32_t first_chunk;
+  uint32_t last_chunk;
   bool on;
-  explicit PageAccessChange(std::atomic<uint64_t>* heap_generation, bool raise = true)
-      : heap_gen(heap_generation), on(raise) {
+  explicit PageAccessChange(std::atomic<uint64_t>* heap_generation,
+                            std::atomic<uint64_t>* chunks = nullptr,
+                            uint32_t c0 = 0,
+                            uint32_t c1 = BaseHeap::kAccessGenChunks - 1u,
+                            bool raise = true)
+      : heap_gen(heap_generation),
+        chunk_gens(chunks),
+        first_chunk(c0 < BaseHeap::kAccessGenChunks ? c0 : BaseHeap::kAccessGenChunks - 1u),
+        last_chunk(c1 < BaseHeap::kAccessGenChunks ? c1 : BaseHeap::kAccessGenChunks - 1u),
+        on(raise) {
     if (on) {
       g_page_access_generation.fetch_add(1, std::memory_order_acq_rel);
       if (heap_gen)
         heap_gen->fetch_add(1, std::memory_order_acq_rel);
+      if (chunk_gens) {
+        for (uint32_t c = first_chunk; c <= last_chunk; ++c)
+          chunk_gens[c].fetch_add(1, std::memory_order_acq_rel);
+      }
     }
   }
   ~PageAccessChange() {
@@ -1226,6 +1244,10 @@ struct PageAccessChange {
       g_page_access_generation.fetch_add(1, std::memory_order_acq_rel);
       if (heap_gen)
         heap_gen->fetch_add(1, std::memory_order_acq_rel);
+      if (chunk_gens) {
+        for (uint32_t c = first_chunk; c <= last_chunk; ++c)
+          chunk_gens[c].fetch_add(1, std::memory_order_acq_rel);
+      }
     }
   }
   PageAccessChange(const PageAccessChange&) = delete;
@@ -1506,7 +1528,8 @@ bool BaseHeap::Save(stream::ByteStream* stream) {
 }
 
 bool BaseHeap::Restore(stream::ByteStream* stream) {
-  const PageAccessChange page_access_change(&page_access_generation_);  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
+  const PageAccessChange page_access_change(&page_access_generation_, chunk_access_gen_, 0,
+                                            kAccessGenChunks - 1u, true);  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
   REXSYS_DEBUG("Heap {:08X}-{:08X}", heap_base_, heap_base_ + (heap_size_ - 1));
 
   const uint32_t host_page_size = memory_->system_page_size_;
@@ -1586,7 +1609,8 @@ bool BaseHeap::Restore(stream::ByteStream* stream) {
 }
 
 void BaseHeap::Reset() {
-  const PageAccessChange page_access_change(&page_access_generation_);  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
+  const PageAccessChange page_access_change(&page_access_generation_, chunk_access_gen_, 0,
+                                            kAccessGenChunks - 1u, true);  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
   // TODO(DrChat): protect pages.
   std::memset(page_table_.data(), 0, sizeof(PageEntry) * page_table_.size());
   RebuildUsedBits();  // port 474
@@ -1635,7 +1659,13 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t alignme
                           uint32_t allocation_type, uint32_t protect) {
   // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo): a commit over pages already committed sets their protection (it
   // can take read access away): the readable answers go when the new one has no read.
-  const PageAccessChange page_access_change(&page_access_generation_, !(protect & memory::kMemoryProtectRead));
+  const uint32_t af_c0 = (base_address >= heap_base_) ? ((base_address - heap_base_) >> 24) : 0u;
+  const uint64_t af_span = std::max<uint64_t>(size, page_size_);
+  const uint32_t af_c1 = (base_address >= heap_base_)
+                             ? uint32_t((uint64_t(base_address - heap_base_) + af_span - 1u) >> 24)
+                             : (kAccessGenChunks - 1u);
+  const PageAccessChange page_access_change(&page_access_generation_, chunk_access_gen_, af_c0, af_c1,
+                                            !(protect & memory::kMemoryProtectRead));
   alignment = rex::round_up(alignment, page_size_);
   if (base_address % alignment != 0) {
     if (base_address % page_size_ != 0) {
@@ -2024,12 +2054,14 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
 }
 
 bool BaseHeap::Decommit(uint32_t address, uint32_t size) {
-  const PageAccessChange page_access_change(&page_access_generation_);  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
   uint32_t page_count = get_page_count(size, page_size_, page_size_shift_);
   uint32_t start_page_number = (address - heap_base_) >> page_size_shift_;
   uint32_t end_page_number = start_page_number + page_count - 1;
   start_page_number = std::min(uint32_t(page_table_.size()) - 1, start_page_number);
   end_page_number = std::min(uint32_t(page_table_.size()) - 1, end_page_number);
+  const uint32_t dc_c0 = uint32_t((uint64_t(start_page_number) << page_size_shift_) >> 24);
+  const uint32_t dc_c1 = uint32_t((((uint64_t(end_page_number) + 1u) << page_size_shift_) - 1u) >> 24);
+  const PageAccessChange page_access_change(&page_access_generation_, chunk_access_gen_, dc_c0, dc_c1, true);  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
 
   // Global critical region before heap_mutex_ - see
   // AcquireHostPageReconcileLock for why the order matters.
@@ -2079,7 +2111,10 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
     return false;
   }
 
-  const PageAccessChange page_access_change(&page_access_generation_);  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
+  const uint32_t rel_c0 = uint32_t((uint64_t(base_page_number) << page_size_shift_) >> 24);
+  const uint32_t rel_c1 =
+      uint32_t((((uint64_t(base_page_number) + base_page_entry.region_page_count) << page_size_shift_) - 1u) >> 24);
+  const PageAccessChange page_access_change(&page_access_generation_, chunk_access_gen_, rel_c0, rel_c1, true);  // sasrt-nx (2026-11-20, sasrt_rt2_readable_memo)
 
   if (out_region_size) {
     *out_region_size = (base_page_entry.region_page_count << page_size_shift_);
@@ -2182,7 +2217,10 @@ bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32
 
   // Change host protection directly when guest pages are at least as large as
   // host pages. Smaller guest pages are reconciled after the page table update.
-  const PageAccessChange page_access_change(&page_access_generation_, !(protect & memory::kMemoryProtectRead));
+  const uint32_t pr_c0 = uint32_t((uint64_t(start_page_number) << page_size_shift_) >> 24);
+  const uint32_t pr_c1 = uint32_t((((uint64_t(end_page_number) + 1u) << page_size_shift_) - 1u) >> 24);
+  const PageAccessChange page_access_change(&page_access_generation_, chunk_access_gen_, pr_c0, pr_c1,
+                                            !(protect & memory::kMemoryProtectRead));
   if (page_size_ >= memory_->system_page_size_) {
     const uint32_t page_count = end_page_number - start_page_number + 1;
     memory::PageAccess old_protect_access;

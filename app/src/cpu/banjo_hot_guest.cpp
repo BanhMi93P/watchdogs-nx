@@ -232,7 +232,11 @@ REXCVAR_DEFINE_BOOL(banjo_hand_wd_hash_lookup, true, "Banjo/Enhancements",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_hand_wd_audio_deint, true, "Banjo/Enhancements",
                     "Hand-written native of Watch Dogs audio interleave/deinterleave (sub_8398BAB8, sub_8398BB80): "
-                    "fast float bit transpose with batch store card and memcpy")
+                    "NEON float bit transpose with batch store card and memcpy")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_hand_wd_audio_mix, true, "Banjo/Enhancements",
+                    "Hand-written native of Watch Dogs Dare/XAudio2 ramped mixers (sub_839414D8 float, sub_839437E0 PCM16): "
+                    "ARM64 NEON 16-sample vector mix with single store card")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // Port 438 (2026-11-30; Theft4-NX's theft4_merged_loads_verify, its U31 c2a5bf5): the PC test of the copies' merged
@@ -271,12 +275,14 @@ namespace {
 constexpr const char* kNames[kNatives] = {"memcpy", "memset", "constant writers", "state flush writers",
                                           "XAudio voice filter", "XAudio channel mix",
                                           "Watch Dogs alloc+fill", "Watch Dogs stricmp", "Watch Dogs lock-free pool",
-                                          "Watch Dogs hash lookup", "Watch Dogs audio transpose"};
+                                          "Watch Dogs hash lookup", "Watch Dogs audio transpose",
+                                          "Watch Dogs ramped audio mix"};
 constexpr const char* kKeys[kNatives] = {"banjo_hand_memcpy", "banjo_hand_memset", "banjo_hand_constants",
                                          "banjo_hand_state_flush", "banjo_hand_audio_filter",
                                          "banjo_hand_xaudio_mix", "banjo_hand_wd_memset_fill",
                                          "banjo_hand_wd_stricmp", "banjo_hand_wd_lockfree_pool",
-                                         "banjo_hand_wd_hash_lookup", "banjo_hand_wd_audio_deint"};
+                                         "banjo_hand_wd_hash_lookup", "banjo_hand_wd_audio_deint",
+                                         "banjo_hand_wd_audio_mix"};
 bool Own(uint32_t which) {
   return which == kMemcpy           ? bool(REXCVAR_GET(banjo_hand_memcpy))
          : which == kMemset         ? bool(REXCVAR_GET(banjo_hand_memset))
@@ -288,7 +294,8 @@ bool Own(uint32_t which) {
          : which == kWdStricmp      ? bool(REXCVAR_GET(banjo_hand_wd_stricmp))
          : which == kWdLockFreePool ? bool(REXCVAR_GET(banjo_hand_wd_lockfree_pool))
          : which == kWdHashLookup   ? bool(REXCVAR_GET(banjo_hand_wd_hash_lookup))
-                                    : bool(REXCVAR_GET(banjo_hand_wd_audio_deint));
+         : which == kWdAudioDeint   ? bool(REXCVAR_GET(banjo_hand_wd_audio_deint))
+                                    : bool(REXCVAR_GET(banjo_hand_wd_audio_mix));
 }
 // banjo_hot_count: calls by size, bucket 0 = size 0, bucket k = sizes [2^(k-1), 2^k).
 std::atomic<uint64_t> g_sizes[kNatives][34];

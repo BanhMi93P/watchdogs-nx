@@ -10334,8 +10334,11 @@ struct SpecKeep {
   u32 tex0[32] = {}, tex1[32] = {}, tex2[32] = {}, sampler[32] = {}, slots[32] = {};
   uint64_t dims_epoch = 0;  // ssasr-nx (2026-12-01): Video::TextureSlotDimsEpochLocked when made
 };
-constexpr u32 kSpecKeepSlots = 512;
+constexpr u32 kSpecKeepSets = 128;
+constexpr u32 kSpecKeepWays = 4;
+constexpr u32 kSpecKeepSlots = kSpecKeepSets * kSpecKeepWays;
 SpecKeep g_spec_keep[kSpecKeepSlots];
+u8 g_spec_keep_rr[kSpecKeepSets] = {};
 SpecKeep g_spec_keep_uncached;
 u32 g_spec_keep_gen = 1;
 u32 g_spec_keep_last = kSpecKeepSlots;
@@ -10348,11 +10351,11 @@ void ForgetSpecKeepLocked() {
     g_spec_keep_gen = 1;
   }
 }
-inline u32 SpecKeepSlot(const ShaderCacheEntry *vs_entry, const ShaderCacheEntry *ps_entry, u32 color_count) {
+inline u32 SpecKeepSet(const ShaderCacheEntry *vs_entry, const ShaderCacheEntry *ps_entry, u32 color_count) {
   const uint64_t h = (uintptr_t(vs_entry) * 0x9E3779B97F4A7C15ull) ^
                      (uintptr_t(ps_entry) * 0xBF58476D1CE4E5B9ull) ^
                      (uint64_t(color_count) * 0x94D049BB133111EBull);
-  return u32(h >> 55);
+  return u32(h >> 57);
 }
 [[gnu::always_inline]] inline void SpecScalarsOf(const SharedConstants &sc, u32 out[kSpecScalars]) {
   out[0] = sc.tessellation[0];
@@ -12794,6 +12797,8 @@ GeometryObject *FindGeometryObject(GeometrySlot<kWords> *table, u32 slots, std::
     GeometrySlot<kWords> &slot = table[(h + probe) & (slots - 1)];
     u32 id = slot.id.load(std::memory_order_acquire);
     if (id == 0) {
+      if (g_geometry_objects_made.load(std::memory_order_relaxed) >= kGeometryObjects)
+        return nullptr;  // full: avoid shared sighting stores & CAS contention across recording cores
       if (sightings) {
         const u32 tag = (uint32_t(h >> 32) & ~3u) | 4u;
         std::atomic<u32> &seen = sightings[h & (kGeoSightingSlots - 1)];
@@ -12844,6 +12849,7 @@ GeometryObject *FindIndexObjectAt(uint64_t hash, const u32 key[3]) {
 }
 GeometryObject *FindStreamObject(const u32 key[6]) { return FindStreamObjectAt(StreamObjectHash(key), key); }
 GeometryObject *FindIndexObject(const u32 key[3]) { return FindIndexObjectAt(IndexObjectHash(key), key); }
+bool GeometryObjectsFull() { return g_geometry_objects_made.load(std::memory_order_relaxed) >= kGeometryObjects; }
 
 // banjo-nx (2026-10-28, ARM audit): render/draw.h (Replay's stream).
 // banjo-nx (2026-10-28, trimmed after the d4 console profile: the helpers' own cost was about 2 ms a frame, many
@@ -12960,13 +12966,16 @@ static bool GuestBytesReadable(const u8 *p, size_t len) {
     uint64_t generation = 0;
     uint32_t block = UINT32_MAX;
     uint16_t page_mask = 0;
+    bool chunk_gen = false;
     uint32_t lo = 0, hi = 0;
   };
   static constexpr uint32_t kReadableMemoSlots = 4096;
   static ReadableMemo memo[kReadableMemoSlots];
   const uint32_t lo = uint32_t(address), hi = uint32_t(address + len - 1);
   const bool memo_on = sasrt::gpu_round::On(sasrt::gpu_round::kRt2ReadableMemo);
-  const uint64_t generation = heap->page_access_generation();
+  const bool use_chunk = ((lo - heap->heap_base()) >> 24) == ((hi - heap->heap_base()) >> 24);
+  const uint64_t generation =
+      use_chunk ? heap->chunk_access_generation(lo) : heap->page_access_generation();
   const uint32_t blk = lo >> 16;
   const bool single_blk = blk == (hi >> 16);
   const uint16_t pmask = single_blk
@@ -12974,7 +12983,7 @@ static bool GuestBytesReadable(const u8 *p, size_t len) {
                                         << ((lo >> 12) & 15u))
                              : 0u;
   ReadableMemo &m = memo[(blk ^ (blk >> 12)) & (kReadableMemoSlots - 1u)];
-  if (memo_on && m.heap == heap && m.generation == generation &&
+  if (memo_on && m.heap == heap && m.chunk_gen == use_chunk && m.generation == generation &&
       ((single_blk && m.block == blk && (m.page_mask & pmask) == pmask) ||
        (m.lo <= lo && hi <= m.hi))) {
     sasrt::gpu_round::Count(sasrt::gpu_round::kRt2ReadableMemo);
@@ -12983,7 +12992,7 @@ static bool GuestBytesReadable(const u8 *p, size_t len) {
   const bool readable = uint32_t(heap->QueryRangeAccess(lo, hi)) & uint32_t(rex::memory::PageAccess::kReadOnly);
   if (memo_on && readable) {
     sasrt::gpu_round::Count(sasrt::gpu_round::kRt2ReadableMemo, 1, 1);  // queried (the 10 s line's /n)
-    if (m.heap == heap && m.generation == generation) {
+    if (m.heap == heap && m.chunk_gen == use_chunk && m.generation == generation) {
       if (single_blk && m.block == blk) {
         m.page_mask |= pmask;
       } else if (single_blk) {
@@ -12998,7 +13007,7 @@ static bool GuestBytesReadable(const u8 *p, size_t len) {
         m.hi = hi;
       }
     } else {
-      m = {heap, generation, single_blk ? blk : UINT32_MAX, pmask, lo, hi};
+      m = {heap, generation, single_blk ? blk : UINT32_MAX, pmask, use_chunk, lo, hi};
     }
   }
   return readable;
@@ -15368,12 +15377,13 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // draw that samples finds its slots' last answers still in the block (FillTextures put the defaults back in every
   // slot the last call set and pushed them, and the next draw set and pushed them again, at every change of kind).
   if (TrySkipWatchdogsDepthRestoreDrawLocked(device, targets, ps, texture_mask)) {
-    // Wave 9 (A/B 419, batch 450): only clear active fast-draw state without wiping g_fast_pipeline_generation,
-    // while always invalidating g_spec_keep so stale spec answers never survive a skipped draw.
+    // Wave 9 (A/B 419, batch 450): only clear active fast-draw state without wiping g_fast_pipeline_generation;
+    // force SpecInputsSame recheck on next draw without wiping the entire 512-entry g_spec_keep table.
     if (banjo::renut_gpu::g_ab_off_plain == 419 || banjo::renut_gpu::g_ab_off_plain == 450) {
       InvalidateFastDrawLocked();
     } else {
-      ForgetSpecKeepLocked();
+      g_spec_keep_last = kSpecKeepSlots;
+      g_spec_lines_seen = ~0u;
       g_fast.valid = false;
     }
     return 1;
@@ -15790,24 +15800,61 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const u32 sk_mask = AsuraSpecWrittenTargetsOn() ? (u32(dev.m_ValuesPacket.ColorMask) & 0xFFFFu) : 0xFFFFu;  // asura-nx
   const u32 sk_colors = std::min<u32>(targets.color_count, 4u);
   const bool sk_cacheable = !(vs->entry && vs->entry->memExportConstants[0]) && ab_off != 172;
-  const u32 sk_slot = SpecKeepSlot(vs->entry, ps_entry, targets.color_count);
-  SpecKeep &sk = sk_cacheable ? g_spec_keep[sk_slot] : g_spec_keep_uncached;
   const bool sk_bound = DrawSummaryOf(*vs).bound_fetches;
-  bool sk_hit = sk_cacheable && sk.gen == g_spec_keep_gen && sk.bound_fetches == sk_bound &&
-                sk.vs_entry == vs->entry && sk.ps_entry == ps_entry && sk.per_instance == geometry.per_instance &&
-                sk.ab == ab_off && sk.color_count == targets.color_count &&
-                sk.color_mask == sk_mask &&  // asura-nx
-                sk.dims_epoch == Video::TextureSlotDimsEpochLocked();  // ssasr-nx (2026-12-01): the slots' sizes
-  for (u32 i = 0; i < sk_colors && sk_hit; ++i)
-    sk_hit = sk.color_info[i] == (targets.colors[i] ? targets.colors[i]->color_info_word : 0u);
+  const uint64_t cur_dims_epoch = Video::TextureSlotDimsEpochLocked();
+  u32 sk_slot = kSpecKeepSlots;
+  bool sk_hit = false;
   bool sk_by_words = false;
-  if (sk_hit && (sk_slot != g_spec_keep_last || (g_spec_lines_seen & kSpecLines) != 0)) {
-    sk_hit = sk_by_words = SpecInputsSame(sk, sc);  // another slot or a line they read was written: verify words read
-    if (sk_hit) {
-      g_spec_keep_last = sk_slot;
-      g_spec_lines_seen = 0;  // the words kept are the block's again
+  if (sk_cacheable) {
+    const u32 sk_set = SpecKeepSet(vs->entry, ps_entry, targets.color_count);
+    const u32 base_slot = sk_set * kSpecKeepWays;
+    u32 empty_slot = kSpecKeepSlots;
+    for (u32 w = 0; w < kSpecKeepWays; ++w) {
+      const u32 cand_slot = base_slot + w;
+      const SpecKeep &cand = g_spec_keep[cand_slot];
+      if (cand.gen != g_spec_keep_gen) {
+        if (empty_slot == kSpecKeepSlots)
+          empty_slot = cand_slot;
+        continue;
+      }
+      if (cand.vs_entry != vs->entry || cand.ps_entry != ps_entry || cand.color_count != targets.color_count ||
+          cand.bound_fetches != sk_bound || cand.per_instance != geometry.per_instance || cand.ab != ab_off ||
+          cand.color_mask != sk_mask || (cand.fetches != 0 && cand.dims_epoch != cur_dims_epoch))
+        continue;
+      bool ci_ok = true;
+      for (u32 i = 0; i < sk_colors; ++i) {
+        if (cand.color_info[i] != (targets.colors[i] ? targets.colors[i]->color_info_word : 0u)) {
+          ci_ok = false;
+          break;
+        }
+      }
+      if (!ci_ok)
+        continue;
+      if (cand_slot == g_spec_keep_last && (g_spec_lines_seen & kSpecLines) == 0) {
+        sk_slot = cand_slot;
+        sk_hit = true;
+        break;
+      }
+      if (SpecInputsSame(cand, sc)) {
+        sk_slot = cand_slot;
+        sk_hit = true;
+        sk_by_words = true;
+        g_spec_keep_last = cand_slot;
+        g_spec_lines_seen = 0;
+        break;
+      }
+    }
+    if (!sk_hit) {
+      if (empty_slot != kSpecKeepSlots) {
+        sk_slot = empty_slot;
+      } else {
+        const u32 victim = g_spec_keep_rr[sk_set] & (kSpecKeepWays - 1u);
+        g_spec_keep_rr[sk_set] = u8((victim + 1u) & (kSpecKeepWays - 1u));
+        sk_slot = base_slot + victim;
+      }
     }
   }
+  SpecKeep &sk = sk_cacheable ? g_spec_keep[sk_slot] : g_spec_keep_uncached;
   if (sk_hit && verify) [[unlikely]] {
     const FetchSpec vf = FetchSpecWords(sc, *vs, geometry.per_instance, ab_off);
     const SasrtSpecWords vw = SasrtSpecWordsOf(sc, vs->entry, ps_entry, &vs_constants, &targets, sk_mask);
@@ -15832,7 +15879,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     sk.clip = SasrtClipBit(sc);  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
     sk.words = SasrtSpecWordsOf(sc, vs->entry, ps_entry, &vs_constants, &targets, sk_mask);  // sasrt-nx (third round)
     sk.color_mask = sk_mask;  // asura-nx
-    sk.dims_epoch = Video::TextureSlotDimsEpochLocked();  // ssasr-nx (2026-12-01)
+    sk.dims_epoch = cur_dims_epoch;  // ssasr-nx (2026-12-01)
     sk.gen = sk_cacheable ? g_spec_keep_gen : 0u;
     sk.bound_fetches = sk_bound;
     sk.vs_entry = vs->entry;
@@ -19227,7 +19274,8 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
     if (banjo::renut_gpu::g_ab_off_plain == 419 || banjo::renut_gpu::g_ab_off_plain == 450) {
       InvalidateFastDrawLocked();
     } else {
-      ForgetSpecKeepLocked();
+      g_spec_keep_last = kSpecKeepSlots;
+      g_spec_lines_seen = ~0u;
       g_fast.valid = false;
     }
     return true;
@@ -20543,8 +20591,14 @@ void QueueResolveReadbackLocked(VideoState &s, HostTexture *dest, uint32_t slice
   // engine, from the texture as the resolve left it (in the read layout): a wait for the 3D engine and the L2 written back
   // for the CPU (Deko3DFlushL2) instead of the copy layout's full barriers on both sides of a copy-engine copy. The
   // same 32 bits land at the same place.
-  if (IsDeko3D() && dest->host_format == plume::RenderFormat::R32_FLOAT && (guest_fmt == 30u || guest_fmt == 36u) &&
-      s.texel_readback_pipeline && dest->slot != UINT32_MAX && dest->texture &&
+  u32 texel_words = 0u;
+  if (dest->host_format == plume::RenderFormat::R32_FLOAT && (guest_fmt == 30u || guest_fmt == 36u))
+    texel_words = 1u;
+  else if (dest->host_format == plume::RenderFormat::R32G32_FLOAT && guest_fmt == 29u)
+    texel_words = 2u;
+  else if (dest->host_format == plume::RenderFormat::R32G32B32A32_FLOAT && (guest_fmt == 37u || guest_fmt == 38u))
+    texel_words = 4u;
+  if (IsDeko3D() && texel_words != 0u && s.texel_readback_pipeline && dest->slot != UINT32_MAX && dest->texture &&
       sasrt::gpu_round::On(sasrt::gpu_round::kTexelReadback)) {
     std::unique_ptr<plume::RenderDescriptorSet> &set = s.texel_readback_set[s.frame];
     if (!set || s.texel_readback_set_buffer[s.frame] != buffer) {
@@ -20565,7 +20619,7 @@ void QueueResolveReadbackLocked(VideoState &s, HostTexture *dest, uint32_t slice
       cmd->setPipeline(s.texel_readback_pipeline.get());
       cmd->setComputeDescriptorSet(s.texture_set.get(), 0);
       cmd->setComputeDescriptorSet(set.get(), 1);
-      u32 push[8] = {dest->slot, offset, 0, 0, 0, 0, 0, 0};  // TexelReadbackPush (texel_readback_cs.hlsl)
+      u32 push[8] = {dest->slot, offset, texel_words, 0, 0, 0, 0, 0};  // TexelReadbackPush (texel_readback_cs.hlsl)
       static_assert(sizeof(push) == sizeof(TargetReadbackPush));
       cmd->setComputePushConstants(0, push, 0, sizeof(push));
       cmd->dispatch(1, 1, 1);

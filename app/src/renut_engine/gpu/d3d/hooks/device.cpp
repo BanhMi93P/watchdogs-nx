@@ -235,24 +235,38 @@ constexpr u32 kGuestRenderConfigGlobalVa = 0x840AB330u;
 constexpr u32 kGuestRendererGlobalVa = 0x840AAC80u;
 constexpr u32 kVtRenderConfig = 0x821F55E4u;
 constexpr u32 kVtRenderer = 0x821BEDE0u;
+constexpr u32 kVtRainSplashes = 0x821F5454u;
 constexpr u32 kVtQuality = 0x821F54A4u;
 constexpr u32 kVtPostFx = 0x821F4E98u;
+constexpr u32 kVtDepthPass = 0x821F4F84u;
+constexpr u32 kVtWater = 0x821F4FDCu;
 constexpr u32 kVtParaboloid = 0x821F51E0u;
+constexpr u32 kVtVegetation = 0x821F5028u;
 constexpr u32 kVtTerrain = 0x821F54F8u;
 constexpr u32 kVtGeometryLod = 0x821F5594u;
+constexpr u32 kVtLodDithering = 0x821F523Cu;
 constexpr u32 kVtShadow = 0x821F5548u;
+constexpr u32 kVtParticles = 0x821F52D4u;
+constexpr u32 kVtDeferredFX = 0x821F5320u;
 
 bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, bool disable_paraboloid,
                                    bool allow_tex_size, float &out_lod_scale) {
   if (!cfg)
     return false;
   const u32 vt_root = u32(LoadCfgI32(cfg, 0));
+  const u32 vt_spl = u32(LoadCfgI32(cfg, 468));
   const u32 vt_qual = u32(LoadCfgI32(cfg, 620));
   const u32 vt_post = u32(LoadCfgI32(cfg, 820));
+  const u32 vt_depth = u32(LoadCfgI32(cfg, 1040));
+  const u32 vt_water = u32(LoadCfgI32(cfg, 1088));
   const u32 vt_para = u32(LoadCfgI32(cfg, 1168));
+  const u32 vt_veg = u32(LoadCfgI32(cfg, 1256));
   const u32 vt_terr = u32(LoadCfgI32(cfg, 1348));
   const u32 vt_geom = u32(LoadCfgI32(cfg, 1408));
+  const u32 vt_dith = u32(LoadCfgI32(cfg, 1680));
   const u32 vt_shad = u32(LoadCfgI32(cfg, 1744));
+  const u32 vt_part = u32(LoadCfgI32(cfg, 2388));
+  const u32 vt_dfx = u32(LoadCfgI32(cfg, 2448));
   if (vt_root != kVtRenderConfig || vt_qual != kVtQuality || vt_post != kVtPostFx ||
       vt_para != kVtParaboloid || vt_terr != kVtTerrain || vt_geom != kVtGeometryLod ||
       vt_shad != kVtShadow) {
@@ -278,6 +292,9 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   const float o_leaves = LoadCfgF32(cfg, 1408 + 44);
   const float o_scene_min = LoadCfgF32(cfg, 1408 + 132);
   const float o_bld_sw = LoadCfgF32(cfg, 1408 + 180);
+  const i32 o_casc = LoadCfgI32(cfg, 1744 + 52);
+  const i32 o_sh_sz = LoadCfgI32(cfg, 1744 + 280);
+  const i32 o_csm_sz = LoadCfgI32(cfg, 1744 + 284);
   const i32 o_soft = LoadCfgI32(cfg, 1744 + 296);
   const i32 o_sh_blur = LoadCfgI32(cfg, 1744 + 380);
   const i32 o_lr_dis = LoadCfgI32(cfg, 1744 + 440);
@@ -286,13 +303,25 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   const float o_sun2 = LoadCfgF32(cfg, 1744 + 64);
   const float o_sun3 = LoadCfgF32(cfg, 1744 + 68);
 
+  // Root (+0): skip redundant terrain decal depth pre-pass
+  StoreCfgI32(cfg, 316, 1);  // DisableTerrainDecalDepth
+
+  // RainSplashes (+468)
+  if (vt_spl == kVtRainSplashes && perf) {
+    StoreCfgI32(cfg, 468 + 120, 0);  // RenderSplashes
+  }
+
   // Quality/Rain (+620)
   StoreCfgI32(cfg, 620 + 40, 0);  // HighQualityParticles
   StoreCfgI32(cfg, 620 + 44, 0);  // HighQualityEnvironmentDOF
   StoreCfgI32(cfg, 620 + 48, 0);  // RainLighting
+  if (perf) {
+    StoreCfgI32(cfg, 620 + 28, 0);  // RainNumSplashesPerSecond
+    StoreCfgI32(cfg, 620 + 36, 1);  // DisableGodRayCloudMasking
+  }
   StoreCfgF32(cfg, 620 + 88, LoadCfgF32(cfg, 620 + 88) * (perf ? 0.6f : 0.8f));  // RainDensityFactor
 
-  // PostFX/SSAO (+820)
+  // PostFX/SSAO (+820) — preserves PostFxHDR / HDR / sky / dynamic lights / auto-exposure untouched
   StoreCfgI32(cfg, 820 + 32, 0);            // DepthOfField
   StoreCfgI32(cfg, 820 + 36, 0);            // MotionBlur
   StoreCfgI32(cfg, 820 + 40, 0);            // VelocityMotionBlur
@@ -300,6 +329,19 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   StoreCfgI32(cfg, 820 + 80, perf ? 0 : 1); // FXAAQualityLevel
   StoreCfgI32(cfg, 820 + 84, 0);            // UseSSAO
   StoreCfgI32(cfg, 820 + 96, 1);            // FogHalfRes
+
+  // DepthPass (+1040): skip alpha-test discard draws in Z-prepass (drawn normally in G-buffer)
+  if (vt_depth == kVtDepthPass) {
+    StoreCfgI32(cfg, 1040 + 20, 0);  // DepthPassEnableAlpha
+  }
+
+  // Water (+1088)
+  if (vt_water == kVtWater) {
+    StoreCfgI32(cfg, 1088 + 28, 0);  // WaterReflectionQuality
+    StoreCfgI32(cfg, 1088 + 32, 1);  // DisableSplinesInReflection
+    if (perf)
+      StoreCfgI32(cfg, 1088 + 48, 0);  // WaterRefraction
+  }
 
   // ParaboloidReflection (+1168)
   StoreCfgI32(cfg, 1168 + 12, disable_paraboloid ? 1 : 0);
@@ -314,6 +356,14 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   StoreCfgF32(cfg, 1168 + 36, std::max(LoadCfgF32(cfg, 1168 + 36), 96.0f));
   StoreCfgI32(cfg, 1168 + 56, 0);  // ParaboloidReflectionRenderDownward
   StoreCfgI32(cfg, 1168 + 60, 0);  // ParaboloidReflectionSampleShadow
+
+  // Vegetation (+1256): exclude trees/clusters from far CSM cascades 2-3 & disable displacement/collision spheres
+  if (vt_veg == kVtVegetation) {
+    StoreCfgI32(cfg, 1256 + 20, perf ? 0xC : 0x8);  // RealTreeCsmExcludeMask
+    StoreCfgI32(cfg, 1256 + 24, perf ? 0xC : 0x8);  // ClusterCsmExcludeMask
+    StoreCfgI32(cfg, 1256 + 28, 0);                 // VegetationDisplacementEnabled
+    StoreCfgI32(cfg, 1256 + 44, 0);                 // VegetationCollisionSphereMaxCount
+  }
 
   // Terrain (+1348)
   StoreCfgF32(cfg, 1348 + 20, LoadCfgF32(cfg, 1348 + 20) * (perf ? 0.65f : 0.8f));
@@ -347,8 +397,29 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   StoreCfgI32(cfg, 1408 + 196, 1);  // DisableClusterProjectedDecal
   StoreCfgF32(cfg, 1408 + 220, LoadCfgF32(cfg, 1408 + 220) * (perf ? 0.50f : 0.70f));
 
+  // LodDithering (+1680): disable dual-LOD alpha-discard transitions (major early-Z & draw-call savings)
+  if (vt_dith == kVtLodDithering) {
+    StoreCfgI32(cfg, 1680 + 12, 1);  // DisableLODDithering
+  }
+
   // Shadows (+1744)
+  StoreCfgI32(cfg, 1744 + 20, 1);  // DisableShadowGenTerrain
+  const i32 new_casc = (perf && o_casc > 3) ? 3 : o_casc;
+  if (new_casc != o_casc)
+    StoreCfgI32(cfg, 1744 + 52, new_casc);  // CascadesNum
+  i32 new_sh_sz = o_sh_sz, new_csm_sz = o_csm_sz;
+  if (allow_tex_size && perf) {
+    if (o_sh_sz > 512) {
+      new_sh_sz = 512;
+      StoreCfgI32(cfg, 1744 + 280, new_sh_sz);  // ShadowMapSize
+    }
+    if (o_csm_sz > 512) {
+      new_csm_sz = 512;
+      StoreCfgI32(cfg, 1744 + 284, new_csm_sz);  // CSMShadowMapSize
+    }
+  }
   StoreCfgI32(cfg, 1744 + 296, 0);  // SoftShadows
+  StoreCfgI32(cfg, 1744 + 324, 1);  // ForceLeafSingleSlice
   StoreCfgI32(cfg, 1744 + 380, 0);  // ShadowBilateralBlur
   StoreCfgF32(cfg, 1744 + 304, LoadCfgF32(cfg, 1744 + 304) * (perf ? 0.35f : 0.60f));
   const float sun_mul = perf ? 0.70f : 0.82f;
@@ -359,22 +430,40 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
     StoreCfgF32(cfg, 1744 + 120 + i * 4, LoadCfgF32(cfg, 1744 + 120 + i * 4) * csm_min_mul);
   }
   StoreCfgI32(cfg, 1744 + 368, std::min(LoadCfgI32(cfg, 1744 + 368), perf ? 4 : 6));
+  StoreCfgF32(cfg, 1744 + 400, std::max(LoadCfgF32(cfg, 1744 + 400) * (perf ? 2.5f : 1.5f), perf ? 0.08f : 0.04f));
+  StoreCfgF32(cfg, 1744 + 420, LoadCfgF32(cfg, 1744 + 420) * (perf ? 0.55f : 0.75f));
   StoreCfgI32(cfg, 1744 + 440, perf ? 1 : 0);  // LRShadowDisable
   StoreCfgF32(cfg, 1744 + 492, LoadCfgF32(cfg, 1744 + 492) * (perf ? 0.60f : 0.75f));
 
+  // Particles (+2388)
+  if (vt_part == kVtParticles) {
+    StoreCfgI32(cfg, 2388 + 12, std::min(LoadCfgI32(cfg, 2388 + 12), perf ? 8 : 16));  // AmbianceParticlesMaxStarted
+  }
+
+  // DeferredFX (+2448): disable expensive multi-tap NPC skin SSS & hair filter passes
+  if (vt_dfx == kVtDeferredFX) {
+    StoreCfgI32(cfg, 2448 + 24, 0);  // SkinSSSSamples
+    StoreCfgI32(cfg, 2448 + 72, 0);  // HairFilterSamples
+  }
+
   out_lod_scale = new_lod;
   RGPU_INFO("[renut] WatchDogs CRenderConfig {} ({:#010x}) preset={}: "
-            "UseSSAO {}->0 FogHalfRes {}->1 DOF {}->0 MB {}->0 FXAA {}->{} | "
+            "UseSSAO {}->0 FogHalfRes {}->1 DOF {}->0 MB {}->0 FXAA {}->{} ParaDis={} | "
             "LodScale {:.2f}->{:.2f} KillLodScale {:.2f}->{:.2f} RealTreesLodScale {:.2f}->{:.2f} "
             "LeavesRatio {:.2f}->{:.2f} SceneObjMin {:.3f}->{:.3f} BldgSwitch {:.1f}->{:.1f} | "
-            "SoftShadows {}->0 ShBlur {}->0 LRShadowDisable {}->{} SunRange ({:.1f},{:.1f},{:.1f},{:.1f})->({:.1f},{:.1f},{:.1f},{:.1f})",
+            "Cascades {}->{} ShMap {}->{} CSM {}->{} SoftShadows {}->0 ShBlur {}->0 LRShadowDisable {}->{} "
+            "SunRange ({:.1f},{:.1f},{:.1f},{:.1f})->({:.1f},{:.1f},{:.1f},{:.1f}) | "
+            "NoLodDither={} NoDepthAlpha={} NoVegDisp={} NoSSS/Hair={}",
             tag, va, perf ? "performance" : "balanced",
-            o_ssao, o_fog_hr, o_dof, o_mb, o_fxaa, perf ? 0 : 1,
+            o_ssao, o_fog_hr, o_dof, o_mb, o_fxaa, perf ? 0 : 1, disable_paraboloid ? 1 : 0,
             o_lod, new_lod, o_kill, new_kill, o_trees, new_trees, o_leaves, new_leaves,
             o_scene_min, new_scene_min, o_bld_sw, new_bld_sw,
+            o_casc, new_casc, o_sh_sz, new_sh_sz, o_csm_sz, new_csm_sz,
             o_soft, o_sh_blur, o_lr_dis, perf ? 1 : 0,
             o_sun0, o_sun1, o_sun2, o_sun3,
-            o_sun0 * sun_mul, o_sun1 * sun_mul, o_sun2 * sun_mul, o_sun3 * sun_mul);
+            o_sun0 * sun_mul, o_sun1 * sun_mul, o_sun2 * sun_mul, o_sun3 * sun_mul,
+            vt_dith == kVtLodDithering ? 1 : 0, vt_depth == kVtDepthPass ? 1 : 0,
+            vt_veg == kVtVegetation ? 1 : 0, vt_dfx == kVtDeferredFX ? 1 : 0);
   return true;
 }
 
@@ -413,6 +502,9 @@ void TryApplyWatchdogsRenderConfigPreset() {
     if (u8 *copy_ptr = GuestPtr<u8>(copy_va)) {
       if (u32(LoadCfgI32(copy_ptr, 0)) == kVtRenderConfig &&
           (LoadCfgI32(copy_ptr, 820 + 96) != 1 || LoadCfgI32(copy_ptr, 1744 + 296) != 0 ||
+           LoadCfgI32(copy_ptr, 1168 + 12) != (disable_paraboloid ? 1 : 0) ||
+           (u32(LoadCfgI32(copy_ptr, 1680)) == kVtLodDithering && LoadCfgI32(copy_ptr, 1680 + 12) != 1) ||
+           (u32(LoadCfgI32(copy_ptr, 1256)) == kVtVegetation && LoadCfgI32(copy_ptr, 1256 + 28) != 0) ||
            std::abs(LoadCfgF32(copy_ptr, 1408 + 60) - expected_lod_scale) > 1e-3f)) {
         patched_cfg = 0;
         patched_copy = 0;
@@ -439,6 +531,9 @@ void TryApplyWatchdogsRenderConfigPreset() {
           u32(LoadCfgI32(copy_ptr, 0)) == kVtRenderConfig &&
           LoadCfgI32(copy_ptr, 820 + 96) == 1 &&
           LoadCfgI32(copy_ptr, 1744 + 296) == 0 &&
+          LoadCfgI32(copy_ptr, 1168 + 12) == (disable_paraboloid ? 1 : 0) &&
+          (u32(LoadCfgI32(copy_ptr, 1680)) != kVtLodDithering || LoadCfgI32(copy_ptr, 1680 + 12) == 1) &&
+          (u32(LoadCfgI32(copy_ptr, 1256)) != kVtVegetation || LoadCfgI32(copy_ptr, 1256 + 28) == 0) &&
           std::abs(LoadCfgF32(copy_ptr, 1408 + 60) - expected_lod_scale) < 1e-4f;
       if (already_scaled) {
         patched_copy = copy_va;
