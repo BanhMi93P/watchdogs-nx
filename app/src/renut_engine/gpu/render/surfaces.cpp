@@ -202,11 +202,17 @@ uint64_t TargetKey(const d3d::SurfaceDesc &desc, bool depth, plume::RenderFormat
   const u32 samples_x = guest_msaa >= 2u ? 2u : 1u;
   const u32 edram_fmt = (u32(desc.ColorInfo) >> 16) & 0xFu;
   // Xbox 360 EDRAM tiles are 80x16 samples for 32bpp formats and 40x16 for 64bpp color formats (5, 7, 15).
-  // Keying by EDRAM tile columns unifies equivalent pitches (e.g. 1152 and 1200 -> 15 columns) onto one target.
-  const u32 tile_samples_x = (!depth && (edram_fmt == 5u || edram_fmt == 7u || edram_fmt == 15u)) ? 40u : 80u;
+  // Keying by EDRAM tile columns unifies equivalent pitches (e.g. 1152 and 1200 -> 15 columns) onto one target,
+  // while keeping 64bpp views (and 64bpp FP16 cf=7 vs fixed16 cf=5) separate from 32bpp views so e.g. the 1x1
+  // FP16 GI probe (pitch 80 -> 2 cols, cf=7) never aliases the 120x2176 32bpp GI volume (pitch 160 -> 2 cols)
+  // or shares a HostSurface with 32bpp 7e3 / 64bpp fixed16 targets. Max tile_cols is ceil(16383*2/40)=820 (<4096).
+  const bool is_64bpp = !depth && (edram_fmt == 5u || edram_fmt == 7u || edram_fmt == 15u);
+  const bool is_fp16 = !depth && edram_fmt == 7u;
+  const u32 tile_samples_x = is_64bpp ? 40u : 80u;
   const u32 tile_cols = ((info & 0x3FFFu) * samples_x + tile_samples_x - 1u) / tile_samples_x;
   const uint64_t msaa = guest_msaa == 0 ? 0 : g_msaa_latched >= 4 ? 2 : g_msaa_latched >= 2 ? 1 : 0;
-  return uint64_t(u32(desc.ColorInfo) & 0xFFFu) | uint64_t(tile_cols & 0x3FFFu) << 12 |
+  return uint64_t(u32(desc.ColorInfo) & 0xFFFu) | uint64_t(tile_cols & 0xFFFu) << 12 |
+         uint64_t(is_fp16) << 24 | uint64_t(is_64bpp) << 25 |
          uint64_t(guest_msaa) << 26 | uint64_t(depth) << 28 |
          uint64_t(scale.code & 7u) << 29 | uint64_t(u32(format) & 0xFFFFFFu) << 32 | msaa << 56;
 }
@@ -1702,6 +1708,8 @@ HostSurface *GetHostSurfaceLocked(u32 surface_va) {
     if (ColorInfoEpochChange(m.surface->color_info_word, desc->ColorInfo)) [[unlikely]]
       ++g_color_info_epoch;
     m.surface->color_info_word = desc->ColorInfo;  // halo3-nx
+    m.surface->sasrt_fixed16 = !m.surface->depth && (((u32(desc->ColorInfo) >> 16) & 0xFu) == 4u ||
+                                                     ((u32(desc->ColorInfo) >> 16) & 0xFu) == 5u);
     m.surface->sasrt_used_frame = g_sasrt_frames;  // sasrt-nx (2026-11-09, sasrt_retire_idle_targets_frames; port 58)
     // banjo-nx (2026-10-21, internal resolution): the composite's target after the composite: its UI target.
     if (g_ui.redirect && m.surface == g_ui.scene)
@@ -1915,6 +1923,8 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
     if (ColorInfoEpochChange(slot->color_info_word, desc->ColorInfo)) [[unlikely]]  // port 429 / 449: as above
       ++g_color_info_epoch;
     slot->color_info_word = desc->ColorInfo;  // halo3-nx
+    slot->sasrt_fixed16 = !slot->depth && (((u32(desc->ColorInfo) >> 16) & 0xFu) == 4u ||
+                                           ((u32(desc->ColorInfo) >> 16) & 0xFu) == 5u);
     if (slot->width >= min_width && slot->height >= min_height && slot->scale == scale)
       return slot.get();
     // A larger surface over the view, or a larger tiling: grow it, keeping
@@ -2010,14 +2020,14 @@ HostSurface *DepthRestoreSourceLocked(const HostSurface *depth) {
           const HostSurface *c = target.get();
           if (c && !c->depth && (key & 0xFFF) == (own_key & 0xFFF))
             others += fmt::format(" [{:08X} {}x{} pitch {} msaa {} format {} samples {} scale {}{}]", c->guest_va,
-                                  c->width, c->height, (key >> 12) & 0x3FFF, (key >> 26) & 3, u32(c->format),
+                                  c->width, c->height, (key >> 12) & 0xFFF, (key >> 26) & 3, u32(c->format),
                                   u32(c->samples), c->scale.code,
                                   std::find(d->sasrt_restore_candidates.begin(), d->sasrt_restore_candidates.end(),
                                             c) != d->sasrt_restore_candidates.end() ? " CANDIDATE" : "");
         }
         RGPU_INFO("[renut] depth restore candidates of depth target {:08X} {}x{} (EDRAM base {}, pitch {}, msaa {}): {} "
                   "taken; colour targets at the same base:{}", depth->guest_va, depth->width, depth->height,
-                  own_key & 0xFFF, (own_key >> 12) & 0x3FFF, (own_key >> 26) & 3, d->sasrt_restore_candidates.size(),
+                  own_key & 0xFFF, (own_key >> 12) & 0xFFF, (own_key >> 26) & 3, d->sasrt_restore_candidates.size(),
                   others.empty() ? " none" : others);
       }
       sasrt::gpu_round::Count(sasrt::gpu_round::kRtRestoreCandidates, 1, 1);

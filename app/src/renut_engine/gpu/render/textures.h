@@ -290,6 +290,7 @@ struct BindEffects {
   // banjo-nx (2026-10-19, render-thread proposal 3): the bind went through a depth resolve's words (a view of them, or
   // a copy; EnsureDepthWordsLocked), which every depth resolve can change: such a memo entry also holds g_depth_epoch.
   bool depth_source = false;
+  bool stacked_alias = false;
   bool tiled_alias = false;
   // banjo-nx (2026-10-27, render thread night): transition[0] is the fetch's own texture (TextureSlot), not a resolve's
   // alias or depth words: the one the frame's content check is for (RefreshBindingLocked).
@@ -422,6 +423,7 @@ void UpdateResolveMipsLocked(HostTexture *texture, const plume::RenderRect &rect
 // banjo-nx (2026-10-28, banjo_renut_lazy_resolve_mips; from sa2-nx; render/draw.cpp): makes a resolve destination's
 // pending host levels (before a read of them or another write of its level 0; outside a draw's framebuffer).
 void FlushResolveMipsLocked(HostTexture &t);
+void EnsureColorResolveMaterialisedLocked(HostTexture &dest);
 
 // A single-level color target of a resolve destination's format and host
 // size, which a multisampled resolve into one with host levels goes through

@@ -67,19 +67,19 @@ banjo_gpu_bool_spec = false
 asura_switch_ui_thread_off_core0 = true
 blur_renut_ring_cleaner_priority = 47
 switch_thread_priorities = "Main XThread=0x2F,@83939668=0x2D,@839396C8=0x2D,Dare::AudioRend=0x30,Dare::XAudio2Vo=0x32,@838CA2A8=0x30"
-switch_thread_cores = "@83939668=0x8,@839396C8=0x8,@838CA2A8=0xD@2"
+switch_thread_cores = "Main XThread=0x1,Dare::CommandEx=0x4,@83939668=0x8,@839396C8=0x8,@838CA2A8=0xD@2"
 audio_xma_in_worker = 3
 audio_maxqframes = 16
 audio_switch_frames_in_queue = 16
 audio_switch_pump_pairs = true
 banjo_xma_frame_cache_mb = 64
-masseffect_io_ranges_mb = 192
-masseffect_io_ranges_min_kb = 32
+masseffect_io_ranges_mb = 160
+masseffect_io_ranges_min_kb = 4
 audio_xma_kick_wake_idle_only = true
 audio_xma_kick_without_lock = true
 kernel_handle_lookup_striped = true
 kernel_critsec_direct_futex = true
-kernel_critsec_spin = 160
+kernel_critsec_spin = 384
 thread_mutant_acquire_fast = true
 thread_semaphore_address_wait = true
 clock_no_scaling = true
@@ -112,6 +112,7 @@ sasrt_gpu_tiled_cache = false
 watchdogs_renut_depth_backup_copy = true
 gears_fused_fp10_resolve = true
 banjo_renut_all_surface_headers = true
+renut_occlusion_real = true
 watchdogs_renut_spec_cached_sync = true
 watchdogs_renut_srgb_spec_async = true
 watchdogs_deko3d_direct_cache_read = true

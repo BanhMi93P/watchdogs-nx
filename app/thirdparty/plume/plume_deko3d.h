@@ -961,9 +961,11 @@ namespace plume {
         bool dropImagePool();  // every ready pooled image freed (an allocation failed); whether there was one
         std::atomic<uint64_t> submitSerial{1};
         std::atomic<uint64_t> completedSerial{0};
+        std::atomic<uint64_t> completedListSerial{0};
         static constexpr uint32_t SerialFences = 16;
         DkFence serialFences[SerialFences]{};
         uint64_t serialFenceValue[SerialFences] = {};
+        uint64_t serialListValue[SerialFences] = {};
 
         // Descriptors written by the CPU since the GPU's descriptor cache was last invalidated (by a command list).
         std::atomic<uint64_t> descriptorEpoch{1};
@@ -1039,7 +1041,7 @@ namespace plume {
         bool imageAlloc(uint32_t size, uint32_t alignment, Deko3DImageAlloc &out, bool dedicated = false);
         void retire(const Deko3DImageAlloc &image, DkMemBlock block);
         void collectRetired();
-        void noteSubmission(); // after a submission: a fence for its serial
+        void noteSubmission(uint64_t maxListSerial = 0); // after a submission: a fence for its serial
         // banjo-nx (2026-10-21): 'pendingKey' set (asyncVariants): a variant neither loaded nor in the cache is queued
         // for the uam thread and the shader's generic one is returned, its key in *pendingKey (0 otherwise).
         // banjo-nx (2026-10-23): 'noCompile': nullptr instead of compiling a variant neither loaded nor in the cache.

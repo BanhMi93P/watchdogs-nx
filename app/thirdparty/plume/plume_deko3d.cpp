@@ -2384,35 +2384,47 @@ namespace plume {
         return true;
     }
 
-    void Deko3DDevice::noteSubmission() {
+    void Deko3DDevice::noteSubmission(uint64_t maxListSerial) {
         // A fence per submission serial (16 in a ring): what was retired before a submission is freed once its fence
         // signalled.
         std::lock_guard<std::mutex> lock(retireMutex);
         const uint64_t serial = submitSerial.load(std::memory_order_relaxed);
-        DkFence &fence = serialFences[serial % SerialFences];
-        if (serialFenceValue[serial % SerialFences] != 0) {
+        const uint32_t slot = uint32_t(serial % SerialFences);
+        DkFence &fence = serialFences[slot];
+        if (serialFenceValue[slot] != 0) {
             // The ring wrapped: that older submission must be finished before its fence is reused.
             dkFenceWait(&fence, -1);
-            completedSerial.store(std::max(completedSerial.load(), serialFenceValue[serial % SerialFences]));
+            completedSerial.store(std::max(completedSerial.load(), serialFenceValue[slot]));
+            if (serialListValue[slot] != 0)
+                completedListSerial.store(std::max(completedListSerial.load(std::memory_order_relaxed), serialListValue[slot]), std::memory_order_release);
         }
         dkQueueSignalFence(queue, &fence, false);
-        serialFenceValue[serial % SerialFences] = serial;
+        serialFenceValue[slot] = serial;
+        serialListValue[slot] = maxListSerial;
         submitSerial.store(serial + 1, std::memory_order_release);
     }
 
     void Deko3DDevice::collectRetired() {
         std::lock_guard<std::mutex> lock(retireMutex);
+        const uint64_t nextSub = submitSerial.load(std::memory_order_relaxed);
+        uint64_t done = completedSerial.load(std::memory_order_relaxed);
+        if (done + 1 < nextSub) {
+            uint64_t doneList = completedListSerial.load(std::memory_order_relaxed);
+            for (uint32_t i = 0; i < SerialFences; i++) {
+                if (serialFenceValue[i] > done && dkFenceWait(&serialFences[i], 0) == DkResult_Success) {
+                    done = std::max(done, serialFenceValue[i]);
+                    if (serialListValue[i] > doneList)
+                        doneList = serialListValue[i];
+                }
+            }
+            completedSerial.store(done, std::memory_order_release);
+            completedListSerial.store(doneList, std::memory_order_release);
+        }
         // Port 451 (2026-11-30; found by the review of the day's ports): the pool's own lists too. Pooled images go to
         // poolPending, not retired, so with nothing else retired they never became ready (never reused) and were never
         // trimmed to the pool's size: every destroyed texture kept its memory, uncounted, while textures alone churned.
         if (retired.empty() && poolPending.empty() && poolReady.empty())
             return;
-        uint64_t done = completedSerial.load();
-        for (uint32_t i = 0; i < SerialFences; i++) {
-            if (serialFenceValue[i] > done && dkFenceWait(&serialFences[i], 0) == DkResult_Success)
-                done = std::max(done, serialFenceValue[i]);
-        }
-        completedSerial.store(done);
         // fable2-nx (2026-11-17, Deko3DSetImagePoolMb): pooled images the GPU has passed become ready; the pool keeps
         // at most its size (and nothing while the heap's room is short), the rest freed below as retired memory.
         if (!poolPending.empty()) {
@@ -3397,8 +3409,8 @@ namespace plume {
     // vertex shader's outputs (905: all written) and the pixel shader's zero inputs (906: read, zero), early depth (909:
     // after the shader). The configuration's (907, 908, 910-913) stay: skin-once (913) writes rows other draws read.
     static bool isConfigSpec(uint32_t id) {
-        return id == 907 || id == 908 || (id >= 910 && id <= 914) || id == 925 || id == 927 ||
-               id == 928 || id == 930 || id == 975 || id == 976;
+        return id == 907 || id == 908 || (id >= 910 && id <= 914) || id == 924 || id == 925 || id == 927 ||
+               id == 928 || id == 930 || id == 975 || id == 976 || id == 990;
     }
 
     static bool genericDrops(uint32_t id) {

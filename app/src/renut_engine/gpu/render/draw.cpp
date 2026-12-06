@@ -8161,6 +8161,7 @@ struct WholeSighting {
   uint64_t hash = 0;
   uint64_t seen = UINT64_MAX;
   uint64_t checked = UINT64_MAX;
+  uint64_t dirty_frame = UINT64_MAX;
   u8 dirty_streak = 0;
 };
 constexpr u32 kWholeSightingSlots = 16384;
@@ -8180,7 +8181,13 @@ CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs, 
         ws.hash = tag;
         ws.seen = g_flush_serial;
         ws.checked = g_flush_serial;
+        ws.dirty_frame = UINT64_MAX;
         ws.dirty_streak = 1;
+        return WholeMiss<CachedStream>(kWhyStreamWritten);
+      }
+      if (ws.dirty_frame == g_stream_cache_frame && ws.dirty_streak >= 2) {
+        if (out_dirty)
+          *out_dirty = true;
         return WholeMiss<CachedStream>(kWhyStreamWritten);
       }
       if (ws.checked == g_flush_serial) {
@@ -8193,11 +8200,15 @@ CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs, 
         ws.seen = g_flush_serial;
         if (ws.dirty_streak < 255u)
           ++ws.dirty_streak;
-        if (out_dirty && ws.dirty_streak >= 2)
-          *out_dirty = true;
+        if (ws.dirty_streak >= 2) {
+          ws.dirty_frame = g_stream_cache_frame;
+          if (out_dirty)
+            *out_dirty = true;
+        }
         return WholeMiss<CachedStream>(kWhyStreamWritten);
       }
       ws.dirty_streak = 0;
+      ws.dirty_frame = UINT64_MAX;
       if (g_flush_serial < ws.seen + kWholeStableFlushes)
         return WholeMiss<CachedStream>(kWhyStreamWritten);
       existing = g_stream_memo.Make(g_stream_cache, key, kh);
@@ -16238,15 +16249,18 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       gpu_profile::Mark(s, f.profile_label);
     gpu_profile::CountDraw(s, f.profile_label);
   }
+  uint64_t fast_color_seq = 0;
   for (u32 i = 0; i < targets.color_count && i < f.kp_hot.color_count; ++i)
     if ((f.kp_hot.color_mask >> (4 * i)) & 0xF) {
+      if (!fast_color_seq)
+        fast_color_seq = ++g_surface_write_seq;
       ++targets.colors[i]->writes;  // (a fast draw is never a ping-pong cover: its write ends the target's strip token)
       if (targets.colors[i]->rr[0].dest_va | targets.colors[i]->rr[1].dest_va | targets.colors[i]->rr[2].dest_va |
           targets.colors[i]->rr[3].dest_va)
         RrNoteDrawWrite(targets.colors[i]);  // ssasr-nx (2026-12-01, ssasr_resolve_dirty_rect)
-      targets.colors[i]->write_seq = ++g_surface_write_seq;  // sasrt-nx: the EDRAM depth restore
-      targets.colors[i]->blur_draw_seq = g_surface_write_seq;  // blur-nx (2026-11-10, port 76; its key 216)
-      g_blur_color_write_last = g_surface_write_seq;  // blur-nx (2026-11-11, port 76; its key 220)
+      targets.colors[i]->write_seq = fast_color_seq;  // sasrt-nx: the EDRAM depth restore
+      targets.colors[i]->blur_draw_seq = fast_color_seq;  // blur-nx (2026-11-10, port 76; its key 216)
+      g_blur_color_write_last = fast_color_seq;  // blur-nx (2026-11-11, port 76; its key 220)
       if (AsuraViewSync32bppOn()) [[unlikely]]
         targets.colors[i]->synced_view = nullptr;  // asura-nx: it holds its own pixels again
       targets.colors[i]->depth_words_restore_src = nullptr;
@@ -20529,13 +20543,12 @@ static u32 ReadbackGuestTexelBytes(plume::RenderFormat host, u32 guest_fmt) {
   case 30u:
   case 36u:  // k_32_FLOAT
     return 4u;
-  case 29u:  // k_32_32_FLOAT
-    return 8u;
   case 31u:  // k_16_16_FLOAT
     return 4u;
+  case 29u:  // k_16_16_16_16_EXPAND (base format k_16_16_16_16_FLOAT: 4x FP16)
   case 32u:  // k_16_16_16_16_FLOAT
+  case 37u:  // k_32_32_FLOAT
     return 8u;
-  case 37u:
   case 38u:  // k_32_32_32_32_FLOAT
     return 16u;
   default:
@@ -20674,10 +20687,10 @@ void QueueResolveReadbackLocked(VideoState &s, HostTexture *dest, uint32_t slice
   u32 texel_words = 0u;
   plume::RenderFormat readback_fmt = dest->host_format;
   if (ReadbackHostTexelBytes(dest->host_format) != 0u) {
-    if (guest_fmt == 29u || guest_fmt == 31u) {
+    if (guest_fmt == 31u || guest_fmt == 37u) {
       texel_words = 2u;
       readback_fmt = plume::RenderFormat::R32G32_FLOAT;
-    } else if (guest_fmt == 37u || guest_fmt == 38u || guest_fmt == 32u) {
+    } else if (guest_fmt == 29u || guest_fmt == 32u || guest_fmt == 38u) {
       texel_words = 4u;
       readback_fmt = plume::RenderFormat::R32G32B32A32_FLOAT;
     } else if (guest_fmt == 30u || guest_fmt == 36u) {
@@ -20784,11 +20797,11 @@ void CompleteResolveReadbacksLocked(uint32_t slot) {
       }
       if (u8 *guest = GuestPhysicalPtr<u8>(r.guest_pa)) {
         u32 written_bytes = 0;
-        if (r.guest_format == 29u) {  // k_32_32_FLOAT
+        if (r.guest_format == 37u) {  // k_32_32_FLOAT
           const u32 big[2] = {__builtin_bswap32(fbits[0]), __builtin_bswap32(fbits[1])};
           std::memcpy(guest, big, 8);
           written_bytes = 8u;
-        } else if (r.guest_format == 37u || r.guest_format == 38u) {  // k_32_32_32_32_FLOAT
+        } else if (r.guest_format == 38u) {  // k_32_32_32_32_FLOAT
           const u32 big[4] = {__builtin_bswap32(fbits[0]), __builtin_bswap32(fbits[1]),
                               __builtin_bswap32(fbits[2]), __builtin_bswap32(fbits[3])};
           std::memcpy(guest, big, 16);
@@ -20798,7 +20811,7 @@ void CompleteResolveReadbacksLocked(uint32_t slot) {
                                    __builtin_bswap16(ReadbackFloatBitsToHalf(fbits[1]))};
           std::memcpy(guest, big, 4);
           written_bytes = 4u;
-        } else if (r.guest_format == 32u) {  // k_16_16_16_16_FLOAT
+        } else if (r.guest_format == 29u || r.guest_format == 32u) {  // k_16_16_16_16_EXPAND / k_16_16_16_16_FLOAT
           const uint16_t big[4] = {__builtin_bswap16(ReadbackFloatBitsToHalf(fbits[0])),
                                    __builtin_bswap16(ReadbackFloatBitsToHalf(fbits[1])),
                                    __builtin_bswap16(ReadbackFloatBitsToHalf(fbits[2])),
@@ -25225,6 +25238,18 @@ std::string DepthWordsCensusReport() {
   return out;
 }
 
+static uint64_t g_color_resolve_seq = 0;
+
+void EnsureColorResolveMaterialisedLocked(HostTexture &dest) {
+  if ((dest.handed_from || dest.held_current) && MaterialiseLocked(dest, false)) {
+    dest.color_resolve_seq = ++g_color_resolve_seq;
+    if (dest.has_stacked_alias || (WatchdogsFmt8AliasOn() && dest.has_tiled_alias)) {
+      ++g_texture_epoch;
+      BumpTexturePage(dest.base_page);
+    }
+  }
+}
+
 void EnsureDepthWordsLocked(HostTexture &dest) {
   DepthResolveReadLocked(dest, 2);  // vivapinata-nx (2026-11-12, vivapinata_depth_resolve_skip_unread)
   DepthWordsCensusRead(dest);  // renut-ultimate (2026-11-13, sasrt-nx's R1)
@@ -26151,7 +26176,6 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
         static const bool stacked_alias_on = REXCVAR_QUERY(bool, asura_renut_stacked_resolve_alias);
         static const bool fmt8_alias_on = WatchdogsFmt8AliasOn();
         if (stacked_alias_on || fmt8_alias_on) [[unlikely]] {
-          static uint64_t g_color_resolve_seq = 0;
           dest->color_resolve_seq = ++g_color_resolve_seq;
           if (dest->has_stacked_alias || (fmt8_alias_on && dest->has_tiled_alias)) {
             ++g_texture_epoch;

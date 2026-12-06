@@ -1550,6 +1550,7 @@ uint32_t Level0Slot(HostTexture &t);
 
 void CopyStackedResolve(HostTexture &t, HostTexture &source) {
   t.depth_words_owner = nullptr;
+  EnsureColorResolveMaterialisedLocked(source);
   if (source.color_resolve_seq == 0 ||
       t.copied_resolve == source.color_resolve_seq)
     return;
@@ -1730,6 +1731,7 @@ HostTexture *Tiled8_32ResolveSource(u32 texture_va, const TextureFetch &fetch) {
 
 void CopyTiled8_32AliasLocked(HostTexture &dst, HostTexture &src) {
   dst.depth_words_owner = nullptr;
+  EnsureColorResolveMaterialisedLocked(src);
   if (src.color_resolve_seq == 0 || dst.copied_resolve == src.color_resolve_seq ||
       dst.color_resolve_seq >= src.color_resolve_seq)
     return;
@@ -2512,7 +2514,8 @@ void AdvanceTextureFrameLocked() {
     const uint64_t cap_bytes = uint64_t(cap_mb) << 20;
     const uint64_t cur_bytes = plume::GetDeko3DStats().imageBytes;
     if (cur_bytes > cap_bytes) {
-      DropParkedTexturesLocked();
+      if (cur_bytes > cap_bytes + (32ull << 20))
+        DropParkedTexturesLocked();
       struct StaleTex {
         u32 va;
         uint64_t used_frame;
@@ -2531,6 +2534,7 @@ void AdvanceTextureFrameLocked() {
         }
       }
       if (!stale.empty()) {
+        DropParkedTexturesLocked();
         std::sort(stale.begin(), stale.end(),
                   [](const StaleTex &a, const StaleTex &b) { return a.used_frame < b.used_frame; });
         const uint64_t target_reclaim = (cur_bytes - cap_bytes) + (32ull << 20);
@@ -2543,8 +2547,10 @@ void AdvanceTextureFrameLocked() {
           if (reclaimed >= target_reclaim)
             break;
         }
-        plume::Deko3DReleaseEmptyImageChunks(false);
-        plume::Deko3DRegionGiveBack();
+        if (reclaimed >= (8ull << 20)) {
+          plume::Deko3DReleaseEmptyImageChunks(false);
+          plume::Deko3DRegionGiveBack();
+        }
         static uint32_t cap_logged = 0;
         if (cap_logged++ < 32) {
           RGPU_INFO("Textures: cache cap {} MB (imageBytes {} MB) evicted {}/{} stale (>=600f) textures (~{} MB est)",
@@ -3169,6 +3175,8 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   } else if (stacked_source && !t.gpu_written) {
     stacked_source->used_frame = g_frame;
     CopyStackedResolve(t, *stacked_source);  // asura-nx
+    if (fx)
+      fx->stacked_alias = true;
   } else if (tiled_source) {
     tiled_source->used_frame = g_frame;
     CopyTiled8_32AliasLocked(t, *tiled_source);  // watchdogs-nx
@@ -3271,7 +3279,7 @@ bool RefreshBindingLocked(u32 texture_va, const TextureFetch &device_fetch, cons
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kRefreshBinding);  // blur-nx (2026-11-17)
   HostTexture *t = fx.transition[0];
   if (!t || fx.depth_source || fx.words_viewed || fx.handover_surface || fx.handover_image || fx.transition[1] ||
-      fx.tiled_alias)
+      fx.stacked_alias || fx.tiled_alias)
     return false;
   t->used_frame = g_frame;
   // A resolve's alias, or a texture the GPU wrote: BindTextureLocked checks nothing for them.

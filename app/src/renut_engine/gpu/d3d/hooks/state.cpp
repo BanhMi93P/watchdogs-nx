@@ -831,9 +831,12 @@ void SetWdShaderConstantF(u32 device_va, u32 start, u32 data_va, u32 count, u64 
 void ApplyWdShaderConstants(native::Device device, bool pixel, const u8 *table) {
   if (!table)
     return;
-  const u64 float_clear = u64(*reinterpret_cast<const be_u64 *>(table));
-  const u32 pending_word = pixel ? 1u : 0u;
-  device.SetPending(pending_word, device.Pending(pending_word) & ~float_clear);
+  // Do NOT clear m_Pending[0..1] for float_clear: Renut relies on m_Pending[0..1] to sync
+  // device->m_Constants into g_delta_device, and PushFloatConstants overlays shader literals
+  // independently from ShaderCacheEntry (matching d3d_native_state.cpp SetVertex/PixelShader).
+  // Clearing m_Pending[0..1] here dropped live float-constant updates and locked them stale under
+  // SetWdShaderConstantF's changed_mask check.
+  (void)pixel;
   if (u64(*reinterpret_cast<const be_u64 *>(table + 8)) != 0)
     device.Dirty(4, u64(1) << 56);
   const u32 size = u32(*reinterpret_cast<const be_u32 *>(table + 16));

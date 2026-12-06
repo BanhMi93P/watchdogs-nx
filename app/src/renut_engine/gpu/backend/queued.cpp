@@ -1780,9 +1780,12 @@ inline uint64_t ChangedGroups(uint64_t dirty, const u8 *bytes, const u8 *shadow,
   marks = 0;
   const uint64_t tag_states = uint64_t(device->m_Pending[2]), tag_fetch = uint64_t(device->m_Pending[3]),
                  tag_misc = uint64_t(device->m_Pending[4]);
+  // Include unhooked XDK inline writes: m_MaxAnisotropy (+0x2A70), Viewport/ScissorRect (+0x32E0..0x331F),
+  // WindowScissor (+0x28C0), and Vport* (+0x2908) so host50 #2 never trips on unmarked chunks.
   const uint64_t tagged =
       (native::TagChunks(tag_states, tag_fetch, tag_misc) | native::TouchBits(0x2A70, 26) |
-       native::TouchBits(0x2B34, 8)) &
+       native::TouchBits(0x2B34, 8) | native::TouchBits(0x32E0, 64) |
+       native::TouchBits(0x28C0, 12) | native::TouchBits(0x2908, 24)) &
       kReadTouchBits;
   const uint64_t vs = c.vs | uint64_t(device->m_Pending[0]);
   const uint64_t ps = c.ps | uint64_t(device->m_Pending[1]);
@@ -2009,7 +2012,8 @@ bool StagingOn() {
   const uint64_t st = uint64_t(device->m_Pending[2]), ft = uint64_t(device->m_Pending[3]),
                  mt = uint64_t(device->m_Pending[4]);  // (N18's census reads them after the clear below)
   const uint64_t tagged =
-      (native::TagChunks(st, ft, mt) | native::TouchBits(0x2A70, 26) | native::TouchBits(0x2B34, 8)) &
+      (native::TagChunks(st, ft, mt) | native::TouchBits(0x2A70, 26) | native::TouchBits(0x2B34, 8) |
+       native::TouchBits(0x32E0, 64) | native::TouchBits(0x28C0, 12) | native::TouchBits(0x2908, 24)) &
       kReadTouchBits;
   const uint64_t vs = c.vs | uint64_t(device->m_Pending[0]);
   const uint64_t ps = c.ps | uint64_t(device->m_Pending[1]);

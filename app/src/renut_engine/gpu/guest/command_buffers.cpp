@@ -2606,9 +2606,10 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   uint64_t marked = kAllChunks;
   const bool tracked = config.tags && native::TakeTouches(device_va, &marked);
   const uint64_t setter_marked = marked;  // banjo-nx (2026-10-26): before the inline writes' tags (the census)
-  // XDK 21256 inline SetSamplerState / SetPredication paths can write m_MaxAnisotropy (+0x2A70)
-  // and TilePredication/RunPredication (+0x2B34) without dirty tags; always check both chunks.
-  marked |= tag_chunks | native::TouchBits(0x2A70, 26) | native::TouchBits(0x2B34, 8);
+  // XDK 21256 inline writes can touch m_MaxAnisotropy (+0x2A70), Predication (+0x2B34),
+  // Viewport/ScissorRect (+0x32E0..0x331F), WindowScissor (+0x28C0), and Vport* (+0x2908) without dirty tags.
+  marked |= tag_chunks | native::TouchBits(0x2A70, 26) | native::TouchBits(0x2B34, 8) |
+            native::TouchBits(0x32E0, 64) | native::TouchBits(0x28C0, 12) | native::TouchBits(0x2908, 24);
   const bool from_marks = tracked && set.primed && fast_chunks && !g_tags_failed.load(std::memory_order_relaxed) &&
                           banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 21;
   set.primed = tracked;
