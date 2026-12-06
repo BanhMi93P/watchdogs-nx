@@ -1323,6 +1323,7 @@ namespace plume {
     // have made a chunk (a 32 MB block, 20-38 ms on the console, the heap's lock held) finds room. Not while the heap's
     // room is short; the governor's Deko3DReleaseEmptyImageChunks gives the spare back too. On by default.
     void Deko3DSetImageSpareChunk(bool on);
+    void Deko3DSetMemoryLow(bool low);
     // sasrt-nx (2026-11-09; port 58): render and depth targets of 1 MB and more in a chunk of their own (on by default),
     // so a target the renderer retires (a resolution change's set, an idle scale's) gives its memory back to the GPU
     // region at once, for buffers too, instead of a hole in a shared image chunk that only images can use; and the

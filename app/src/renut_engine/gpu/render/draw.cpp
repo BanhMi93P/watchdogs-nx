@@ -1330,7 +1330,7 @@ std::vector<QueuedStream> g_queued_streams(kQueuedStreamSlots);
 // 4-way per-(layout, stream, stride, endian) subrange reuse table: lets draws reading aligned slices of an
 // already-converted stream in the same frame reuse its upload ring allocation without reconverting.
 constexpr uint32_t kQueuedSubrangeSets = 256;
-constexpr uint32_t kQueuedSubrangeWays = 4;
+constexpr uint32_t kQueuedSubrangeWays = 8;
 QueuedStream g_queued_subranges[kQueuedSubrangeSets * kQueuedSubrangeWays];
 uint64_t g_queued_generation = 1;
 
@@ -8943,12 +8943,23 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     g_stream_memo.PrefetchEntry(keys[std::countr_zero(bits)]);
   if (call.indexed && !(g_whole_last_index && g_whole_last_index_key == index_key))
     g_index_memo.PrefetchEntry(index_key);
+  bool all_streams = true;
+  u32 first_miss_why = kWhyCount;
   for (u32 i = 0; i < key_count; ++i) {
     const u32 stream = key_streams[i];
     CachedStream *c = WholeStreamCopy(keys[i], layout.streams[stream]);
-    if (!c)
-      return false;
+    if (!c) {
+      if (all_streams) {
+        all_streams = false;
+        first_miss_why = g_whole_why_last;
+      }
+      continue;
+    }
     copies[stream] = c;
+  }
+  if (!all_streams) {
+    g_whole_why_last = first_miss_why;
+    return false;
   }
   CachedIndices *ci = nullptr;
   if (call.indexed) {
@@ -9195,7 +9206,8 @@ bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies
 // draw (GetStreamSource ran twice a stream).
 bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs,
                  const u32 *shader_strides, const HostVertexLayout &layout, uint64_t layout_hash,
-                 const Geometry &g, const GpuStreams &gpu_streams, const StreamSource *sources = nullptr) {
+                 const Geometry &g, const GpuStreams &gpu_streams, const StreamSource *sources = nullptr,
+                 CachedStream *const *partial_whole = nullptr) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kBindStreams);  // blur-nx (2026-11-17)
   plume::RenderCommandList *cmd = State().command_list;
   g_bound_stream_count = 0;
@@ -9235,6 +9247,25 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     const bool fills = src.data && count;
     const u8 *guest = fills ? src.data + size_t(first) * src.stride : nullptr;
     const bool queued = fills && !(stream == 0 && call.up_vertices);
+    if (partial_whole && partial_whole[stream] && partial_whole[stream]->copy &&
+        partial_whole[stream]->proven_flush == g_flush_serial && queued && src.stride && !src.held &&
+        !g.per_instance && first < src.vertex_count && count <= src.vertex_count - first) {
+      const CachedStream *wc = partial_whole[stream];
+      const size_t skip = size_t(first) * hs.host_stride;
+      if (skip + bytes <= wc->bytes) {
+        plume::RenderBufferReference ref = wc->copy.Ref();
+        ref.offset += skip;
+        const plume::RenderVertexBufferView view(ref, bytes);
+        const plume::RenderInputSlot slot(stream, hs.host_stride,
+                                          plume::RenderInputSlotClassification::PER_VERTEX_DATA);
+        BindHashed(cmd, view, slot);
+        static uint64_t g_partial_whole_reused = 0;
+        const uint64_t n = ++g_partial_whole_reused;
+        if (n == 1 || n == 1000 || n == 10000 || n == 100000)
+          RGPU_INFO("[renut] partial whole-stream reuse in BindStreams: {} stream binds saved from upload ring", n);
+        continue;
+      }
+    }
     const StreamKey key{guest, layout_hash, stream, src.stride, count, src.endian};
     // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_lean_diagnostics): the dump's check once, not a call per stream.
     static const bool stream_dump = !REXCVAR_GET(banjo_renut_lean_diagnostics) ||
@@ -12810,27 +12841,48 @@ static bool GuestBytesReadable(const u8 *p, size_t len) {
   // readable ranges that touch are one.
   struct ReadableMemo {
     const rex::memory::BaseHeap *heap = nullptr;
-    uint32_t lo = 0, hi = 0;
     uint64_t generation = 0;
+    uint32_t block = UINT32_MAX;
+    uint16_t page_mask = 0;
+    uint32_t lo = 0, hi = 0;
   };
   static constexpr uint32_t kReadableMemoSlots = 4096;
   static ReadableMemo memo[kReadableMemoSlots];
   const uint32_t lo = uint32_t(address), hi = uint32_t(address + len - 1);
   const bool memo_on = sasrt::gpu_round::On(sasrt::gpu_round::kRt2ReadableMemo);
   const uint64_t generation = rex::memory::g_page_access_generation.load(std::memory_order_acquire);
-  ReadableMemo &m = memo[((lo >> 16) ^ (lo >> 28)) & (kReadableMemoSlots - 1u)];
-  if (memo_on && m.heap == heap && m.generation == generation && m.lo <= lo && hi <= m.hi) {
+  const uint32_t blk = lo >> 16;
+  const bool single_blk = blk == (hi >> 16);
+  const uint16_t pmask = single_blk
+                             ? uint16_t(((1u << (((hi >> 12) & 15u) - ((lo >> 12) & 15u) + 1u)) - 1u)
+                                        << ((lo >> 12) & 15u))
+                             : 0u;
+  ReadableMemo &m = memo[(blk ^ (blk >> 12)) & (kReadableMemoSlots - 1u)];
+  if (memo_on && m.heap == heap && m.generation == generation &&
+      ((single_blk && m.block == blk && (m.page_mask & pmask) == pmask) ||
+       (m.lo <= lo && hi <= m.hi))) {
     sasrt::gpu_round::Count(sasrt::gpu_round::kRt2ReadableMemo);
     return true;
   }
   const bool readable = uint32_t(heap->QueryRangeAccess(lo, hi)) & uint32_t(rex::memory::PageAccess::kReadOnly);
   if (memo_on && readable) {
     sasrt::gpu_round::Count(sasrt::gpu_round::kRt2ReadableMemo, 1, 1);  // queried (the 10 s line's /n)
-    if (m.heap == heap && m.generation == generation && lo <= uint64_t(m.hi) + 1 && uint64_t(hi) + 1 >= m.lo) {
-      m.lo = std::min(m.lo, lo);
-      m.hi = std::max(m.hi, hi);
+    if (m.heap == heap && m.generation == generation) {
+      if (single_blk && m.block == blk) {
+        m.page_mask |= pmask;
+      } else if (single_blk) {
+        m.block = blk;
+        m.page_mask = pmask;
+      }
+      if (lo <= uint64_t(m.hi) + 1 && uint64_t(hi) + 1 >= m.lo) {
+        m.lo = std::min(m.lo, lo);
+        m.hi = std::max(m.hi, hi);
+      } else if (!single_blk) {
+        m.lo = lo;
+        m.hi = hi;
+      }
     } else {
-      m = {heap, lo, hi, generation};
+      m = {heap, generation, single_blk ? blk : UINT32_MAX, pmask, lo, hi};
     }
   }
   return readable;
@@ -15866,9 +15918,11 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   if (whole ? !BindWholeStreams(declaration->layout, whole_copies, base_draw ? 0u : geometry.whole_base,
                                 geometry.zero_stride_mask)
             : export_streams ? !BindStreams(device, call, *vs, shader_strides, declaration->layout,
-                                            declaration->layout_hash, geometry, export_gpu_streams, nullptr)
+                                            declaration->layout_hash, geometry, export_gpu_streams, nullptr,
+                                            whole_copies)
                              : !BindStreams(device, call, *vs, shader_strides, declaration->layout,
-                                            declaration->layout_hash, geometry, GpuStreams{}, nullptr))
+                                            declaration->layout_hash, geometry, GpuStreams{}, nullptr,
+                                            whole_copies))
     return -1;
   if (targets_changed || (key_inputs && banjo::renut_gpu::DiagGpuShadersOn()) || SasrtProfileVsOn())
     f.profile_label = UINT32_MAX;  // the label reads the targets (and with the shaders' breakdown the shader and key)
@@ -19873,7 +19927,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
 
   if (whole ? !BindWholeStreams(declaration->layout, whole_copies, geometry.whole_base, geometry.zero_stride_mask)
             : !BindStreams(device, call, *vs, shader_strides, declaration->layout, declaration->layout_hash, geometry,
-                           gpu_streams, stream_sources)) {
+                           gpu_streams, stream_sources, whole_copies)) {
     return false;
   }
 #if defined(PLUME_DEKO3D)

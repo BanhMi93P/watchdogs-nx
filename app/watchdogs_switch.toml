@@ -62,8 +62,8 @@ banjo_deko3d_uam_pressure = false
 dmc_deko3d_uam_shared_barrier = false
 dmc_deko3d_uam_uniform_phi = false
 dmc_deko3d_uam_rescue_40 = false
-switch_thread_priorities = "Main XThread=0x2E,@83939668=0x2D,@839396C8=0x2D,Dare::AudioRend=0x30,Dare::XAudio2Vo=0x32,@838CA2A8=0x31"
-switch_thread_cores = "@83939668=0x8,@839396C8=0x8"
+switch_thread_priorities = "Main XThread=0x2F,@83939668=0x2D,@839396C8=0x2D,Dare::AudioRend=0x30,Dare::XAudio2Vo=0x32,@838CA2A8=0x30"
+switch_thread_cores = "@83939668=0x8,@839396C8=0x8,@838CA2A8=0xD"
 audio_xma_in_worker = 3
 audio_maxqframes = 16
 audio_switch_frames_in_queue = 16
@@ -83,12 +83,12 @@ banjo_code_blocks = false
 ssasr_gpu_round_urgent = true
 banjo_renut_stream_redeem = true
 banjo_renut_tags_check = 0
-sasrt_region_cpu_reserve_mb = 128
-banjo_renut_textures_reserve_mb = 144
-sasrt_memory_low_mb = 176
-sasrt_memory_critical_mb = 136
-sasrt_memory_cpu_low_mb = 144
-sasrt_memory_cpu_critical_mb = 104
+sasrt_region_cpu_reserve_mb = 112
+banjo_renut_textures_reserve_mb = 128
+sasrt_memory_low_mb = 160
+sasrt_memory_critical_mb = 120
+sasrt_memory_cpu_low_mb = 128
+sasrt_memory_cpu_critical_mb = 96
 banjo_deko3d_heap_short_mb = 48
 banjo_renut_stream_cache_mb = 144
 renut_deko3d_image_pool_mb = 64

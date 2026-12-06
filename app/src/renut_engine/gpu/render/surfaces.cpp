@@ -916,6 +916,7 @@ void LatchResolutionScaleLocked() {
     banjo::renut_gpu::g_heap_free_mb.store(mb, std::memory_order_relaxed);
     banjo::renut_gpu::g_cpu_free_mb.store(cpu_mb, std::memory_order_relaxed);
     const bool low = banjo::renut_gpu::MemoryLow(), critical = banjo::renut_gpu::MemoryCritical();
+    plume::Deko3DSetMemoryLow(low);
     if (!emergency && banjo::renut_gpu::g_memory_emergency_looks.load(std::memory_order_relaxed))
       banjo::renut_gpu::g_memory_emergency_looks.fetch_sub(1, std::memory_order_relaxed);
     // the GPU region's free bottom back to the heap while the heap itself (the CPU side's) is short: SASRT's docked race

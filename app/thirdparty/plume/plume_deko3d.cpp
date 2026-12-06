@@ -249,6 +249,8 @@ namespace plume {
     void Deko3DSetImageBestFit(bool on) { g_imageBestFit.store(on, std::memory_order_relaxed); }
     static std::atomic<bool> g_imageSpare{true};  // blur-nx (2026-11-18): Deko3DSetImageSpareChunk
     void Deko3DSetImageSpareChunk(bool on) { g_imageSpare.store(on, std::memory_order_relaxed); }
+    static std::atomic<bool> g_memoryLow{false};  // watchdogs-nx: suppress spare chunks while governor is low
+    void Deko3DSetMemoryLow(bool low) { g_memoryLow.store(low, std::memory_order_relaxed); }
 
     void Deko3DSetRegionBestFit(bool on) {  // sasrt-nx (2026-11-09 night; port 58): plume_deko3d.h
         std::lock_guard<std::mutex> lock(g_regionMutex);
@@ -2042,7 +2044,7 @@ namespace plume {
     }
 
     void Deko3DDevice::wantSpareLocked() {
-        if (!g_imageSpare.load(std::memory_order_relaxed))
+        if (!g_imageSpare.load(std::memory_order_relaxed) || g_memoryLow.load(std::memory_order_relaxed))
             return;
         for (const Chunk &c : chunks)
             if (c.block && !c.dedicated && c.freeList.size() == 1 && c.freeList[0].first == 0 && c.freeList[0].second == c.size)
@@ -2101,7 +2103,12 @@ namespace plume {
             DkMemBlock block = nullptr;
             const uint64_t t0 = armGetSystemTick();
             const uint32_t spareBytes = ImageChunkBytes();
-            if (!heapRoomShort() && g_imageSpare.load(std::memory_order_relaxed)) {
+            char *brk = static_cast<char *>(sbrk(0));
+            const uint64_t room = (brk && fake_heap_end > brk) ? uint64_t(fake_heap_end - brk) : 0;
+            const uint64_t reserve = g_regionCpuReserve.load(std::memory_order_relaxed);
+            if (!g_memoryLow.load(std::memory_order_relaxed) && !heapRoomShort() &&
+                room >= reserve + uint64_t(spareBytes) + (32ull << 20) &&
+                g_imageSpare.load(std::memory_order_relaxed)) {
                 t_inImageAlloc = true;  // no empty chunks given back to make a spare one
                 block = makeBlock(spareBytes, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "image heap chunk (ahead)");
                 t_inImageAlloc = false;
@@ -2111,12 +2118,21 @@ namespace plume {
                 size_t n = 0;
                 {
                     std::lock_guard<std::mutex> heap(heapMutex);
-                    Chunk c;
+                    size_t ci = chunks.size();
+                    for (size_t i = 0; i < chunks.size(); i++)
+                        if (!chunks[i].block && chunks[i].size == 0) {
+                            ci = i;
+                            break;
+                        }
+                    if (ci == chunks.size())
+                        chunks.emplace_back();
+                    Chunk &c = chunks[ci];
                     c.block = block;
                     c.size = spareBytes;
+                    c.dedicated = false;
+                    c.freeList.clear();
                     c.freeList.push_back({0, spareBytes});
-                    chunks.push_back(std::move(c));
-                    n = chunks.size();
+                    n = ci + 1;
                 }
                 logf("image heap: chunk %zu of %u MiB made ahead in %.1f ms (Deko3DSetImageSpareChunk)", n,
                      spareBytes >> 20, ms);

@@ -51,8 +51,8 @@ dmc_deko3d_uam_rescue_40 = false
 banjo_system_core = 1
 banjo_system_core_xma = true
 system_core_duty_cap_pct = 0
-switch_thread_priorities = "Main XThread=0x2E,@83939668=0x2D,@839396C8=0x2D,Dare::AudioRend=0x30,Dare::XAudio2Vo=0x32,@838CA2A8=0x31"
-switch_thread_cores = "@83939668=0x8,@839396C8=0x8"
+switch_thread_priorities = "Main XThread=0x2F,@83939668=0x2D,@839396C8=0x2D,Dare::AudioRend=0x30,Dare::XAudio2Vo=0x32,@838CA2A8=0x30"
+switch_thread_cores = "@83939668=0x8,@839396C8=0x8,@838CA2A8=0xD"
 audio_xma_in_worker = 3
 audio_maxqframes = 16
 audio_switch_frames_in_queue = 16
@@ -92,14 +92,14 @@ s4ep2_capture_auto_s = 0
 
 # Switch memory budget & open-world CPU/GPU balance (prevents Windy City OOM & upload-ring reclaim thrashing)
 banjo_renut_memory_policy = true
-sasrt_region_cpu_reserve_mb = 128
-banjo_renut_textures_reserve_mb = 144
+sasrt_region_cpu_reserve_mb = 112
+banjo_renut_textures_reserve_mb = 128
 sasrt_memory_governor = true
-sasrt_memory_low_mb = 176
-sasrt_memory_critical_mb = 136
+sasrt_memory_low_mb = 160
+sasrt_memory_critical_mb = 120
 sasrt_memory_cpu_governor = true
-sasrt_memory_cpu_low_mb = 144
-sasrt_memory_cpu_critical_mb = 104
+sasrt_memory_cpu_low_mb = 128
+sasrt_memory_cpu_critical_mb = 96
 sasrt_target_block_cache_mb = 64
 renut_deko3d_image_pool_mb = 64
 banjo_deko3d_image_chunk_mb = 16
