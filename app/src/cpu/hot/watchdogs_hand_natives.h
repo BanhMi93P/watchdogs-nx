@@ -2156,3 +2156,200 @@ template <class S>
   return Compute(base, ctx.r3.u32, ctx.r4.s32, ctx.r5.s32, s, ctx.r3.u64);
 }
 }  // namespace n_838F8A68
+
+// Wave 36: AABB vs N-Plane frustum/occluder hull test (sub_836C1520, pure leaf; bitwise identical to n_836C1520.h).
+// Returns 0 = inside all planes, 1 = intersects >=1 plane, 2 = outside >=1 plane (early exit).
+namespace n_836C1520 {
+template <class S>
+[[gnu::always_inline]] inline bool Compute(PPCContext& __restrict ctx, uint8_t* base, uint32_t min_va,
+                                           uint32_t max_va, uint32_t planes_va, uint32_t count, S& s,
+                                           uint64_t& out_r3) {
+  if (!On(kWdHashLookup)) [[unlikely]] return false;
+  if (count == 0u) {
+    s.Hand(kWdHashLookup, 0);
+    out_r3 = 0ull;
+    return true;
+  }
+  if (count > 4096u) [[unlikely]] return false;
+  const uint32_t ma = min_va & ~15u;
+  const uint32_t mb = max_va & ~15u;
+  const uint32_t pa = planes_va & ~15u;
+  if (!detail::Straight(ma, 16u) || !detail::Straight(mb, 16u) || !detail::Straight(pa, count * 16u)) [[unlikely]]
+    return false;
+  s.Hand(kWdHashLookup, count * 16u);
+  ctx.fpscr.enableFlushMode();
+#if defined(__aarch64__)
+  auto load_vec = [](const uint8_t* p) -> float32x4_t {
+    return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p)));
+  };
+  const float32x4_t vmin = load_vec(::banjo::hot::Raw(base, ma));
+  const float32x4_t vmax = load_vec(::banjo::hot::Raw(base, mb));
+  const float32x4_t vzero = vdupq_n_f32(0.0f);
+  const uint8_t* pp = ::banjo::hot::Raw(base, pa);
+  uint32_t res = 0u;
+  uint32_t i = 0u;
+  for (; i + 4u <= count; i += 4u, pp += 64) {
+    const float32x4_t p0 = load_vec(pp + 0);
+    const float32x4_t p1 = load_vec(pp + 16);
+    const float32x4_t p2 = load_vec(pp + 32);
+    const float32x4_t p3 = load_vec(pp + 48);
+    const uint32x4_t m0 = vcgeq_f32(p0, vzero);
+    const uint32x4_t m1 = vcgeq_f32(p1, vzero);
+    const uint32x4_t m2 = vcgeq_f32(p2, vzero);
+    const uint32x4_t m3 = vcgeq_f32(p3, vzero);
+    const float32x4_t lo0 = vmulq_f32(p0, vmin), hi0 = vmulq_f32(p0, vmax);
+    const float32x4_t lo1 = vmulq_f32(p1, vmin), hi1 = vmulq_f32(p1, vmax);
+    const float32x4_t lo2 = vmulq_f32(p2, vmin), hi2 = vmulq_f32(p2, vmax);
+    const float32x4_t lo3 = vmulq_f32(p3, vmin), hi3 = vmulq_f32(p3, vmax);
+    const float32x4_t pos0 = vbslq_f32(m0, hi0, lo0), neg0 = vbslq_f32(m0, lo0, hi0);
+    const float32x4_t pos1 = vbslq_f32(m1, hi1, lo1), neg1 = vbslq_f32(m1, lo1, hi1);
+    const float32x4_t pos2 = vbslq_f32(m2, hi2, lo2), neg2 = vbslq_f32(m2, lo2, hi2);
+    const float32x4_t pos3 = vbslq_f32(m3, hi3, lo3), neg3 = vbslq_f32(m3, lo3, hi3);
+    const float32x4_t pdots = vpaddq_f32(vpaddq_f32(pos0, pos1), vpaddq_f32(pos2, pos3));
+    if (vmaxvq_u32(vcltq_f32(pdots, vzero)) != 0u) {
+      out_r3 = 2ull;
+      return true;
+    }
+    const float32x4_t ndots = vpaddq_f32(vpaddq_f32(neg0, neg1), vpaddq_f32(neg2, neg3));
+    if (vmaxvq_u32(vcltq_f32(ndots, vzero)) != 0u)
+      res = 1u;
+  }
+  for (; i < count; ++i, pp += 16) {
+    const float32x4_t p = load_vec(pp);
+    const uint32x4_t m = vcgeq_f32(p, vzero);
+    const float32x4_t lo = vmulq_f32(p, vmin), hi = vmulq_f32(p, vmax);
+    const float32x4_t pos = vbslq_f32(m, hi, lo);
+    const float32x4_t neg = vbslq_f32(m, lo, hi);
+    const float32x4_t pair = vpaddq_f32(pos, neg);
+    const float32x4_t dots = vpaddq_f32(pair, pair);
+    if (vgetq_lane_f32(dots, 0) < 0.0f) {
+      out_r3 = 2ull;
+      return true;
+    }
+    if (vgetq_lane_f32(dots, 1) < 0.0f)
+      res = 1u;
+  }
+  out_r3 = uint64_t(res);
+  return true;
+#else
+  float vmin[4], vmax[4];
+  const uint8_t* pmin = ::banjo::hot::Raw(base, ma);
+  const uint8_t* pmax = ::banjo::hot::Raw(base, mb);
+  for (int k = 0; k < 4; ++k) {
+    vmin[k] = wd_detail::LoadF32(pmin + k * 4);
+    vmax[k] = wd_detail::LoadF32(pmax + k * 4);
+  }
+  const uint8_t* pp = ::banjo::hot::Raw(base, pa);
+  uint32_t res = 0u;
+  for (uint32_t i = 0; i < count; ++i, pp += 16) {
+    float pos[4], neg[4];
+    for (int k = 0; k < 4; ++k) {
+      const float pk = wd_detail::LoadF32(pp + k * 4);
+      const bool ge = pk >= 0.0f;
+      pos[k] = pk * (ge ? vmax[k] : vmin[k]);
+      neg[k] = pk * (ge ? vmin[k] : vmax[k]);
+    }
+    const float pdot = (pos[3] + pos[2]) + (pos[1] + pos[0]);
+    if (pdot < 0.0f) {
+      out_r3 = 2ull;
+      return true;
+    }
+    const float ndot = (neg[3] + neg[2]) + (neg[1] + neg[0]);
+    if (ndot < 0.0f)
+      res = 1u;
+  }
+  out_r3 = uint64_t(res);
+  return true;
+#endif
+}
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  return Compute(ctx, base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, s, ctx.r3.u64);
+}
+}  // namespace n_836C1520
+
+// Wave 36: AABB vs Frustum visibility test (sub_8241F768, pure leaf; bitwise identical to n_8241F768.h).
+// Returns 1 = visible (not culled by any plane), 0 = culled (dot(n_vertex, plane) > 0 for at least one plane).
+namespace n_8241F768 {
+template <class S>
+[[gnu::always_inline]] inline bool Compute(PPCContext& __restrict ctx, uint8_t* base, uint32_t frustum_va,
+                                           uint32_t aabb_va, S& s, uint64_t& out_r3) {
+  if (!On(kWdHashLookup)) [[unlikely]] return false;
+  if (!detail::Straight(frustum_va, 288u)) [[unlikely]] return false;
+  const uint32_t count = wd_detail::Load32(base, frustum_va + 284u) + 6u;
+  if (count == 0u) {
+    s.Hand(kWdHashLookup, 0);
+    out_r3 = 1ull;
+    return true;
+  }
+  if (count > 256u || !detail::Straight(aabb_va, 24u) || !detail::Straight(frustum_va, count * 16u) ||
+      !detail::Straight(0x82000B54u, 4u)) [[unlikely]]
+    return false;
+  s.Hand(kWdHashLookup, count * 16u);
+  ctx.fpscr.enableFlushMode();
+  const float w_val = wd_detail::LoadF32(::banjo::hot::Raw(base, 0x82000B54u));
+  const uint8_t* ap = ::banjo::hot::Raw(base, aabb_va);
+#if defined(__aarch64__)
+  auto load_vec = [](const uint8_t* p) -> float32x4_t {
+    return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(p)));
+  };
+  const float min_arr[4] = {wd_detail::LoadF32(ap + 0), wd_detail::LoadF32(ap + 4), wd_detail::LoadF32(ap + 8), w_val};
+  const float max_arr[4] = {wd_detail::LoadF32(ap + 12), wd_detail::LoadF32(ap + 16), wd_detail::LoadF32(ap + 20), w_val};
+  const float32x4_t vmin = vld1q_f32(min_arr);
+  const float32x4_t vmax = vld1q_f32(max_arr);
+  const float32x4_t vzero = vdupq_n_f32(0.0f);
+  const uint8_t* pp = ::banjo::hot::Raw(base, frustum_va);
+  uint32_t i = 0u;
+  for (; i + 4u <= count; i += 4u, pp += 64) {
+    const float32x4_t p0 = load_vec(pp + 0);
+    const float32x4_t p1 = load_vec(pp + 16);
+    const float32x4_t p2 = load_vec(pp + 32);
+    const float32x4_t p3 = load_vec(pp + 48);
+    const float32x4_t s0 = vbslq_f32(vcgeq_f32(p0, vzero), vmulq_f32(p0, vmin), vmulq_f32(p0, vmax));
+    const float32x4_t s1 = vbslq_f32(vcgeq_f32(p1, vzero), vmulq_f32(p1, vmin), vmulq_f32(p1, vmax));
+    const float32x4_t s2 = vbslq_f32(vcgeq_f32(p2, vzero), vmulq_f32(p2, vmin), vmulq_f32(p2, vmax));
+    const float32x4_t s3 = vbslq_f32(vcgeq_f32(p3, vzero), vmulq_f32(p3, vmin), vmulq_f32(p3, vmax));
+    const float32x4_t dots = vpaddq_f32(vpaddq_f32(s0, s1), vpaddq_f32(s2, s3));
+    if (vmaxvq_u32(vcgtq_f32(dots, vzero)) != 0u) {
+      out_r3 = 0ull;
+      return true;
+    }
+  }
+  for (; i < count; ++i, pp += 16) {
+    const float32x4_t p = load_vec(pp);
+    const float32x4_t sel = vbslq_f32(vcgeq_f32(p, vzero), vmulq_f32(p, vmin), vmulq_f32(p, vmax));
+    const float32x4_t dp = vpaddq_f32(sel, sel);
+    if (vgetq_lane_f32(vpaddq_f32(dp, dp), 0) > 0.0f) {
+      out_r3 = 0ull;
+      return true;
+    }
+  }
+  out_r3 = 1ull;
+  return true;
+#else
+  const float vmin[4] = {wd_detail::LoadF32(ap + 0), wd_detail::LoadF32(ap + 4), wd_detail::LoadF32(ap + 8), w_val};
+  const float vmax[4] = {wd_detail::LoadF32(ap + 12), wd_detail::LoadF32(ap + 16), wd_detail::LoadF32(ap + 20), w_val};
+  const uint8_t* pp = ::banjo::hot::Raw(base, frustum_va);
+  for (uint32_t i = 0; i < count; ++i, pp += 16) {
+    float s_lane[4];
+    for (int k = 0; k < 4; ++k) {
+      const float pk = wd_detail::LoadF32(pp + k * 4);
+      s_lane[k] = pk * (pk >= 0.0f ? vmin[k] : vmax[k]);
+    }
+    const float dot = (s_lane[3] + s_lane[2]) + (s_lane[1] + s_lane[0]);
+    if (dot > 0.0f) {
+      out_r3 = 0ull;
+      return true;
+    }
+  }
+  out_r3 = 1ull;
+  return true;
+#endif
+}
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  return Compute(ctx, base, ctx.r3.u32, ctx.r4.u32, s, ctx.r3.u64);
+}
+}  // namespace n_8241F768

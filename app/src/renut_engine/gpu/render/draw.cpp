@@ -5738,6 +5738,7 @@ struct alignas(64) GeometryObject {
   u32 key[6] = {};
   u8 next = 0;  // the answer slot a new answer takes (streams)
   bool is32 = false;
+  uint64_t dynamic_frame = UINT64_MAX;  // Wave 36: negative-cache dynamic/written-lately streams within a frame
   GeometryAnswer answer[kGeometryAnswers];  // lines 1..4
 };
 static_assert(sizeof(GeometryAnswer) == 64 && sizeof(GeometryObject) == 320);
@@ -8167,12 +8168,15 @@ struct WholeSighting {
 constexpr u32 kWholeSightingSlots = 16384;
 WholeSighting g_whole_sightings[kWholeSightingSlots];
 
-CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs, bool *out_dirty = nullptr) {
+CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs, bool *out_dirty = nullptr,
+                              bool *out_not_in_cache = nullptr) {
   WholeLastStream &last = g_whole_last_stream[key.stream % kMaxVertexStreams];
   if (!last.c || !(last.key == key)) {
     const size_t kh = StreamKeyHash{}(key);
     StreamCache::value_type *existing = g_stream_memo.Get(g_stream_cache, key, kh, false);
     if (!existing) {
+      if (out_not_in_cache)
+        *out_not_in_cache = true;
       if (!banjo::renut_gpu::StoreCardsOn() || !banjo::renut_gpu::ExactStreamsOn())
         return WholeMiss<CachedStream>(kWhyStreamDynamic);
       const uint64_t tag = uint64_t(kh) | 1ull;
@@ -8743,6 +8747,10 @@ bool GeometryObjectsHit(const DrawCall &call, const ShaderRecord &vs, const u32 
     const GeometryObject *o = ((res.obj_mask >> stream) & 1) ? res.streams[stream] : nullptr;
     const GeometryAnswer *a = nullptr;
     if (o) {
+      if (o->dynamic_frame == g_stream_cache_frame) {
+        ++g_geo_misses;
+        return false;
+      }
       for (const GeometryAnswer &k : o->answer) {
         if (k.entry_gen == g_geometry_gen && k.vs == &vs && k.layout_hash == layout_hash && k.strides == shader_strides) {
           a = &k;
@@ -8920,10 +8928,16 @@ bool WholeRepeatHit(const GuestDevice &device, const DrawCall &call, const Shade
 
 bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs,
                       const u32 *shader_strides, const HostVertexLayout &layout, uint64_t layout_hash, Geometry &g,
-                      CachedStream *copies[kMaxVertexStreams], u32 *dynamic_written_mask = nullptr) {
+                      CachedStream *copies[kMaxVertexStreams], u32 *dynamic_written_mask = nullptr,
+                      StreamSource *out_sources = nullptr, u32 *out_sources_mask = nullptr,
+                      u32 *out_not_in_cache_mask = nullptr) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kWholeGeometry);  // blur-nx (2026-11-17)
   if (dynamic_written_mask)
     *dynamic_written_mask = 0;
+  if (out_sources_mask)
+    *out_sources_mask = 0;
+  if (out_not_in_cache_mask)
+    *out_not_in_cache_mask = 0;
   g_whole_why_last = kWhyKind;
   static const bool on = REXCVAR_GET(banjo_renut_whole_buffers);
   // A/B target 22 (banjo_renut_ab_targets) turns it off for a half.
@@ -9031,6 +9045,10 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
           ls.valid = false;
       }
     }
+    if (out_sources && out_sources_mask) {
+      out_sources[stream] = src;
+      *out_sources_mask |= (1u << stream);
+    }
     u32 key_stride = src.stride, key_vertices = src.vertex_count;
     if (!SparseStreamsOn()) {
       if (!src.data || !src.stride || !src.vertex_count || uint64_t(base) >= src.vertex_count)
@@ -9103,11 +9121,28 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
   u32 first_miss_why = kWhyCount;
   for (u32 i = 0; i < key_count; ++i) {
     const u32 stream = key_streams[i];
-    bool stream_dirty = false;
-    CachedStream *c = WholeStreamCopy(keys[i], layout.streams[stream], &stream_dirty);
-    if (!c) {
-      if (stream_dirty && dynamic_written_mask)
+    GeometryObject *go = (geo && ((res->obj_mask >> stream) & 1)) ? res->streams[stream] : nullptr;
+    if (go && go->dynamic_frame == g_stream_cache_frame) {
+      if (dynamic_written_mask)
         *dynamic_written_mask |= (1u << stream);
+      if (all_streams) {
+        all_streams = false;
+        first_miss_why = kWhyStreamWritten;
+      }
+      continue;
+    }
+    bool stream_dirty = false;
+    bool stream_not_in_cache = false;
+    CachedStream *c = WholeStreamCopy(keys[i], layout.streams[stream], &stream_dirty, &stream_not_in_cache);
+    if (!c) {
+      if (stream_dirty) {
+        if (dynamic_written_mask)
+          *dynamic_written_mask |= (1u << stream);
+        if (go)
+          go->dynamic_frame = g_stream_cache_frame;
+      }
+      if (stream_not_in_cache && out_not_in_cache_mask)
+        *out_not_in_cache_mask |= (1u << stream);
       if (all_streams) {
         all_streams = false;
         first_miss_why = g_whole_why_last;
@@ -9230,8 +9265,11 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
 }
 bool WholeGeometryLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs,
                          const u32 *shader_strides, const HostVertexLayout &layout, uint64_t layout_hash, Geometry &g,
-                         CachedStream *copies[kMaxVertexStreams], u32 *dynamic_written_mask = nullptr) {
-  if (WholeGeometryTry(device, call, vs, shader_strides, layout, layout_hash, g, copies, dynamic_written_mask))
+                         CachedStream *copies[kMaxVertexStreams], u32 *dynamic_written_mask = nullptr,
+                         StreamSource *out_sources = nullptr, u32 *out_sources_mask = nullptr,
+                         u32 *out_not_in_cache_mask = nullptr) {
+  if (WholeGeometryTry(device, call, vs, shader_strides, layout, layout_hash, g, copies, dynamic_written_mask,
+                       out_sources, out_sources_mask, out_not_in_cache_mask))
     return true;
   ++g_whole_why[g_whole_why_last];
   return false;
@@ -9366,7 +9404,8 @@ bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies
 bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs,
                  const u32 *shader_strides, const HostVertexLayout &layout, uint64_t layout_hash,
                  const Geometry &g, const GpuStreams &gpu_streams, const StreamSource *sources = nullptr,
-                 CachedStream *const *partial_whole = nullptr, u32 dynamic_written_mask = 0) {
+                 CachedStream *const *partial_whole = nullptr, u32 dynamic_written_mask = 0,
+                 u32 sources_mask = ~0u, u32 not_in_cache_mask = 0) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kBindStreams);  // blur-nx (2026-11-17)
   plume::RenderCommandList *cmd = State().command_list;
   g_bound_stream_count = 0;
@@ -9393,7 +9432,9 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
       BindHashed(cmd, view, slot);
       continue;
     }
-    const StreamSource src = sources ? sources[stream] : GetStreamSource(device, call, vs, shader_strides, stream);
+    const StreamSource src = (sources && ((sources_mask >> stream) & 1u))
+                                 ? sources[stream]
+                                 : GetStreamSource(device, call, vs, shader_strides, stream);
     // A zero stride repeats one vertex for every index.
     const bool constant = src.stride == 0;
     const u32 first = constant ? 0 : g.first_vertex;
@@ -9433,7 +9474,8 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     // bangaio-nx (2026-10-29, banjo_renut_stream_second_sighting): none on a range's first sighting; it converts below as
     // a fresh entry's draw does, uncached.
     const bool skip_range_entry =
-        ((dynamic_written_mask >> stream) & 1u) != 0u && first == 0u && count == src.vertex_count;
+        (((dynamic_written_mask >> stream) & 1u) != 0u) ||
+        (((not_in_cache_mask >> stream) & 1u) != 0u && first == 0u && count == src.vertex_count);
     CachedStream *const cached =
         queued && src.stride && !src.held && !skip_range_entry ? RangeEntry(key) : nullptr;  // sasrt-nx: a kept export's is not cached
     if (cached) {
@@ -15192,8 +15234,11 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const bool reads_vertex_id = true;
 #endif
   u32 whole_dirty_mask = 0;
+  StreamSource whole_sources[kMaxVertexStreams];
+  u32 whole_sources_mask = 0, whole_not_in_cache_mask = 0;
   const bool whole = WholeGeometryLocked(device, call, *vs, shader_strides, declaration->layout,
-                                         declaration->layout_hash, geometry, whole_copies, &whole_dirty_mask);
+                                         declaration->layout_hash, geometry, whole_copies, &whole_dirty_mask,
+                                         whole_sources, &whole_sources_mask, &whole_not_in_cache_mask);
   if (!whole && !PrepareGeometry(device, call, geometry, !reads_vertex_id))
     return FastMiss(kFastGeometry);
   // banjo-nx (2026-10-27, render thread night, A/B 30): a whole-buffer draw whose vertex shader never reads the vertex
@@ -16233,11 +16278,13 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   if (whole ? !BindWholeStreams(declaration->layout, whole_copies, base_draw ? 0u : geometry.whole_base,
                                 geometry.zero_stride_mask)
             : export_streams ? !BindStreams(device, call, *vs, shader_strides, declaration->layout,
-                                            declaration->layout_hash, geometry, export_gpu_streams, nullptr,
-                                            whole_copies, whole_dirty_mask)
+                                            declaration->layout_hash, geometry, export_gpu_streams, whole_sources,
+                                            whole_copies, whole_dirty_mask, whole_sources_mask,
+                                            whole_not_in_cache_mask)
                              : !BindStreams(device, call, *vs, shader_strides, declaration->layout,
-                                            declaration->layout_hash, geometry, GpuStreams{}, nullptr,
-                                            whole_copies, whole_dirty_mask))
+                                            declaration->layout_hash, geometry, GpuStreams{}, whole_sources,
+                                            whole_copies, whole_dirty_mask, whole_sources_mask,
+                                            whole_not_in_cache_mask))
     return -1;
   if (targets_changed || (key_inputs && banjo::renut_gpu::DiagGpuShadersOn()) || SasrtProfileVsOn())
     f.profile_label = UINT32_MAX;  // the label reads the targets (and with the shaders' breakdown the shader and key)
@@ -19647,9 +19694,10 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   u32 tessellation[4] = {};
   // banjo-nx (2026-10-26, API-level stage 2): from whole-buffer copies when every stream and the indices have one.
   CachedStream *whole_copies[kMaxVertexStreams] = {};
-  u32 whole_dirty_mask = 0;
+  u32 whole_dirty_mask = 0, whole_not_in_cache_mask = 0;
   const bool whole = WholeGeometryLocked(device, call, *vs, shader_strides, declaration->layout,
-                                         declaration->layout_hash, geometry, whole_copies, &whole_dirty_mask);
+                                         declaration->layout_hash, geometry, whole_copies, &whole_dirty_mask,
+                                         nullptr, nullptr, &whole_not_in_cache_mask);
   whole_seq = whole ? index_hint.seq : 0;  // banjo-nx (2026-10-26, stage 4): see likely_whole
   if (whole) {
     ++g_whole_draws;
@@ -20285,7 +20333,8 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
 
   if (whole ? !BindWholeStreams(declaration->layout, whole_copies, geometry.whole_base, geometry.zero_stride_mask)
             : !BindStreams(device, call, *vs, shader_strides, declaration->layout, declaration->layout_hash, geometry,
-                           gpu_streams, stream_sources, whole_copies, whole_dirty_mask)) {
+                           gpu_streams, stream_sources, whole_copies, whole_dirty_mask, ~0u,
+                           whole_not_in_cache_mask)) {
     return false;
   }
 #if defined(PLUME_DEKO3D)
@@ -21795,7 +21844,7 @@ void AdvanceStreamCacheFrameLocked() {
       // way, whatever their age).
       uint64_t hot = 0;
       static const bool drain_hot = REXCVAR_GET(sasrt_stream_cache_drain_hot);
-      if (drain_hot) {
+      if (drain_hot && (banjo::renut_gpu::MemoryLow() || pressure)) {
         static const uint64_t budget = uint64_t(REXCVAR_GET(sasrt_stream_cache_drain_hot_kb)) << 10;
         const u32 chunk = pool.draining_;
         drain_erased += std::erase_if(g_stream_cache, [chunk, &hot, &whole_gone](auto &entry) {

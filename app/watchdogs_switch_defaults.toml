@@ -60,7 +60,7 @@ banjo_system_core = 1
 banjo_system_core_xma = true
 system_core_duty_cap_pct = 0
 switch_thread_priorities = "Main XThread=0x2F,@83939668=0x2D,@839396C8=0x2D,Dare::AudioRend=0x30,Dare::XAudio2Vo=0x32,@838CA2A8=0x30"
-switch_thread_cores = "Main XThread=0x1,Dare::CommandEx=0x4,@83939668=0x8,@839396C8=0x8,@838CA2A8=0xE@2"
+switch_thread_cores = "Main XThread=0x1,Dare::CommandEx=0x4,@83939668=0x8,@839396C8=0x8,@838CA2A8=0xF@2"
 audio_xma_in_worker = 3
 audio_maxqframes = 16
 audio_switch_frames_in_queue = 16
@@ -78,6 +78,7 @@ banjo_renut_stream_redeem = true
 renut_fetch_lead_bytes = false
 banjo_renut_tags_check = 0
 switch_yield_backoff_us = 50
+switch_yield_spin = 32
 
 # Lightened active Switch profiling & diagnostics (toggle profiler overlay in PLUS+MINUS Debug tab; L3+R3 = frame capture)
 switch_profile_stacks = false
@@ -101,14 +102,14 @@ s4ep2_capture_auto_s = 0
 
 # Switch memory budget & open-world CPU/GPU balance (prevents Windy City OOM & upload-ring reclaim thrashing)
 banjo_renut_memory_policy = true
-sasrt_region_cpu_reserve_mb = 112
+sasrt_region_cpu_reserve_mb = 128
 banjo_renut_textures_reserve_mb = 128
 sasrt_memory_governor = true
 sasrt_memory_low_mb = 160
 sasrt_memory_critical_mb = 120
 sasrt_memory_cpu_governor = true
-sasrt_memory_cpu_low_mb = 128
-sasrt_memory_cpu_critical_mb = 96
+sasrt_memory_cpu_low_mb = 80
+sasrt_memory_cpu_critical_mb = 56
 sasrt_target_block_cache_mb = 64
 renut_deko3d_image_pool_mb = 64
 banjo_deko3d_image_chunk_mb = 8
@@ -121,8 +122,8 @@ watchdogs_evict_gpu_cold_frames = 0
 watchdogs_texture_cache_cap_mb = 608
 banjo_renut_texture_park = true
 blur_small_alloc_mb = 32
-banjo_xma_frame_cache_mb = 64
-masseffect_io_ranges_mb = 192
+banjo_xma_frame_cache_mb = 96
+masseffect_io_ranges_mb = 160
 masseffect_io_ranges_min_kb = 4
 switch_guest_stack_mb = 2
 switch_thread_stack_pool = 1

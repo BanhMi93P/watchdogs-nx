@@ -604,6 +604,21 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
 
     // The context ID is a bit in the range of the entire context array.
     uint32_t base_context_id = (r - XmaRegister::Context0Kick) * 32;
+    const int32_t worker_mode = REXCVAR_GET(audio_xma_in_worker);
+    if (worker_mode == 3) {
+      for (int i = 0; value && i < 32; ++i, value >>= 1) {
+        if (value & 1) {
+          auto& context = contexts_[base_context_id + i];
+          if (context.WorkInline()) {
+            context.SignalWorkDone();
+          }
+        }
+      }
+      static std::atomic<uint32_t> report_div{0};
+      if ((report_div.fetch_add(1, std::memory_order_relaxed) & 255u) == 0u)
+        ReportXma();
+      return;
+    }
     uint32_t kicked_value = value;
     for (int i = 0; value && i < 32; ++i, value >>= 1) {
       if (value & 1) {
@@ -624,7 +639,6 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
      * it starts immediately (it preempts the kick requester) and the game, which does not wait for
      * notifications but polls the context sleeping 50 us per iteration, finds the data already written.
      */
-    const int32_t worker_mode = REXCVAR_GET(audio_xma_in_worker);
     const int64_t kick_before = NowNs();
     uint64_t kick_contexts = 0;
     if (worker_mode == 1 || worker_mode == 2) {
@@ -682,8 +696,19 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
     // This requests a lock by flagging the context.
     // XMADisableContext
     uint32_t base_context_id = (r - XmaRegister::Context0Lock) * 32;
-    const int64_t lock_before = NowNs();
     const int32_t worker_mode = REXCVAR_GET(audio_xma_in_worker);
+    if (worker_mode == 3) {
+      for (int i = 0; value && i < 32; ++i, value >>= 1) {
+        if (value & 1) {
+          contexts_[base_context_id + i].LockInline();
+        }
+      }
+      static std::atomic<uint32_t> report_div{0};
+      if ((report_div.fetch_add(1, std::memory_order_relaxed) & 255u) == 0u)
+        ReportXma();
+      return;
+    }
+    const int64_t lock_before = NowNs();
     uint64_t lock_contexts = 0;
     for (int i = 0; value && i < 32; ++i, value >>= 1) {
       if (value & 1) {

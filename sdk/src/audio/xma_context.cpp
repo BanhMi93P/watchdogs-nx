@@ -1181,7 +1181,22 @@ bool XmaContext::Work() {
     return false;
   }
   ClearEnabledBit();
+  return WorkLockedBody();
+}
 
+bool XmaContext::WorkInline() {
+  if (!is_allocated()) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(lock_);
+  if (!is_allocated()) {
+    return false;
+  }
+  is_enabled_.store(false, std::memory_order_relaxed);
+  return WorkLockedBody();
+}
+
+bool XmaContext::WorkLockedBody() {
   auto context_ptr = memory()->TranslateVirtual(guest_ptr());
   XMA_CONTEXT_DATA data(context_ptr);
   const XMA_CONTEXT_DATA initial_data = data;
@@ -1256,8 +1271,7 @@ bool XmaContext::Work() {
       static_cast<int32_t>(effective_sdc) + data.output_buffer_padding;
 
   if (minimum_subframe_decode_count > remaining_subframe_blocks_in_output_buffer_) {
-    StoreContextMerged(data, initial_data, context_ptr);
-    NoteStored(context_ptr);
+    // PrepareOutputRingBuffer does not mutate data, so data == initial_data; no guest context writes needed.
     NoteProduction(true, 0, data);  // output full, not silence
     return true;
   }
@@ -1427,6 +1441,11 @@ void XmaContext::ResetDecoderState() {
 void XmaContext::Disable() {
   std::lock_guard<std::mutex> lock(lock_);
   set_is_enabled(false);
+}
+
+void XmaContext::LockInline() {
+  std::lock_guard<std::mutex> lock(lock_);
+  is_enabled_.store(false, std::memory_order_relaxed);
 }
 
 void XmaContext::Release() {
@@ -1986,7 +2005,7 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
 
   std::memcpy(input_buffer_.data(), packet + kBytesPerPacketHeader, kBytesPerPacketData);
   if (!input_second_half)
-    std::memset(input_buffer_.data() + kBytesPerPacketData, 0, kBytesPerPacketData);  // M-03: as the fill left it
+    std::memset(input_buffer_.data() + kBytesPerPacketData, 0, 8);  // 8-byte guard tail (fits within first packet)
 
   stream = BitStream(input_buffer_.data(), (kBitsPerPacket - kBitsPerPacketHeader) * 2);
   stream.SetOffset(relative_offset - kBitsPerPacketHeader);

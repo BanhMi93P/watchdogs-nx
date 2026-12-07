@@ -913,10 +913,25 @@ void LatchResolutionScaleLocked() {
       room = std::min(room, heap);
     const uint32_t mb = uint32_t(std::min<uint64_t>(room >> 20, 0xFFFFFFF0ull));
     // sasrt-nx 1.0.1 (2026-11-24, sasrt_memory_cpu_governor; banjo_renut_tuning.cpp has the docked bad_alloc): the CPU
-    // side's own room, the heap's and the region's free bottom (newlib can have that back; the free space inside the
+    // the CPU side's own room, the heap's and the region's free bottom (newlib can have that back; the free space inside the
     // region it cannot). UINT32_MAX with the watch off, so its marks never trip.
+    // Wave 36: sample cached mallinfo().fordblks (every 120 frames or after cache trims when sbrk headroom dips below
+    // CpuLowMarkMb) so freeing CPU caches cannot leave cpu_mb trapped below the mark while hundreds of MB remain free.
     const bool cpu_watch = banjo::renut_gpu::CpuGovernorOn();
-    const uint64_t cpu_room = heap + (region.on ? uint64_t(region.freeBottom) : 0);
+    const uint64_t region_bottom = region.on ? uint64_t(region.freeBottom) : 0;
+    uint64_t cpu_room = heap + region_bottom;
+    static uint64_t cached_heap_free = 0;
+    static uint64_t cached_heap_frame = UINT64_MAX;
+    static bool force_heap_refresh = false;
+    if (cpu_watch && (cpu_room >> 20) < banjo::renut_gpu::CpuLowMarkMb()) {
+      if (force_heap_refresh || cached_heap_frame == UINT64_MAX ||
+          (g_sasrt_frames - cached_heap_frame) >= 120) {
+        cached_heap_free = plume::Deko3DHeapFreeBytes();
+        cached_heap_frame = g_sasrt_frames;
+        force_heap_refresh = false;
+      }
+      cpu_room = std::max(cpu_room, cached_heap_free + region_bottom);
+    }
     const uint32_t cpu_mb = cpu_watch ? uint32_t(std::min<uint64_t>(cpu_room >> 20, 0xFFFFFFF0ull)) : UINT32_MAX;
     const bool was_low = banjo::renut_gpu::MemoryLow(), was_critical = banjo::renut_gpu::MemoryCritical();
     banjo::renut_gpu::g_heap_free_mb.store(mb, std::memory_order_relaxed);
@@ -938,12 +953,22 @@ void LatchResolutionScaleLocked() {
                   "(sasrt_memory_governor)", heap >> 20, given >> 20);
     }
     if (low) {
-      // the I/O range cache's entries (heap; a range is read again)
-      const uint64_t dropped = rex::filesystem::TrimRangeCache(0);
-      static uint32_t dropped_logged = 0;
-      if (dropped && dropped_logged++ < 32)
-        RGPU_INFO("[renut] {} MB free: the I/O range cache's {} MB dropped (sasrt_memory_governor)", mb,
-                  dropped >> 20);
+      // Tiered I/O range cache trim with 120-frame cooldown so routine low never wipes the cache to 0 MB every 10 frames.
+      static uint64_t last_range_trim_frame = UINT64_MAX;
+      const bool range_trim_due = emergency || last_range_trim_frame == UINT64_MAX ||
+                                  (g_sasrt_frames - last_range_trim_frame) >= 120;
+      if (range_trim_due) {
+        const uint64_t keep_bytes = emergency ? 0ull : critical ? (32ull << 20) : (64ull << 20);
+        const uint64_t dropped = rex::filesystem::TrimRangeCache(keep_bytes);
+        if (dropped) {
+          last_range_trim_frame = g_sasrt_frames;
+          force_heap_refresh = true;
+          static uint32_t dropped_logged = 0;
+          if (dropped_logged++ < 32)
+            RGPU_INFO("[renut] {} MB free: the I/O range cache's {} MB dropped (kept {} MB, sasrt_memory_governor)", mb,
+                      dropped >> 20, keep_bytes >> 20);
+        }
+      }
       // the image heap's empty chunks back to the GPU region (for buffers too)
       const uint64_t freed = plume::Deko3DReleaseEmptyImageChunks(critical || emergency);
       static uint32_t freed_logged = 0;
@@ -964,11 +989,14 @@ void LatchResolutionScaleLocked() {
     // size while memory is low, a quarter while critical; with twice the low marks free again it may grow back whole.
     if (banjo::renut_gpu::XmaCacheGovernorOn()) {  // renut-ultimate port 329: blur_xma_cache_governor
       static uint32_t xma_percent = 100;
-      const bool plenty = mb >= 2 * banjo::renut_gpu::MemoryLowMarkMb() &&
-                          (!cpu_watch || cpu_mb >= 2 * banjo::renut_gpu::CpuLowMarkMb());
-      const uint32_t want = critical ? 25u : low ? std::min(xma_percent, 50u) : plenty ? 100u : xma_percent;
+      const bool xma_low = critical || (low && mb < 200);
+      const bool plenty = !xma_low && mb >= 2 * banjo::renut_gpu::MemoryLowMarkMb() &&
+                          (!cpu_watch || cpu_mb >= banjo::renut_gpu::CpuLowMarkMb() + 48);
+      const uint32_t want = critical ? 25u : xma_low ? std::min(xma_percent, 50u) : plenty ? 100u : xma_percent;
       if (want != xma_percent) {
         const uint64_t freed = rex::audio::LimitXmaFrameCache(want);
+        if (freed)
+          force_heap_refresh = true;
         static uint32_t xma_logged = 0;
         if (xma_logged++ < 32)
           RGPU_INFO("[renut] {} MB free, the CPU side {} MB: the XMA frame cache held at {} % of "
