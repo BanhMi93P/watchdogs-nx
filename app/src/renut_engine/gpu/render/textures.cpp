@@ -12,6 +12,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -749,6 +752,50 @@ void ReadLevel(const TextureFormatInfo &info, const TextureFetch &fetch, const L
   // buffer the staging is only written. deko3d's staging is CPU-cached: the Switch is unchanged.
   static const bool staging_readable = !(IsVulkan() && REXCVAR_GET(renut_vulkan_upload_rows));
   const bool direct = staging_readable && info.conversion == TexelConversion::Copy && hbpb == gbpb;
+  if (fetch.Tiled() && !is_3d && direct && depth == 1 && src.z_offset == 0 &&
+      ((gbpb == 4 && (endian & 3) == 2) || ((gbpb == 8 || gbpb == 16) && (endian & 3) == 1))) {
+    const u32 vec_run = 16u >> bpb_log2;
+    if ((src.x_blocks & (vec_run - 1u)) == 0u) {
+      const u32 tiles_per_row = ((src.pitch_blocks + 31u) & ~31u) >> 5;
+      const u32 shift = bpb_log2 + 6u;
+      const u32 aligned_w = blocks_w & ~(vec_run - 1u);
+      const bool swap_16 = ((endian & 3) == 1);
+      for (uint32_t y = 0; y < blocks_h; ++y) {
+        const uint32_t sy = y + src.y_blocks;
+        const u32 y_tile = (sy >> 5) * tiles_per_row;
+        const u32 y_micro_shifted = ((sy << 2) & 0x18u) << bpb_log2;
+        const u32 y_a_extra = (((sy >> 3) & 1u) << shift) + ((sy & 1u) << 4);
+        const u32 y_b_lo_part = ((sy >> 4) & 1u) << 11;
+        const u32 y_b_hi = (sy >> 2) & 2u;
+        uint8_t *out = dst + size_t(y) * dst_row_pitch;
+        uint32_t x = 0;
+        for (; x < aligned_w; x += vec_run) {
+          const uint32_t sx = x + src.x_blocks;
+          const u32 tile = (((sx >> 5) + y_tile) << shift) & 0x1FFFFFFFu;
+          const u32 micro = y_micro_shifted + ((sx & 7u) << bpb_log2);
+          const u32 a = 2u * (tile + (micro & ~0xFu)) + (micro & 0xFu) + y_a_extra;
+          const u32 b_hi = (2u * ((sx >> 3) + y_b_hi)) & 6u;
+          const u32 offset = y_b_lo_part + (((a >> 6) & 7u) << 8) + (b_hi << 5) + ((a & ~0x1FFu) << 3) + (a & 0x3Fu);
+          const uint8_t *in_p = src.base + offset;
+          uint8_t *out_p = out + size_t(x) * gbpb;
+#if defined(__aarch64__)
+          const uint8x16_t v = vld1q_u8(in_p);
+          vst1q_u8(out_p, swap_16 ? vrev16q_u8(v) : vrev32q_u8(v));
+#else
+          SwapEndian(endian, in_p, out_p, 16);
+#endif
+        }
+        if (x < blocks_w) {
+          for (; x < blocks_w; ++x) {
+            const uint32_t sx = x + src.x_blocks;
+            const u32 offset = TiledOffset2D(sx, sy, src.pitch_blocks, bpb_log2);
+            SwapEndian(endian, src.base + offset, out + size_t(x) * gbpb, gbpb);
+          }
+        }
+      }
+      return;
+    }
+  }
   thread_local std::vector<uint8_t> t_row;
   const size_t row_size = size_t(blocks_w) * gbpb;
   if (!direct && t_row.size() < row_size)

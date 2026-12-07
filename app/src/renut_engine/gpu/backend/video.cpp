@@ -1284,6 +1284,28 @@ void StageSubmitCall(const void *a) {
                                   args.signal ? signals : nullptr, args.signal ? 1 : 0, args.fence);
 }
 
+REXCVAR_DEFINE_BOOL(banjo_deko3d_stage_kick_submit, true, "Renut",
+                    "End and submit eager kick command lists on the command stage thread")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+uint64_t g_last_kick_call = 0;
+bool StageKickSubmitOn(VideoState &s) {
+  static const bool on = REXCVAR_GET(banjo_deko3d_stage_kick_submit);
+  return on && banjo::renut_gpu::g_ab_off_plain != 253 && StageSubmitOn(s);
+}
+struct StageKickArgs {
+  plume::RenderCommandQueue *queue;
+  plume::RenderCommandList *list;
+  uint64_t ticket;
+};
+void StageKickCall(const void *a) {
+  StageKickArgs args;
+  std::memcpy(&args, a, sizeof(args));
+  RingCleaner::Instance().Wait(args.ticket);
+  args.list->end();
+  const plume::RenderCommandList *lists[] = {args.list};
+  args.queue->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, nullptr);
+}
+
 // deadpool-nx (2026-11-17, its checkpoint 8c90b5ca): PublishAll.
 REXCVAR_DEFINE_BOOL(deadpool_publish_all_direct, true, "Banjo/Enhancements",
                     "deadpool-nx (exact): at a submit the upload ranges written since the last hand-off are cleaned by "
@@ -1321,6 +1343,12 @@ plume::RenderCommandList *SlotList(VideoState &s, uint32_t slot) {
 
 // banjo-nx (2026-11-21, item 5): video_internal.h.
 bool SubmitWasStaged(uint32_t slot) { return g_stage_submit[slot] != 0; }
+void WaitStagedKicksLocked() {
+  if (g_last_kick_call) {
+    banjo::renut_gpu::record::WaitStageCall(g_last_kick_call);
+    g_last_kick_call = 0;
+  }
+}
 
 namespace {
 
@@ -1512,6 +1540,7 @@ void WaitSlotLocked(VideoState &s, uint32_t slot) {
 }
 
 void WaitAllSubmitted(VideoState &s) {
+  WaitStagedKicksLocked();
   // Oldest slot first, so its memexport results land before newer ones.
   for (uint32_t k = 1; k <= kFramesInFlight; ++k) {
     const uint32_t i = (s.frame + k) % kFramesInFlight;
@@ -1533,6 +1562,7 @@ void SubmitAndWaitLocked(VideoState &s) {
   FinishRecordingLocked(s);
   EndListTiming(s, false);
   banjo::renut_gpu::record::Drain();  // banjo-nx (banjo_renut_record_worker): played on the real list first
+  g_last_kick_call = 0;
   plume::RenderCommandList *current = SlotList(s, cur);
   current->end();
   PublishAll(s, cur);  // banjo-nx: banjo_renut_upload_cached (and the cleaner's ranges, 2026-10-19)
@@ -1911,6 +1941,25 @@ void Video::KickLocked() {
       return;
   }
   detail::EndListTiming(s, false);
+#if defined(PLUME_DEKO3D)
+  if (eager && !s.pending_list && detail::StageKickSubmitOn(s)) {
+    plume::RenderCommandList *current = detail::SlotList(s, cur);
+    detail::StageKickArgs args{s.queue.get(), current, ticket};
+    detail::g_last_kick_call = banjo::renut_gpu::record::StageCall(&detail::StageKickCall, &args, sizeof(args));
+    banjo::renut_gpu::record::Hand();
+    ++s.kick_lists_used[cur];
+    s.slot_list[cur] = next.get();
+    s.command_list = banjo::renut_gpu::record::Wrap(next.get());
+    s.command_list->begin();
+    s.list_draws = 0;
+    ++s.list_generation;
+    detail::BeginListTiming(s);
+    banjo::renut_gpu::NoteWorkloadSubmit();
+    detail::FirstGpuWorkLocked(cur);
+    banjo::renut_gpu::CountKickSubmit(0);
+    return;
+  }
+#endif
   banjo::renut_gpu::record::Drain();
   plume::RenderCommandList *current = detail::SlotList(s, cur);
   current->end();

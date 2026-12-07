@@ -1189,6 +1189,8 @@ plume::RenderCommandList *Wrap(plume::RenderCommandList *real) {
       StartLongLivedThread(&Worker, 256u << 10);
     }
   }
+  if (g_recorder.real && g_recorder.real != real && g_recorder.Pending())
+    g_recorder.HandNow();
   // Every earlier list was drained before its submit: the stream holds no command for an earlier list here (at most
   // image tables' updates, which name no list), so the target switches cleanly.
   g_recorder.real = real;

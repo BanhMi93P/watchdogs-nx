@@ -26,6 +26,7 @@
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
+#include "renut_engine/gpu/ultimate.h"
 #include "renut_engine/display_sync.h"  // sa2-nx (2026-10-28): LateInputGuardUs
 
 #include <rex/cvar.h>
@@ -63,6 +64,9 @@ REXCVAR_DEFINE_BOOL(blur_renut_done_lockfree, true, "Banjo/Renut",
                     "blur-nx (the Renut audit's #12, exact): the lock-free ring's batch end counts its items and reads "
                     "the done waiters as atomics, taking g_mutex only to wake one (with banjo_renut_done_notify_waiters). "
                     "false: g_mutex at every batch end, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_render_hold_state_lock, true, "Renut",
+                    "Hold State().mutex across up to 8 already-published locked plain items on the render thread")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_renut_prefetch_next, true, "Banjo/Enhancements",
                     "Renut's render thread asks for the next draw's capture (written on the game thread's core) to be "
@@ -311,6 +315,11 @@ std::atomic<bool> g_accepting{false};            // started and not stopping: pu
 inline bool RingReady(uint64_t pos) {
   return g_ring[pos & (kRingSlots - 1)].seq.load(std::memory_order_acquire) == pos + 1;
 }
+inline bool RingReadyHint(uint64_t pos) {
+  if (banjo::renut_gpu::g_ab_off_plain == 249) [[unlikely]]
+    return RingReady(pos);
+  return g_ring[pos & (kRingSlots - 1)].seq.load(std::memory_order_relaxed) == pos + 1;
+}
 // The same as the sleeping side's last look: sequentially consistent, so that it is ordered after its store of
 // g_waiting (an ldar after an stlr on AArch64, which needs no barrier between them; a push publishes the same way).
 inline bool RingReadySc(uint64_t pos) {
@@ -454,13 +463,25 @@ void RunRing() {
       g_item_start = start;
     size_t n = 0;
     Clock::time_point item_start = start;
+    static const bool hold_on = REXCVAR_GET(renut_render_hold_state_lock);
+    constexpr uint32_t kHoldItems = 8;
+    std::unique_lock<std::mutex> held;
+    uint32_t held_items = 0;
     do {
       RingSlot &slot = g_ring[pos & (kRingSlots - 1)];
-      if (prefetch && RingReady(pos + 1))
+      if (prefetch && RingReadyHint(pos + 1))
         PrefetchItem(g_ring[(pos + 1) & (kRingSlots - 1)].item);
+      if (prefetch && banjo::renut_gpu::g_ab_off_plain != 249)
+        __builtin_prefetch(&g_ring[(pos + 2) & (kRingSlots - 1)]);
       if (!batch_clock)
         g_item_start = item_start;
-      Execute(slot.item);
+      if (held.owns_lock()) {
+        ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kRunItem);
+        slot.item.plain(slot.item.arg);
+        ++held_items;
+      } else {
+        Execute(slot.item);
+      }
       if (slot.item.plain)  // ssasr-nx (2026-11-26, batch 4 #1): nothing to destroy
         slot.item.plain = nullptr;
       else
@@ -474,7 +495,23 @@ void RunRing() {
         g_busy += end - item_start;
         item_start = end;
       }
+      if (hold_on && banjo::renut_gpu::g_ab_off_plain != 250 && n < kRingRun && held_items < kHoldItems &&
+          RingReady(pos)) {
+        const Item &next = g_ring[pos & (kRingSlots - 1)].item;
+        if (next.plain && next.locked) {
+          if (!held.owns_lock()) {
+            held = std::unique_lock<std::mutex>(State().mutex);
+            held_items = 0;
+          }
+          continue;
+        }
+      }
+      if (held.owns_lock())
+        held.unlock();
+      held_items = 0;
     } while (n < kRingRun && RingReady(pos));
+    if (held.owns_lock())
+      held.unlock();
     if (batch_clock)
       g_busy += Clock::now() - start;
     bool wake;
@@ -588,6 +625,7 @@ void StartSubmitWorker();  // ssasr-nx (2026-11-27, the thread batch T1): below
 
 void Start() {
   std::call_once(g_start_once, [] {
+    banjo::renut_gpu::LatchUltimateSwitches();
     InstallLateInput();  // banjo-nx (2026-10-19, banjo_late_input): the delay function (it reads the key per frame)
     std::lock_guard lock(g_mutex);
     g_running = true;

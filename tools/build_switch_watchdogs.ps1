@@ -40,11 +40,12 @@ if ($Reconfigure -or -not (Test-Path -LiteralPath (Join-Path $bdir 'CMakeCache.t
         -DBANJO_RENUT_RELEASE_SHADERS=ON `
         -DKATAMARI_BUILTIN_CONFIG=ON `
         -DBANJO_SWITCH_LTO=ON `
-        -DBANJO_SWITCH_LTO_JOBS=4 `
+        -DBANJO_SWITCH_LTO_JOBS=8 `
         -DSSASR_NO_AB=ON `
         -DSSASR_NO_THREADSAFE_STATICS_MORE=ON `
-        -DBANJO_SWITCH_RENUT_DEBUG_INFO=ON `
+        -DBANJO_SWITCH_RENUT_DEBUG_INFO=OFF `
         -DBANJO_GENERATED_NO_TRAPPING_MATH=ON `
+        -DBLUR_NEAR_EXACT=ON `
         "-DPYTHON_EXECUTABLE=$pyFwd" `
         "-DPython3_EXECUTABLE=$pyFwd"
     if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }

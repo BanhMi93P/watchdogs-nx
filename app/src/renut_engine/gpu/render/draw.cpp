@@ -4,6 +4,7 @@
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/render/oob_triangles.h"  // ssasr-nx (ssasr_oob_triangles; port 394)
 #include "renut_engine/gpu/render/texture_layout.h"  // ssasr-nx (2026-11-28): TiledOffset2D (small readbacks)
+#include "renut_engine/gpu/render/render_thread_rules.h"
 #include "renut_engine/gpu/stage_census.h"  // blur-nx (2026-11-17, the Renut audit's census)
 #include "renut_engine/gpu/host_batch.h"  // blur-nx (2026-11-18, the Renut host batch)
 #include "renut_engine/gpu/render/smaa.h"
@@ -233,6 +234,21 @@ inline bool RsIdWaysOn() {
   static const bool on = REXCVAR_GET(deadpool_rs_id_4way);
   return on;
 }
+REXCVAR_DEFINE_BOOL(renut_push_constants_skip_compare, true, "Renut",
+                    "Push dirty float constant groups without comparing while <10% match (1 in 32 still checked)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_stream_source_memo, true, "Renut",
+                    "Reuse cached bound vertex fetch plans and per-slot stream sources across matching draws")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_mesh_objects_2way, true, "Renut",
+                    "2-way set associative mesh object table (reduces direct-mapped eviction misses)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_mesh_reprove_prefetch, true, "Renut",
+                    "Prefetch mesh object copies and store cards before interval re-proof")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_ib_header_prefetch, true, "Renut",
+                    "Prefetch indexed draw guest index buffer header early in FastDrawLocked")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // renut-ultimate (2026-11-16, port 145; tw2de_nx's, off by default at the user's word): FetchFiltersOn below.
 REXCVAR_DEFINE_BOOL(banjo_renut_fetch_filters, false, "Banjo/Renut",
                     "tw2de_nx (exact, as the console samples): a texture is sampled with the filters its shader's fetch "
@@ -4823,6 +4839,12 @@ uint64_t g_diag_push_float[4] = {};  // [0] VS bytes, [1] PS bytes, [2] VS bytes
 // with the pushed bytes, and those the same (the game set them again unchanged: copied by the recording, pointed at by
 // the replay and compared here for nothing).
 uint64_t g_const_compared = 0, g_const_same = 0;
+ConstCompareRate g_const_rate;
+uint64_t g_const_skipped = 0;
+[[gnu::always_inline]] inline bool ConstSkipCompareOn() {
+  static const bool on = REXCVAR_GET(renut_push_constants_skip_compare);
+  return on && banjo::renut_gpu::g_ab_off_plain != 244;
+}
 bool g_diag_draw_no_ps = false;
 inline bool DiagPushOn() {
   static const bool on = REXCVAR_GET(banjo_renut_diag_push_lines);
@@ -5175,10 +5197,17 @@ bool RunPreshaderProgram(const std::vector<uint32_t> &program, const ShaderRecor
       }
       if (!(registers & ~held) && !((dirty >> bit) & 1))
         continue;  // valid, and the replay has not written it since
+      if (g_const_rate.skip && ConstSkipCompareOn() && ConstCompareSkip(g_const_rate)) {
+        push |= uint64_t(1) << bit;
+        ++g_const_skipped;
+        continue;
+      }
       const bool differs =
           ConstantGroupDiffers(last.bytes + group * kConstantGroupBytes, constants.Register(group * 4), registers);
       ++g_const_compared;
       g_const_same += !differs;
+      if (ConstSkipCompareOn())
+        ConstCompareNote(g_const_rate, !differs);
       if (differs)
         push |= uint64_t(1) << bit;
       else
@@ -5191,6 +5220,11 @@ bool RunPreshaderProgram(const std::vector<uint32_t> &program, const ShaderRecor
     }
     if (!((dirty >> bit) & 1))
       continue;  // valid, and the replay has not written it since
+    if (g_const_rate.skip && ConstSkipCompareOn() && ConstCompareSkip(g_const_rate)) {
+      push |= uint64_t(1) << bit;
+      ++g_const_skipped;
+      continue;
+    }
     const u8 *cached = last.bytes + group * kConstantGroupBytes;
     const u8 *guest = constants.Register(group * 4);
     uint64_t diff = 0;
@@ -5204,6 +5238,8 @@ bool RunPreshaderProgram(const std::vector<uint32_t> &program, const ShaderRecor
     }
     ++g_const_compared;
     g_const_same += diff == 0;
+    if (ConstSkipCompareOn())
+      ConstCompareNote(g_const_rate, diff == 0);
     if (diff)
       push |= uint64_t(1) << bit;
   }
@@ -5738,7 +5774,7 @@ struct alignas(64) GeometryObject {
   u32 key[6] = {};
   u8 next = 0;  // the answer slot a new answer takes (streams)
   bool is32 = false;
-  uint64_t dynamic_frame = UINT64_MAX;  // Wave 36: negative-cache dynamic/written-lately streams within a frame
+  uint64_t dynamic_frame = 0;  // Wave 36: negative-cache dynamic/written-lately streams within a frame (0 = unset; stores g_stream_cache_frame + 1)
   GeometryAnswer answer[kGeometryAnswers];  // lines 1..4
 };
 static_assert(sizeof(GeometryAnswer) == 64 && sizeof(GeometryObject) == 320);
@@ -8499,6 +8535,19 @@ static_assert(sizeof(MeshObject) == 256 && offsetof(MeshObject, words) == 64 && 
 // banjo-nx (2026-10-28, the heap): made at the first probe (2 MB that the geometry objects, on by default, never use).
 MeshObject *g_mesh_objects = nullptr;
 uint64_t g_mesh_hits = 0, g_mesh_reproved = 0, g_mesh_kept = 0, g_mesh_stale = 0, g_mesh_misses = 0;
+[[gnu::always_inline]] inline bool MeshTwoWayOn() {
+  static const bool on = REXCVAR_GET(renut_mesh_objects_2way);
+  return on && banjo::renut_gpu::g_ab_off_plain != 251;
+}
+uint64_t g_mesh_other_way = 0;
+[[gnu::always_inline]] inline bool MeshReprovePrefetchOn() {
+  static const bool on = REXCVAR_GET(renut_mesh_reprove_prefetch);
+  return on && banjo::renut_gpu::g_ab_off_plain != 246;
+}
+[[gnu::always_inline]] inline bool IbHeaderPrefetchOn() {
+  static const bool on = REXCVAR_GET(renut_ib_header_prefetch);
+  return on && banjo::renut_gpu::g_ab_off_plain != 248;
+}
 
 // The probe's inputs, read once: the key's words, its hash and the entry they name.
 struct MeshProbe {
@@ -8568,6 +8617,8 @@ bool MeshProbeMake(const GuestDevice &device, const DrawCall &call, const Shader
   static_assert(kMeshEntries == 1u << 13);
   for (u32 line = 0; line < sizeof(MeshObject); line += 64)
     __builtin_prefetch(reinterpret_cast<const char *>(p.entry) + line);
+  if (MeshTwoWayOn())
+    __builtin_prefetch(&g_mesh_objects[((h * 0x9E3779B97F4A7C15ull) >> 51) ^ 1u]);
   if (call.indexed) {
     if (!have_ib)
       return false;
@@ -8623,6 +8674,21 @@ bool MeshExportFree(const DrawCall &call, const MeshProbe &p) {
 bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &layout, uint64_t layout_hash,
                    const ShaderRecord &vs, const u32 *shader_strides, u32 base, Geometry &g,
                    CachedStream *copies[kMaxVertexStreams]) {
+  if (p.entry->hash != p.hash && MeshTwoWayOn()) {
+    MeshObject *const other = &g_mesh_objects[size_t(p.entry - g_mesh_objects) ^ 1u];
+    if (other->hash == p.hash) {
+      p.entry = other;
+      ++g_mesh_other_way;
+    } else {
+      MeshObject *const first = p.entry;
+      const bool first_free = first->hash == 0 || first->gen != g_mesh_gen;
+      const bool other_free = other->hash == 0 || other->gen != g_mesh_gen;
+      if (MeshFillOther(first_free, other_free, first->proven_flush, other->proven_flush))
+        p.entry = other;
+      ++g_mesh_misses;
+      return false;
+    }
+  }
   MeshObject &e = *p.entry;
   // (Words past the streams and the index words of a draw without indices are zero in both: one 64-byte compare.)
   static_assert(sizeof(e.words) + sizeof(e.ib) == 64 && sizeof(p.words) + sizeof(p.ib) == 64 &&
@@ -8641,6 +8707,17 @@ bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &l
     return false;
   }
   if (e.proven_flush != g_flush_serial) {
+    if (MeshReprovePrefetchOn()) {
+      for (u32 i = 0; i < p.count; ++i) {
+        if (e.copies[i])
+          __builtin_prefetch(e.copies[i]);
+        PrefetchCards(e.guest[i], e.guest_bytes[i]);
+      }
+      if (call.indexed) {
+        __builtin_prefetch(e.indices);
+        PrefetchCards(e.index_src, e.index_bytes);
+      }
+    }
     // The interval's proof of every part (and their use for the idle passes), as WholeStreamCopy / WholeIndexCopy do.
     for (u32 i = 0; i < p.count; ++i) {
       if (SparseStreamsOn() && !e.copies[i])
@@ -8747,7 +8824,7 @@ bool GeometryObjectsHit(const DrawCall &call, const ShaderRecord &vs, const u32 
     const GeometryObject *o = ((res.obj_mask >> stream) & 1) ? res.streams[stream] : nullptr;
     const GeometryAnswer *a = nullptr;
     if (o) {
-      if (o->dynamic_frame == g_stream_cache_frame) {
+      if (o->dynamic_frame == g_stream_cache_frame + 1) {
         ++g_geo_misses;
         return false;
       }
@@ -9122,7 +9199,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
   for (u32 i = 0; i < key_count; ++i) {
     const u32 stream = key_streams[i];
     GeometryObject *go = (geo && ((res->obj_mask >> stream) & 1)) ? res->streams[stream] : nullptr;
-    if (go && go->dynamic_frame == g_stream_cache_frame) {
+    if (go && go->dynamic_frame == g_stream_cache_frame + 1) {
       if (dynamic_written_mask)
         *dynamic_written_mask |= (1u << stream);
       if (all_streams) {
@@ -9139,7 +9216,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
         if (dynamic_written_mask)
           *dynamic_written_mask |= (1u << stream);
         if (go)
-          go->dynamic_frame = g_stream_cache_frame;
+          go->dynamic_frame = g_stream_cache_frame + 1;
       }
       if (stream_not_in_cache && out_not_in_cache_mask)
         *out_not_in_cache_mask |= (1u << stream);
@@ -9648,6 +9725,40 @@ void CheckBoundFetchEndians(SharedConstants &sc, u32 bound_entries) {
 // than the vertex index (vfetchBound): each described from the declaration's
 // element for it. Returns the fetch constants (bit i = index 64 + i) whose
 // buffers those reads need copied.
+[[gnu::always_inline]] inline bool StreamSourceMemoOn() {
+  static const bool on = REXCVAR_GET(renut_stream_source_memo);
+  return on && banjo::renut_gpu::g_ab_off_plain != 252 && banjo::renut_gpu::g_ab_off_plain != 37;
+}
+struct BoundFetchPlan {
+  bool valid = false;
+  const ShaderCacheEntry *entry = nullptr;
+  const VertexDeclarationRecord *declaration = nullptr;
+  uint64_t layout_hash = 0;
+  size_t elements = 0;
+  u32 n = 0;
+  struct Match {
+    u8 input, stream;
+    u32 offset_words, type;
+  } m[kMaxBoundFetches];
+};
+BoundFetchPlan g_bound_fetch_plan;
+StreamSource StreamSourceMemo(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs,
+                              const u32 *shader_strides, u32 stream) {
+  if (!StreamSourceMemoOn() || stream >= kMaxVertexStreams || (stream == 0 && call.up_vertices) || g_draw_resources ||
+      !g_held_exports.empty())
+    return GetStreamSource(device, call, vs, shader_strides, stream);
+  const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
+  const u32 w0 = device.VertexFetchWord(fetch_index, 0), w1 = device.VertexFetchWord(fetch_index, 1);
+  const u32 sva = device.U32(d3d::kDeviceOffsetStreamSources + stream * 4);
+  const u32 sbyte = device.U8(d3d::kDeviceOffsetStreamStrides + stream);
+  LastStreamSource &ls = g_last_stream_sources[stream];
+  if (ls.valid && ls.w0 == w0 && ls.w1 == w1 && ls.sva == sva && ls.sbyte == sbyte && ls.vs == &vs &&
+      ls.shader_strides == shader_strides && !ls.src.held)
+    return ls.src;
+  const StreamSource src = GetStreamSource(device, call, vs, shader_strides, stream);
+  ls = {true, w0, w1, sva, sbyte, &vs, shader_strides, src};
+  return src;
+}
 u32 DescribeBoundFetches(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs,
                          const VertexDeclarationRecord &declaration, const u32 *shader_strides,
                          SharedConstants &sc, u32 *entries = nullptr) {
@@ -9655,6 +9766,48 @@ u32 DescribeBoundFetches(const GuestDevice &device, const DrawCall &call, const 
   // shader has any input fetched by another index: most have none, and their draws skip the scan of cold input records.
   if (!vs.entry || !DrawSummaryOf(vs).bound_fetches)
     return 0;
+  if (StreamSourceMemoOn()) {
+    BoundFetchPlan &plan = g_bound_fetch_plan;
+    if (!(plan.valid && plan.entry == vs.entry && plan.declaration == &declaration &&
+          plan.layout_hash == declaration.layout_hash && plan.elements == declaration.elements.size())) {
+      const ShaderVertexInput *inputs = g_activeShaderVertexInputs + vs.entry->vertexInputOffset;
+      const u32 count = std::min<u32>(vs.entry->vertexInputCount, kMaxBoundFetches);
+      plan.n = 0;
+      for (u32 i = 0; i < count; ++i) {
+        if (!(inputs[i].flags & kVertexInputBoundFetch))
+          continue;
+        for (const GuestVertexElement &e : declaration.elements) {
+          if (e.Usage != inputs[i].usage || e.UsageIndex != inputs[i].usageIndex)
+            continue;
+          if (u32(e.Stream) < kMaxVertexStreams)
+            plan.m[plan.n++] = {u8(i), u8(e.Stream), u32(e.Offset) / 4, BoundDeclType(u32(e.Type)) & 0x3FFFFFu};
+          break;
+        }
+      }
+      plan.entry = vs.entry;
+      plan.declaration = &declaration;
+      plan.layout_hash = declaration.layout_hash;
+      plan.elements = declaration.elements.size();
+      plan.valid = true;
+    }
+    u32 mask = 0;
+    for (u32 k = 0; k < plan.n; ++k) {
+      const BoundFetchPlan::Match &m = plan.m[k];
+      const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(m.stream);
+      const StreamSource src = StreamSourceMemo(device, call, vs, shader_strides, m.stream);
+      u32 *const f = sc.bound_fetch[m.input];
+      f[0] = fetch_index;
+      f[1] = m.offset_words;
+      f[2] = src.stride / 4;
+      f[3] = m.type;
+      if (BoundFetchEndianOn() && fetch_index >= 64u && fetch_index - 64u < 32u)
+        f[3] |= (1u << 24) | ((src.endian & 3u) << 22) | (1u << 30) | ((fetch_index - 64u) << 25);
+      mask |= 1u << (fetch_index - 64);
+      if (entries)
+        *entries |= 1u << m.input;
+    }
+    return mask;
+  }
   const ShaderVertexInput *inputs = g_activeShaderVertexInputs + vs.entry->vertexInputOffset;
   const u32 count = std::min<u32>(vs.entry->vertexInputCount, kMaxBoundFetches);
   u32 mask = 0;
@@ -9668,7 +9821,7 @@ u32 DescribeBoundFetches(const GuestDevice &device, const DrawCall &call, const 
       if (stream >= kMaxVertexStreams)
         break;
       const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
-      const StreamSource src = GetStreamSource(device, call, vs, shader_strides, stream);
+      const StreamSource src = StreamSourceMemo(device, call, vs, shader_strides, stream);
       sc.bound_fetch[i][0] = fetch_index;
       sc.bound_fetch[i][1] = u32(e.Offset) / 4;
       sc.bound_fetch[i][2] = src.stride / 4;
@@ -14722,6 +14875,7 @@ void InvalidateFastDrawLocked() {
   ++g_packet_epoch;  // banjo-nx (2026-10-28, host packets)
   for (LastStreamSource &l : g_last_stream_sources)  // banjo-nx (2026-10-27): they name the shader record
     l.valid = false;
+  g_bound_fetch_plan.valid = false;
 }
 // banjo-nx (2026-10-28, per-draw night, render/draw.h). The fast state names records by its shader pointers, its
 // declaration (a vertex shader's bound or fetch declaration is inside that shader's record's ownership) and its
@@ -14736,6 +14890,7 @@ void InvalidateFastDrawForRecordLocked(const void *record) {
   }
   for (LastStreamSource &l : g_last_stream_sources)
     l.valid = false;
+  g_bound_fetch_plan.valid = false;
   ++g_fast_record_drops;
   ++g_packet_epoch;  // banjo-nx (2026-10-28, host packets): a packet may name the record (a few a 10 s in the city)
 }
@@ -15070,6 +15225,11 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const GuestDevice device(device_state);
   if (!device.valid())
     return FastMiss(kFastNoState);
+  if (call.indexed && IbHeaderPrefetchOn()) {
+    if (const u32 ib_va = device.U32(d3d::kDeviceOffsetIndexBuffer))
+      if (const auto *ib = GuestPtr<const d3d::IndexBuffer>(ib_va))
+        __builtin_prefetch(ib);
+  }
 
   // banjo-nx (2026-10-28, host packets): this state's packet, when one holds (its first lines came an op ago). The slot
   // gets this draw's answers at the end when it has none for this state, or stale ones. A/B 65's off half neither takes
@@ -16859,8 +17019,9 @@ std::string FastDrawReport() {
 #if defined(PLUME_DEKO3D)
   if (g_const_compared) {  // banjo-nx (2026-10-28)
     const uint64_t compared = std::exchange(g_const_compared, 0), same = std::exchange(g_const_same, 0);
-    out += fmt::format(" written constant groups compared with the pushed {}, the same {:.1f} %,", compared,
-                       100.0 * double(same) / double(compared));
+    out += fmt::format(" written constant groups compared with the pushed {}, the same {:.1f} %, pushed without the "
+                       "compare {} (renut_push_constants_skip_compare),",
+                       compared, 100.0 * double(same) / double(compared), std::exchange(g_const_skipped, 0));
   }
 #endif
   if (HostPacketsOn())  // banjo-nx (2026-10-28, host packets)

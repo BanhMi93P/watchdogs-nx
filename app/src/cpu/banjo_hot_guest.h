@@ -159,7 +159,11 @@ struct InPlaceCopy {
 // into its callers. Each header falls back to the hooked spec.
 #ifndef BANJO_HOT_NATIVE_SPEC
 #if BANJO_HOT_IN_PLACE
+#if defined(__GNUC__) && !defined(__clang__) && !defined(REX_HOT_LAYOUT_OFF)
+#define BANJO_HOT_NATIVE_SPEC [[gnu::hot]]
+#else
 #define BANJO_HOT_NATIVE_SPEC
+#endif
 #else
 #define BANJO_HOT_NATIVE_SPEC [[gnu::noinline]]
 #endif
@@ -229,6 +233,11 @@ template <auto NativeFn>
 // marks off (DEFAULT false) keeps the generated original, every other one runs. The key stays defined (a toml that names
 // it still loads; its description says it is not read), and the record (InPlaceCopy) lets the start-up log name a key
 // set against the list. The original (__imp__SYM) loses its last reference: --gc-sections and LTO drop it.
+#if defined(__GNUC__) && !defined(__clang__) && !defined(REX_HOT_LAYOUT_OFF)
+#define BANJO_HOT_SYM_DECL(SYM) extern "C" void SYM(PPCContext& __restrict, uint8_t*) __attribute__((hot));
+#else
+#define BANJO_HOT_SYM_DECL(SYM)
+#endif
 #define BANJO_HOT_HOOK_EX(SYM, ID, KEY, DEFAULT, SLOT, DESC, BULK, CATEGORY)                                     \
   REXCVAR_DEFINE_BOOL(KEY, DEFAULT, CATEGORY, DESC " (not read: this build has the copies in place)")            \
       .lifecycle(rex::cvar::Lifecycle::kInitOnly);                                                               \
@@ -236,6 +245,7 @@ template <auto NativeFn>
   namespace banjo::hot {                                                                                         \
   InPlaceCopy g_in_place_##ID{#SYM, #KEY, DEFAULT, BULK, [] { return bool(REXCVAR_GET(KEY)); }};                 \
   }                                                                                                              \
+  BANJO_HOT_SYM_DECL(SYM)                                                                                        \
   REX_HOOK_RAW(SYM) {                                                                                            \
     if (banjo::hot::TryCustomOverride<&banjo::hot::n_##ID::Native>(ctx, base)) return;                           \
     if constexpr (DEFAULT)                                                                                       \
