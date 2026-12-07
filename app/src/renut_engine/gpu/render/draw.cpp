@@ -542,6 +542,10 @@ REXCVAR_DEFINE_INT32(banjo_renut_whole_over_cap_mb, 256, "Banjo/Enhancements",
                      "A whole-buffer copy may take the stream cache this far past banjo_renut_stream_cache_mb, so that "
                      "the range copies it replaces can go. The same picture. 0: refused at the limit like any other copy")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(banjo_renut_whole_max_copy_mb, 4, "Banjo/Enhancements",
+                     "Max single whole-buffer vertex stream copy size in MiB (0 = unlimited; whole index cap is 4x). "
+                     "Prevents giant shared vertex pools with variable SetStreamSource offsets from bloating CopyPool.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_renut_diag_fast_census, false, "Banjo/Diagnostics",
                     "Renut's renderer (2026-10-26, the record-time draw path's stage 1): every 10 s, what changed from "
                     "draw to draw (the recording's field bits, the chain's breaks, the float constant groups) and how "
@@ -1371,8 +1375,7 @@ bool QueuedStillHeld(QueuedStream &q);  // below PagesClean
 
 // The upload holding the key's converted vertices: queued since the last flush, or (kick reuse) converted by an earlier
 // flush of this frame and proven unchanged since; 'older' says which.
-bool FindQueuedStream(const StreamKey &key, u32 host_stride, UploadAllocation &out, bool *older = nullptr) {
-  const size_t h = StreamKeyHash{}(key);
+bool FindQueuedStream(const StreamKey &key, size_t h, u32 host_stride, UploadAllocation &out, bool *older = nullptr) {
   for (uint32_t i = 0; i < kQueuedProbe; ++i) {
     QueuedStream &q = g_queued_streams[(h + i) & (kQueuedStreamSlots - 1)];
     if (!QueuedLive(q))
@@ -1423,9 +1426,8 @@ bool FindQueuedStream(const StreamKey &key, u32 host_stride, UploadAllocation &o
   return false;
 }
 
-void AddQueuedStream(const StreamKey &key, const UploadAllocation &alloc, u32 host_stride) {
+void AddQueuedStream(const StreamKey &key, size_t h, const UploadAllocation &alloc, u32 host_stride) {
   const uint64_t resets = UploadRing::Resets();
-  const size_t h = StreamKeyHash{}(key);
   for (uint32_t i = 0; i < kQueuedProbe; ++i) {
     QueuedStream &q = g_queued_streams[(h + i) & (kQueuedStreamSlots - 1)];
     if (!QueuedLive(q) || q.key == key) {
@@ -1863,19 +1865,18 @@ template <typename Map, typename Hash, u32 kBits>
 class EntryMemo {
 public:
   using Entry = typename Map::value_type;
+  static constexpr u32 kSets = 1u << (kBits - 1);
 
-  // banjo-nx (2026-10-23, render-thread round): the slot holds the key's hash and the entry; the key is compared in the
-  // node, whose line the draw reads next for the entry's fields anyway (libstdc++ keeps the key at the node's start).
-  // Slots of 16 bytes rather than a key each: four times as many in less memory. The city's 5,000 draws a frame missed
-  // the 4,096 / 2,048 slots of before often enough to spend 2.5 % of the console's render thread in the maps' buckets.
   Entry *Find(const typename Map::key_type &key, size_t hash) const {
-    const Slot &slot = slots_[Index(hash)];
-    return slot.hash == hash && slot.entry && slot.entry->first == key ? slot.entry : nullptr;
+    const Set &set = sets_[Index(hash)];
+    if (set.ways[0].hash == hash && set.ways[0].entry && set.ways[0].entry->first == key)
+      return set.ways[0].entry;
+    if (set.ways[1].hash == hash && set.ways[1].entry && set.ways[1].entry->first == key)
+      return set.ways[1].entry;
+    return nullptr;
   }
 
-  // The map's entry for 'key', made if 'make' (else null when it has none).
   Entry *Get(Map &map, const typename Map::key_type &key, bool make) { return Get(map, key, Hash{}(key), make); }
-  // bangaio-nx (2026-10-29): with the key's hash made already (RangeEntry).
   Entry *Get(Map &map, const typename Map::key_type &key, size_t hash, bool make) {
     if (Entry *entry = Find(key, hash))
       return entry;
@@ -1885,33 +1886,37 @@ public:
         return nullptr;
       it = map.try_emplace(key).first;
     }
-    slots_[Index(hash)] = {hash, &*it};
+    Put(Index(hash), hash, &*it);
     return &*it;
   }
-  // bangaio-nx (2026-10-29): a new entry for a key Get(.., false) just found none for.
   Entry *Make(Map &map, const typename Map::key_type &key, size_t hash) {
     Entry *entry = &*map.try_emplace(key).first;
-    slots_[Index(hash)] = {hash, entry};
+    Put(Index(hash), hash, entry);
     return entry;
   }
-  // bangaio-nx (2026-10-29, v5): the slot of an entry about to be erased, if it names it (one entry, not Clear()).
   void Forget(size_t hash, const Entry *entry) {
-    Slot &slot = slots_[Index(hash)];
-    if (slot.entry == entry)
-      slot = Slot{};
+    Set &set = sets_[Index(hash)];
+    if (set.ways[0].entry == entry)
+      set.ways[0] = Slot{};
+    if (set.ways[1].entry == entry)
+      set.ways[1] = Slot{};
   }
 
-  void Clear() { std::fill(std::begin(slots_), std::end(slots_), Slot{}); }
+  void Clear() {
+    std::fill(std::begin(sets_), std::end(sets_), Set{});
+    std::fill(std::begin(next_), std::end(next_), u8{0});
+  }
 
-  // banjo-nx (2026-10-23, render-thread round): prefetching ahead of Get. The slot 'key' hashes to; then, once that
-  // line is in, the entry the slot names for the hash (the key is compared when Get reads it).
-  void PrefetchSlot(const typename Map::key_type &key) const { __builtin_prefetch(&slots_[Index(Hash{}(key))]); }
+  void PrefetchSlot(const typename Map::key_type &key) const { __builtin_prefetch(&sets_[Index(Hash{}(key))]); }
   void PrefetchEntry(const typename Map::key_type &key) const {
     const size_t hash = Hash{}(key);
-    const Slot &slot = slots_[Index(hash)];
-    if (slot.hash == hash && slot.entry) {
-      __builtin_prefetch(slot.entry);
-      __builtin_prefetch(reinterpret_cast<const char *>(slot.entry) + 64);
+    const Set &set = sets_[Index(hash)];
+    if (set.ways[0].hash == hash && set.ways[0].entry) {
+      __builtin_prefetch(set.ways[0].entry);
+      __builtin_prefetch(reinterpret_cast<const char *>(set.ways[0].entry) + 64);
+    } else if (set.ways[1].hash == hash && set.ways[1].entry) {
+      __builtin_prefetch(set.ways[1].entry);
+      __builtin_prefetch(reinterpret_cast<const char *>(set.ways[1].entry) + 64);
     }
   }
 
@@ -1920,10 +1925,28 @@ private:
     size_t hash = 0;
     Entry *entry = nullptr;
   };
+  struct Set {
+    Slot ways[2];
+  };
   static u32 Index(size_t hash) {
-    return u32((uint64_t(hash) * 0x9E3779B97F4A7C15ull) >> (64 - kBits));
+    return u32((uint64_t(hash) * 0x9E3779B97F4A7C15ull) >> (65 - kBits));
   }
-  Slot slots_[1u << kBits];
+  void Put(u32 idx, size_t hash, Entry *entry) {
+    Set &set = sets_[idx];
+    if (!set.ways[0].entry || set.ways[0].entry == entry) {
+      set.ways[0] = {hash, entry};
+      return;
+    }
+    if (!set.ways[1].entry || set.ways[1].entry == entry) {
+      set.ways[1] = {hash, entry};
+      return;
+    }
+    const u8 w = next_[idx];
+    set.ways[w] = {hash, entry};
+    next_[idx] = w ^ 1u;
+  }
+  Set sets_[kSets];
+  u8 next_[kSets] = {};
 };
 
 struct CachedStream {
@@ -2020,10 +2043,9 @@ inline bool SecondSightingOn() {
 }
 
 // The cache entry BindStreams reads a range through: null on its first sighting (no entry made).
-CachedStream *RangeEntry(const StreamKey &key) {
+CachedStream *RangeEntry(const StreamKey &key, size_t hash) {
   if (!SecondSightingOn())
-    return &g_stream_memo.Get(g_stream_cache, key, true)->second;
-  const size_t hash = StreamKeyHash{}(key);
+    return &g_stream_memo.Get(g_stream_cache, key, hash, true)->second;
   if (StreamCache::value_type *entry = g_stream_memo.Get(g_stream_cache, key, hash, false))
     return &entry->second;
   if (!g_range_sightings.SeenBefore(hash, g_stream_cache_frame)) {
@@ -5768,6 +5790,7 @@ struct alignas(64) GeometryAnswer {
   u32 bytes = 0;
   u32 count = 0;  // a stream's source vertices (a draw's base is below), an index buffer's indices
   u32 proven = 0;  // banjo-nx (2026-10-28): g_flush_serial's low word when its copy was last proven through it
+  u32 stream_voff = 0;  // normalized shared-VB vertex offset inside whole copy
 };
 struct alignas(64) GeometryObject {
   static constexpr u32 kGeometryAnswers = 4;
@@ -5778,6 +5801,7 @@ struct alignas(64) GeometryObject {
   GeometryAnswer answer[kGeometryAnswers];  // lines 1..4
 };
 static_assert(sizeof(GeometryAnswer) == 64 && sizeof(GeometryObject) == 320);
+static size_t GuestReadablePrefix(const u8 *p, size_t len);
 namespace {
 // banjo-nx (2026-10-28, the heap): 32,768 (65,536): the d4 console run made 1,648 in twelve minutes of title and city,
 // and static tables come out of the heap a loader gives the NRO; the geometry objects below took the room.
@@ -6749,10 +6773,12 @@ struct Geometry {
   // emulator did: grass drawn from the wrong vertices, 2026-10-26).
   bool whole = false;
   bool whole_index = false;
+  bool index_in_pool = false;
   u32 first_index = 0;
   i32 base_vertex = 0;
   u32 whole_base = 0;
   u32 zero_stride_mask = 0;  // deadpool-nx (deadpool_whole_sparse_streams): streams bound at stride 0; 0 with the key off
+  u32 whole_stream_offset[kMaxVertexStreams] = {};
 };
 
 // Reads 'count' guest indices into g_indices.
@@ -6966,7 +6992,8 @@ bool CachedIndexDraw(const IndexKey &key, const DrawCall &call, Geometry &g) {
   if (!entry || !entry->second.copy)
     return false;
   CachedIndices &c = entry->second;
-  c.last_used = g_stream_cache_frame;
+  if (c.last_used != g_stream_cache_frame)
+    c.last_used = g_stream_cache_frame;
   if (banjo::renut_gpu::ExactStreamsOn()) {
     // banjo-nx (2026-10-17): banjo_renut_exact_streams, as for streams. A changed range is dropped and the draw reads
     // it itself (TrackIndices hashes it again).
@@ -6995,6 +7022,7 @@ bool CachedIndexDraw(const IndexKey &key, const DrawCall &call, Geometry &g) {
   g.first_vertex = u32(int64_t(call.base_vertex) + c.lo);
   g.vertex_range = c.max_index + 1;
   g.indexed = true;
+  g.index_in_pool = true;
   g.index_count = c.index_count;
   g.index_view = plume::RenderIndexBufferView(
       c.copy.Ref(), c.bytes,
@@ -7070,13 +7098,20 @@ bool PrepareGeometry(const GuestDevice &device, const DrawCall &call, Geometry &
         if (hybrid != 0)
           return hybrid > 0;
       }
-      const auto *ib = GuestPtr<const d3d::IndexBuffer>(device.U32(d3d::kDeviceOffsetIndexBuffer));
-      if (!ib)
-        return false;
-      const u32 common = ib->resource.Common;
+      u32 common = 0, ib_addr = 0;
+      if (g_draw_resources && g_draw_resources->ib_valid) {
+        common = g_draw_resources->ib[0];
+        ib_addr = g_draw_resources->ib[1];
+      } else {
+        const auto *ib = GuestPtr<const d3d::IndexBuffer>(device.U32(d3d::kDeviceOffsetIndexBuffer));
+        if (!ib)
+          return false;
+        common = ib->resource.Common;
+        ib_addr = ib->Address;
+      }
       is32 = (common & d3d::kIndexBufferCommon32Bit) != 0;
       endian = d3d::IndexBufferEndian(common);
-      const u8 *base = AddressPtr(ib->Address);
+      const u8 *base = AddressPtr(ib_addr);
       if (!base)
         return false;
       src = base + size_t(call.start_index) * (is32 ? 4 : 2);
@@ -7417,6 +7452,9 @@ struct StreamSource {
   u32 vertex_count = 0;      // vertices available from data
   u32 cpu_address = 0;       // guest VA of data, when read through the vertex buffer
   bool held = false;         // sasrt-nx (sasrt_renut_exports_held): data is a kept export's, not guest memory
+  const u8 *vb_base_data = nullptr;  // guest VB base pointer when SetStreamSource offset > 0
+  u32 vb_total_bytes = 0;
+  u32 vb_byte_offset = 0;
 };
 
 // 'shader_strides': the strides in the vertex shader's microcode when the draw
@@ -7475,9 +7513,13 @@ StreamSource GetStreamSource(const GuestDevice &device, const DrawCall &call,
   if (have_vb) {
     const u32 cpu_base = vb_words[0] & ~3u;
     const u32 gpu_base = d3d::CpuToGpuAddress(cpu_base);
+    const u32 vb_bytes = vb_words[1] & 0x3FFFFFCu;
     if (cpu_base >= 0x20000000u && gpu_address >= gpu_base &&
-        gpu_address - gpu_base < (vb_words[1] & 0x3FFFFFCu)) {
-      src.cpu_address = cpu_base + (gpu_address - gpu_base);
+        gpu_address - gpu_base < vb_bytes) {
+      src.vb_base_data = GuestPtr<const u8>(cpu_base);
+      src.vb_total_bytes = vb_bytes;
+      src.vb_byte_offset = gpu_address - gpu_base;
+      src.cpu_address = cpu_base + src.vb_byte_offset;
       src.data = GuestPtr<const u8>(src.cpu_address);
     }
   }
@@ -7494,6 +7536,9 @@ StreamSource GetStreamSource(const GuestDevice &device, const DrawCall &call,
           !HeldExportOverwritten(it->first, it->second, src.stride)) {  // renut-ultimate (audit, 2026-11-07)
         src.data = it->second.data->data() + off;
         src.held = true;
+        src.vb_base_data = nullptr;
+        src.vb_total_bytes = 0;
+        src.vb_byte_offset = 0;
         ++g_held_reads;
       }
     }
@@ -8201,7 +8246,7 @@ struct WholeSighting {
   uint64_t dirty_frame = UINT64_MAX;
   u8 dirty_streak = 0;
 };
-constexpr u32 kWholeSightingSlots = 16384;
+constexpr u32 kWholeSightingSlots = 65536;
 WholeSighting g_whole_sightings[kWholeSightingSlots];
 
 CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs, bool *out_dirty = nullptr,
@@ -8258,7 +8303,8 @@ CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs, 
     last = {key, &existing->second};
   }
   CachedStream &c = *last.c;
-  c.last_used = g_stream_cache_frame;
+  if (c.last_used != g_stream_cache_frame)
+    c.last_used = g_stream_cache_frame;
   c.whole = true;  // banjo-nx (2026-10-28): the answers, mesh objects and last pointers that may hold it
   if (c.copy)
     return ProveStreamCopy(key, c) ? &c : WholeMiss<CachedStream>(kWhyStreamDropped);
@@ -8288,10 +8334,14 @@ CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs, 
       return WholeMiss<CachedStream>(kWhyStreamOverlap);
     }
   }
-  if (!WholeCopyFits(bytes)) {
+  static const uint64_t max_copy_bytes = uint64_t(std::max(REXCVAR_GET(banjo_renut_whole_max_copy_mb), 0)) << 20;
+  if ((max_copy_bytes && bytes > max_copy_bytes) || !WholeCopyFits(bytes)) {
     ++g_stream_cache_refused;
     return WholeMiss<CachedStream>(kWhyStreamFull);
   }
+  const size_t guest_bytes = size_t(key.count) * key.stride;
+  if (GuestReadablePrefix(key.guest, guest_bytes) < guest_bytes)
+    return WholeMiss<CachedStream>(kWhyStreamSource);
   const PoolSpan copy = g_copy_pool.Allocate(bytes);
   if (!copy)
     return WholeMiss<CachedStream>(kWhyAlloc);
@@ -8322,7 +8372,8 @@ CachedIndices *WholeIndexCopy(const IndexKey &key) {
     g_whole_last_index = &g_index_memo.Get(g_index_cache, key, true)->second;
   }
   CachedIndices &c = *g_whole_last_index;
-  c.last_used = g_stream_cache_frame;
+  if (c.last_used != g_stream_cache_frame)
+    c.last_used = g_stream_cache_frame;
   c.whole = true;  // blur-nx (2026-11-18, #36): the mesh objects and the whole-repeat answer may hold it
   if (c.copy)
     return ProveIndexCopy(key, c) ? &c : WholeMiss<CachedIndices>(kWhyIndexDropped);
@@ -8332,10 +8383,13 @@ CachedIndices *WholeIndexCopy(const IndexKey &key) {
   if (!WholeRangeHeld(key.src, guest_bytes, c.whole_seen, c.whole_checked))
     return WholeMiss<CachedIndices>(kWhyIndexWritten);
   const u32 bytes = u32(guest_bytes);
-  if (!WholeCopyFits(bytes)) {
+  static const uint64_t max_index_copy_bytes = uint64_t(std::max(REXCVAR_GET(banjo_renut_whole_max_copy_mb), 0)) << 22;
+  if ((max_index_copy_bytes && bytes > max_index_copy_bytes) || !WholeCopyFits(bytes)) {
     ++g_stream_cache_refused;
     return WholeMiss<CachedIndices>(kWhyIndexFull);
   }
+  if (GuestReadablePrefix(key.src, guest_bytes) < guest_bytes)
+    return WholeMiss<CachedIndices>(kWhyIndexRange);
   if (!ReadIndices(key.src, key.count, key.is32, key.endian))
     return WholeMiss<CachedIndices>(kWhyIndexRange);
   const PoolSpan copy = g_copy_pool.Allocate(bytes);
@@ -8835,11 +8889,13 @@ bool GeometryObjectsHit(const DrawCall &call, const ShaderRecord &vs, const u32 
         }
       }
     }
-    if (!a || (SparseStreamsOn() && !a->copy) || uint64_t(base) >= a->count) {
+    if (!a || (SparseStreamsOn() && !a->copy) || uint64_t(a->stream_voff) + uint64_t(base) >= a->count) {
       ++g_geo_misses;
       return false;
     }
     if (exports_pending) {
+      if (a->stream_voff)
+        return false;
       const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
       if (PendingExportSlotsMemo(kExportAnswerFetch + ((fetch_index - 64) & 31), o->key[0] & ~3u,
                                  o->key[1] & 0x3FFFFFCu))
@@ -8855,6 +8911,7 @@ bool GeometryObjectsHit(const DrawCall &call, const ShaderRecord &vs, const u32 
     if (a->proven != u32(g_flush_serial))
       const_cast<GeometryAnswer *>(a)->proven = u32(g_flush_serial);  // (PrefetchGeometryCopies' cards)
     copies[stream] = &c;
+    g.whole_stream_offset[stream] = a->stream_voff;
     __builtin_prefetch(&c.copy);  // BindWholeStreams reads the copy's span
   }
   if (call.indexed) {
@@ -8938,6 +8995,7 @@ struct WholeRepeat {
   plume::RenderIndexBufferView index_view{};
   CachedIndices *ci = nullptr;
   CachedStream *copies[kMaxVertexStreams] = {};
+  u32 stream_voff[kMaxVertexStreams] = {};
 };
 // sasrt-nx (2026-11-20, sasrt_rt2_repeat_ring; the second render-thread round's #41): the last four answers, not one
 // (draws that take turns between a few meshes of one kick: a kart's body and wheels, a view's props); [0] alone off.
@@ -8995,6 +9053,7 @@ bool WholeRepeatHit(const GuestDevice &device, const DrawCall &call, const Shade
   for (u32 left = r.used; left; left &= left - 1) {
     const u32 s = u32(std::countr_zero(left));
     copies[s] = r.copies[s];
+    g.whole_stream_offset[s] = r.stream_voff[s];
   }
   g.whole_base = u32(base);
   if (SparseStreamsOn())
@@ -9093,6 +9152,8 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     return true;
   StreamKey keys[kMaxVertexStreams];
   u32 key_streams[kMaxVertexStreams];
+  u32 key_voffs[kMaxVertexStreams] = {};
+  bool any_voff = false;
   u32 key_count = 0, memo_streams = 0;  // memo_streams: the keys (by their index) not their slot's last copy
   u32 zero_stride_mask = 0;  // deadpool-nx (deadpool_whole_sparse_streams): set with the key on only
   for (u32 left = active_mask; left; left &= left - 1) {  // deadpool-nx: layout.used_mask with the key off
@@ -9160,7 +9221,24 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
         key_vertices = 1;
       }
     }
-    const StreamKey key{src.data, layout_hash, stream, key_stride, key_vertices, src.endian};
+    const u8 *key_guest = src.data;
+    u32 key_count_verts = key_vertices;
+    u32 voff = 0;
+    if (!src.held && src.stride != 0 && src.vb_base_data && src.vb_byte_offset != 0 &&
+        (src.vb_byte_offset % src.stride) == 0 && !exports_pending) {
+      static const uint64_t max_copy_bytes = uint64_t(std::max(REXCVAR_GET(banjo_renut_whole_max_copy_mb), 0)) << 20;
+      const u32 vb_voff = src.vb_byte_offset / src.stride;
+      const u32 vb_total_verts = src.vb_total_bytes / src.stride;
+      if (vb_total_verts > vb_voff && uint64_t(vb_voff) + uint64_t(base) < vb_total_verts &&
+          uint64_t(vb_voff) + key_vertices <= vb_total_verts &&
+          (max_copy_bytes == 0 || uint64_t(vb_total_verts) * hs.host_stride <= max_copy_bytes)) {
+        key_guest = src.vb_base_data;
+        key_count_verts = vb_total_verts;
+        voff = vb_voff;
+        any_voff = true;
+      }
+    }
+    const StreamKey key{key_guest, layout_hash, stream, key_stride, key_count_verts, src.endian};
     const WholeLastStream &last = g_whole_last_stream[stream % kMaxVertexStreams];
     if (last.c && last.key == key) {
       __builtin_prefetch(last.c);
@@ -9169,6 +9247,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
       g_stream_memo.PrefetchSlot(key);
       memo_streams |= 1u << key_count;
     }
+    key_voffs[key_count] = voff;
     key_streams[key_count] = stream;
     keys[key_count++] = key;
   }
@@ -9227,6 +9306,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
       continue;
     }
     copies[stream] = c;
+    g.whole_stream_offset[stream] = key_voffs[i];
   }
   if (!all_streams) {
     g_whole_why_last = first_miss_why;
@@ -9280,6 +9360,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
       a.guest = keys[i].guest;
       a.bytes = keys[i].count * keys[i].stride;
       a.count = keys[i].count;
+      a.stream_voff = key_voffs[i];
       ++g_geo_answers;
     }
     if (call.indexed && res->index_obj) {
@@ -9295,7 +9376,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     }
   }
   // banjo-nx (2026-10-27, #8): kept as the mesh's object (the probe's streams are the keys', in the same order).
-  if (mesh && probe.count == key_count)
+  if (mesh && !any_voff && probe.count == key_count)
     MeshObjectKeep(call, probe, layout, layout_hash, vs, shader_strides, u32(base), zero_stride_mask, keys, copies, ci,
                    index_key);
   // blur-nx (2026-11-18, #4): this answer for the next draws of the kick (WholeRepeat).
@@ -9326,8 +9407,9 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
       r.used |= 1u << s;
       WholeRepeatWords(device, s, r.words[s]);
       r.copies[s] = copies[s];
+      r.stream_voff[s] = key_voffs[i];
       if (!((zero_stride_mask >> s) & 1))  // deadpool-nx: a stride-0 copy holds one vertex for any base (0 key off)
-        r.min_vertices = std::min<uint64_t>(r.min_vertices, keys[i].count);
+        r.min_vertices = std::min<uint64_t>(r.min_vertices, keys[i].count - key_voffs[i]);
     }
     r.zero_stride_mask = zero_stride_mask;
     r.indexed = call.indexed;
@@ -9404,8 +9486,9 @@ void VerifyWholeGeometry(const GuestDevice &device, const DrawCall &call, const 
     const u32 count = hi - lo + 1;
     fresh.resize(size_t(count) * hs.host_stride);
     ConvertVertices(hs, src.data + size_t(lo) * src.stride, src.stride, count, src.endian, fresh.data());
-    ok = std::memcmp(static_cast<const u8 *>(copies[stream]->copy.cpu) + size_t(lo) * hs.host_stride, fresh.data(),
-                     fresh.size()) == 0;
+    ok = std::memcmp(static_cast<const u8 *>(copies[stream]->copy.cpu) +
+                         (size_t(lo) + g.whole_stream_offset[stream]) * hs.host_stride,
+                     fresh.data(), fresh.size()) == 0;
   }
   if (!ok) {
     static uint32_t logged = 0;
@@ -9426,7 +9509,7 @@ static void FillMissingInputDefaults(void *cpu) {
 }
 
 bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies[kMaxVertexStreams], u32 base,
-                      u32 zero_stride_mask) {
+                      u32 zero_stride_mask, const u32 stream_offsets[kMaxVertexStreams]) {
   plume::RenderCommandList *cmd = State().command_list;
   g_bound_stream_count = 0;
   for (u32 left = layout.used_mask; left; left &= left - 1) {
@@ -9456,11 +9539,13 @@ bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies
         continue;
       }
     }
-    // From the draw's base vertex (Geometry::whole_base; WholeGeometryLocked checked it is inside the copy).
+    // From the draw's base vertex (Geometry::whole_base + whole_stream_offset[stream]).
     plume::RenderBufferReference ref = copies[stream]->copy.Ref();
-    const u32 skip = base * hs.host_stride;
+    const uint64_t skip = (uint64_t(base) + uint64_t(stream_offsets[stream])) * hs.host_stride;
+    if (skip >= copies[stream]->bytes)
+      return false;
     ref.offset += skip;
-    const plume::RenderVertexBufferView view(ref, copies[stream]->bytes - skip);
+    const plume::RenderVertexBufferView view(ref, u32(copies[stream]->bytes - skip));
     const plume::RenderInputSlot slot(stream, hs.host_stride, plume::RenderInputSlotClassification::PER_VERTEX_DATA);
     BindHashed(cmd, view, slot);
   }
@@ -9544,19 +9629,20 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
       }
     }
     const StreamKey key{guest, layout_hash, stream, src.stride, count, src.endian};
+    const size_t key_hash = StreamKeyHash{}(key);
     // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_lean_diagnostics): the dump's check once, not a call per stream.
     static const bool stream_dump = !REXCVAR_GET(banjo_renut_lean_diagnostics) ||
                                     !REXCVAR_GET(banjo_renut_diag_stream_dump_vs).empty();
     const bool dumped = stream_dump && StreamDumpLog(vs, stream, src, hs, guest, first, count, call);
-    // bangaio-nx (2026-10-29, banjo_renut_stream_second_sighting): none on a range's first sighting; it converts below as
-    // a fresh entry's draw does, uncached.
+    const bool whole_range_draw = (first == 0u && count == src.vertex_count);
     const bool skip_range_entry =
-        (((dynamic_written_mask >> stream) & 1u) != 0u) ||
-        (((not_in_cache_mask >> stream) & 1u) != 0u && first == 0u && count == src.vertex_count);
+        (((dynamic_written_mask >> stream) & 1u) != 0u && whole_range_draw) ||
+        (((not_in_cache_mask >> stream) & 1u) != 0u && whole_range_draw);
     CachedStream *const cached =
-        queued && src.stride && !src.held && !skip_range_entry ? RangeEntry(key) : nullptr;  // sasrt-nx: a kept export's is not cached
+        queued && src.stride && !src.held && !skip_range_entry ? RangeEntry(key, key_hash) : nullptr;
     if (cached) {
-      cached->last_used = g_stream_cache_frame;
+      if (cached->last_used != g_stream_cache_frame)
+        cached->last_used = g_stream_cache_frame;
       if (cached->copy && banjo::renut_gpu::ExactStreamsOn()) {
         // banjo-nx (2026-10-17): banjo_renut_exact_streams. The copy's guest bytes hashed whole on its first use
         // after each kick; changed, it is dropped and the stream converted below, as an uncached one.
@@ -9596,7 +9682,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     }
     bool older = false;
     UploadAllocation queued_alloc{};
-    bool reused = queued && FindQueuedStream(key, hs.host_stride, queued_alloc, &older);
+    bool reused = queued && FindQueuedStream(key, key_hash, hs.host_stride, queued_alloc, &older);
     // banjo-nx (2026-10-23, batch 6, banjo_renut_kick_reuse): verify mode converts a kept stream again and compares.
     if (reused && older && banjo::renut_gpu::StoreCardsVerifyOn()) {
       static std::vector<u8> fresh;
@@ -9634,7 +9720,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
         fill.cacheable = cached && !cached->dynamic;
         fill.dynamic_entry = cached && cached->dynamic;
         g_stream_fills.push_back(fill);
-        AddQueuedStream(key, alloc, hs.host_stride);
+        AddQueuedStream(key, key_hash, alloc, hs.host_stride);
       }
     }
     const plume::RenderVertexBufferView view(alloc.ref, bytes);
@@ -16436,7 +16522,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // constant empty streams (one call with the runtime value left LTO no specialised copy of BindStreams for the fast
   // path: one 14 KB copy at every draw).
   if (whole ? !BindWholeStreams(declaration->layout, whole_copies, base_draw ? 0u : geometry.whole_base,
-                                geometry.zero_stride_mask)
+                                geometry.zero_stride_mask, geometry.whole_stream_offset)
             : export_streams ? !BindStreams(device, call, *vs, shader_strides, declaration->layout,
                                             declaration->layout_hash, geometry, export_gpu_streams, whole_sources,
                                             whole_copies, whole_dirty_mask, whole_sources_mask,
@@ -16509,6 +16595,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     if (dc & 1) {  // sasrt-nx's SasrtWarnStencilOnD32f inside it (rr6-nx, 2026-11-09)
       const bool first_stencil = !targets.depth->stencil_used;  // sasrt-nx (2026-11-11, port 75; renut_diag_formats)
       targets.depth->stencil_used = true;
+      targets.depth->stencil_whole_clean = false;
+      targets.depth->stencil_last_rect_clean = false;
       SasrtWarnStencilOnD32f(targets.depth, false, first_stencil);
     }
   }
@@ -16523,7 +16611,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     // (each draw's index buffer is another, 99 % of the draws: an index buffer bind each). The same indices read.
     plume::RenderIndexBufferView index_view = geometry.index_view;
     u32 first_index = (whole || geometry.whole_index) ? geometry.first_index : 0;
-    if ((whole || geometry.whole_index) && ab != 38) {
+    if ((whole || geometry.whole_index || (geometry.index_in_pool && IsDeko3D())) && ab != 38) {
       // banjo-nx (2026-10-28, ARM audit): shifts (the size is 2 or 4; the division was a udiv at every such draw).
       const u32 index_shift = index_view.format == plume::RenderFormat::R32_UINT ? 2u : 1u;
       const uint64_t index_offset = index_view.buffer.offset;
@@ -20492,7 +20580,8 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
     SetRootDescriptor(cmd, plume::RenderBufferReference(memexport), kDrawRootMemExport);
   }
 
-  if (whole ? !BindWholeStreams(declaration->layout, whole_copies, geometry.whole_base, geometry.zero_stride_mask)
+  if (whole ? !BindWholeStreams(declaration->layout, whole_copies, geometry.whole_base, geometry.zero_stride_mask,
+                                geometry.whole_stream_offset)
             : !BindStreams(device, call, *vs, shader_strides, declaration->layout, declaration->layout_hash, geometry,
                            gpu_streams, stream_sources, whole_copies, whole_dirty_mask, ~0u,
                            whole_not_in_cache_mask)) {
@@ -20617,6 +20706,8 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
     if (dc & 1) {  // sasrt-nx's SasrtWarnStencilOnD32f inside it (rr6-nx, 2026-11-09)
       const bool first_stencil = !targets.depth->stencil_used;  // sasrt-nx (2026-11-11, port 75; renut_diag_formats)
       targets.depth->stencil_used = true;
+      targets.depth->stencil_whole_clean = false;
+      targets.depth->stencil_last_rect_clean = false;
       SasrtWarnStencilOnD32f(targets.depth, false, first_stencil);  // banjo-nx (2026-10-19, banjo_deko3d_depth_handover)
     }
   }
@@ -21791,6 +21882,10 @@ void WholeCensusLocked() {
   g_evict_passes = g_evict_copies = g_evict_whole = g_evict_bytes = 0;
 }
 
+uint64_t StreamCacheFrame() {
+  return __atomic_load_n(&g_stream_cache_frame, __ATOMIC_RELAXED);
+}
+
 void AdvanceStreamCacheFrameLocked() {
   SasrtKickCopiesFrame();  // sasrt-nx (2026-12-02, sasrt_renut_kick_stream_copies)
   banjo::renut_gpu::ResolveTraceFrameStart();
@@ -22282,6 +22377,18 @@ void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, co
       return;
   }
   const Targets &clear_t = binds_cleared_only ? trimmed : t;
+  // OPT-5 (exact): Skip pure stencil/HiStencil clears when every pixel in rect already holds (stencil & 0xFF).
+  if (t.depth && !(flags & 0x1Fu) && (flags & 0x20u) && t.depth->clear_generation == t.depth->generation) {
+    const u8 sv = u8(stencil & 0xFFu);
+    const bool covered_whole = t.depth->stencil_whole_clean && t.depth->stencil_whole_val == sv;
+    const bool covered_rect = t.depth->stencil_last_rect_clean && t.depth->stencil_last_val == sv &&
+                              rect.left >= t.depth->stencil_last_rect.left &&
+                              rect.top >= t.depth->stencil_last_rect.top &&
+                              rect.right <= t.depth->stencil_last_rect.right &&
+                              rect.bottom <= t.depth->stencil_last_rect.bottom;
+    if (covered_whole || covered_rect)
+      return;
+  }
   // banjo-nx (2026-10-19, banjo_deko3d_depth_handover): before the target is bound for the clear.
   if (clear_t.depth && clear_t.depth->handed)
     DepthHandOverBeforeBindLocked(clear_t.depth, &rect, flags);
@@ -22417,6 +22524,12 @@ void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, co
     // of it only while the image and its writes are the ones that knowledge was of.
     if (!is_whole) {
       d->clear_depth_known = d->clear_stencil_known = false;
+      if (sc) {
+        d->stencil_whole_clean = false;
+        d->stencil_last_rect_clean = true;
+        d->stencil_last_val = u8(stencil & 0xFFu);
+        d->stencil_last_rect = rect;
+      }
     } else {
       if (!same)
         d->clear_depth_known = d->clear_stencil_known = false;
@@ -22427,6 +22540,9 @@ void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, co
       if (sc) {
         d->clear_stencil_known = true;
         d->clear_stencil = stencil & 0xFF;
+        d->stencil_whole_clean = true;
+        d->stencil_whole_val = u8(stencil & 0xFFu);
+        d->stencil_last_rect_clean = false;
       }
     }
     d->clear_generation = d->generation;
@@ -23846,6 +23962,8 @@ bool RestoreDepthFromColorLocked(HostSurface *depth, HostSurface *color) {
       depth->write_seq = ++g_surface_write_seq;
       if (AsuraShadowDirtyRectOn())
         depth->depth_dirty_tracked = false;
+      depth->stencil_whole_clean = false;
+      depth->stencil_last_rect_clean = false;
       g_bound.framebuffer = nullptr;
       g_bound.pipeline = nullptr;
       g_bound.layout = false;
@@ -23973,6 +24091,14 @@ bool RestoreDepthFromColorLocked(HostSurface *depth, HostSurface *color) {
   depth->write_seq = ++g_surface_write_seq;
   if (AsuraShadowDirtyRectOn())
     depth->depth_dirty_tracked = false;  // asura-nx
+  if (restore_stencil) {
+    depth->stencil_whole_clean = false;
+    depth->stencil_last_rect_clean = false;
+  } else {
+    depth->stencil_whole_clean = true;
+    depth->stencil_whole_val = 0;
+    depth->stencil_last_rect_clean = false;
+  }
   // The draw path binds its own layout, pipeline, targets and viewport again.
   g_bound.framebuffer = nullptr;
   g_bound.pipeline = nullptr;

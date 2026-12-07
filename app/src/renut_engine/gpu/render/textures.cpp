@@ -193,6 +193,78 @@ REXCVAR_DEFINE_BOOL(sasrt_resolve_alias_previous, false, "SASRT/Graphics",
                     "2026-11-20). Off by default outside sasrt-nx")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 std::unordered_map<u32, std::array<HostTexture *, 2>> g_resolve_targets_previous;
+// Watch Dogs reuses scratch guest texture headers at the same VA for distinct resolve targets within a frame;
+// stash displaced targets per VA so swapping back reuses the existing host image instead of retiring/recreating.
+std::unordered_map<u32, std::vector<std::unique_ptr<HostTexture>>> g_resolve_va_stash;
+size_t g_resolve_va_stash_count = 0;
+constexpr size_t kMaxResolveStashPerVa = 8;
+constexpr size_t kMaxResolveStashTotal = 32;
+
+void Retire(HostTexture &t);
+
+bool ResolveTargetMatches(const HostTexture &t, const u32 (&desc)[6], plume::RenderFormat format,
+                          RenderScale scale) {
+  return t.render_target && t.texture && t.host_format == format &&
+         std::memcmp(t.desc, desc, sizeof(desc)) == 0 && t.scale == scale &&
+         t.alloc_width == scale.Size(t.width) && t.alloc_height == scale.Size(t.height);
+}
+
+void DropResolveStashLocked() {
+  if (g_resolve_va_stash.empty())
+    return;
+  for (auto &[va, vec] : g_resolve_va_stash) {
+    for (auto &t : vec) {
+      if (t)
+        Retire(*t);
+    }
+  }
+  g_resolve_va_stash.clear();
+  g_resolve_va_stash_count = 0;
+}
+
+void StashDisplacedResolveTargetLocked(u32 texture_va, std::unique_ptr<HostTexture> old) {
+  if (!old || !old->render_target || !old->texture) {
+    if (old)
+      Retire(*old);
+    return;
+  }
+  auto &vec = g_resolve_va_stash[texture_va];
+  if (vec.size() >= kMaxResolveStashPerVa) {
+    if (vec.front())
+      Retire(*vec.front());
+    vec.erase(vec.begin());
+    --g_resolve_va_stash_count;
+  }
+  while (g_resolve_va_stash_count >= kMaxResolveStashTotal) {
+    u32 oldest_va = 0;
+    size_t oldest_idx = 0;
+    uint64_t oldest_frame = UINT64_MAX;
+    bool found = false;
+    for (auto &[va, v] : g_resolve_va_stash) {
+      for (size_t i = 0; i < v.size(); ++i) {
+        if (!v[i] || v[i]->used_frame < oldest_frame) {
+          oldest_frame = v[i] ? v[i]->used_frame : 0;
+          oldest_va = va;
+          oldest_idx = i;
+          found = true;
+        }
+      }
+    }
+    if (!found)
+      break;
+    auto it = g_resolve_va_stash.find(oldest_va);
+    if (it != g_resolve_va_stash.end() && oldest_idx < it->second.size()) {
+      if (it->second[oldest_idx])
+        Retire(*it->second[oldest_idx]);
+      it->second.erase(it->second.begin() + oldest_idx);
+      --g_resolve_va_stash_count;
+      if (it->second.empty() && oldest_va != texture_va)
+        g_resolve_va_stash.erase(it);
+    }
+  }
+  g_resolve_va_stash[texture_va].push_back(std::move(old));
+  ++g_resolve_va_stash_count;
+}
 // sasrt-nx (2026-11-21, sasrt_resolve_remake_carry; port 257): a resolve destination made again only for another scale
 // or size (a dynamic resolution step) lost its content (a new image, discarded), where the console's memory keeps it. A
 // destination with a part the game resolves only now and then lost that part: SASRT's 3-4 player far shadow cascades
@@ -1910,6 +1982,23 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
   MaskedDesc(fetch, desc);
 
   auto &slot = TextureSlot(texture_va);
+  auto pop_stashed_resolve = [&](u32 va) -> std::unique_ptr<HostTexture> {
+    auto st_it = g_resolve_va_stash.find(va);
+    if (st_it == g_resolve_va_stash.end())
+      return nullptr;
+    auto &vec = st_it->second;
+    for (size_t i = vec.size(); i-- > 0;) {
+      if (vec[i] && ResolveTargetMatches(*vec[i], desc, format, scale)) {
+        std::unique_ptr<HostTexture> hit = std::move(vec[i]);
+        vec.erase(vec.begin() + i);
+        --g_resolve_va_stash_count;
+        if (vec.empty())
+          g_resolve_va_stash.erase(st_it);
+        return hit;
+      }
+    }
+    return nullptr;
+  };
   // blur-nx (2026-11-10, port 76; its key 212: blur_renut_resolve_keep_dest): a single-sampled resolve of part of an
   // existing destination (the same header, size and scale) made from another format keeps it: the console converts into
   // the destination's format and leaves the rest. Blur's 1x1 2_10_10_10 resolve into the corner of its 640x360 half-float
@@ -1948,6 +2037,18 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
   bool carry_words = false, carried_wanted = false, carried_backup_wanted = false;
   uint32_t carried_probe = 0;
   std::unique_ptr<HostTexture> carry_from;  // sasrt-nx (2026-11-21, sasrt_resolve_remake_carry; port 257)
+  if (!slot) {
+    if (auto stashed = pop_stashed_resolve(texture_va))
+      slot = std::move(stashed);
+  }
+  const bool mismatch = slot && !keep_other_format && !ResolveTargetMatches(*slot, desc, format, scale);
+  if (mismatch) {
+    if (auto stashed = pop_stashed_resolve(texture_va)) {
+      std::unique_ptr<HostTexture> old = std::move(slot);
+      slot = std::move(stashed);
+      StashDisplacedResolveTargetLocked(texture_va, std::move(old));
+    }
+  }
   {  // blur-nx (2026-11-17, audit #5): the reason a destination is made (ResolveRemakeReport)
     uint32_t why = 0;
     if (!slot)
@@ -1969,9 +2070,7 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
     if (why)
       g_rt_made[why].fetch_add(1, std::memory_order_relaxed);
   }
-  if (slot && !keep_other_format && (!slot->render_target || std::memcmp(slot->desc, desc, sizeof(desc)) != 0 ||
-               !slot->texture || slot->host_format != format || slot->scale != scale ||
-               slot->alloc_width != scale.Size(slot->width) || slot->alloc_height != scale.Size(slot->height))) {
+  if (slot && !keep_other_format && !ResolveTargetMatches(*slot, desc, format, scale)) {
     if (probe_kept && slot->host_format == format) {
       carry_words = true;
       carried_wanted = slot->words_wanted;
@@ -1987,7 +2086,7 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
         slot->extra_levels == 0)
       carry_from = std::move(slot);
     if (slot) {
-      Retire(*slot);
+      StashDisplacedResolveTargetLocked(texture_va, std::move(slot));
       slot.reset();
     }
   }
@@ -2417,8 +2516,10 @@ void EvictIdleTexturesLocked() {
       long_only = true;
     }
   }
-  if (!long_only)
+  if (!long_only) {
     DropParkedTexturesLocked();  // port 168: memory or slots short: the parked textures go first
+    DropResolveStashLocked();
+  }
   std::vector<u32> idle;
   const bool keep_gpu_written = banjo::renut_gpu::KeepGpuWritten();  // banjo-nx
   for (const auto &[va, t] : g_textures) {
@@ -2495,6 +2596,7 @@ void EvictColdTexturesLocked(uint64_t reserve, bool force = false) {
       return;
     urgent_pressure = force || left < reserve / 2 || (low && banjo::renut_gpu::MemoryCritical());
     DropParkedTexturesLocked();  // port 168: the parked textures first
+    DropResolveStashLocked();
     // renut-ultimate (2026-11-17, port 148): blur_renut_texture_pool's kept images first (Video::DropTexturePoolLocked).
     if (const size_t pooled = Video::DropTexturePoolLocked(urgent_pressure ? 0ull : (16ull << 20))) {
       static uint32_t pool_logged = 0;
@@ -2561,7 +2663,7 @@ void AdvanceTextureFrameLocked() {
     const uint64_t cap_bytes = uint64_t(cap_mb) << 20;
     const uint64_t cur_bytes = plume::GetDeko3DStats().imageBytes;
     if (cur_bytes > cap_bytes) {
-      if (cur_bytes > cap_bytes + (32ull << 20))
+      if (cur_bytes > cap_bytes + (96ull << 20))
         DropParkedTexturesLocked();
       struct StaleTex {
         u32 va;
@@ -2581,7 +2683,6 @@ void AdvanceTextureFrameLocked() {
         }
       }
       if (!stale.empty()) {
-        DropParkedTexturesLocked();
         std::sort(stale.begin(), stale.end(),
                   [](const StaleTex &a, const StaleTex &b) { return a.used_frame < b.used_frame; });
         const uint64_t target_reclaim = (cur_bytes - cap_bytes) + (32ull << 20);
@@ -2593,10 +2694,6 @@ void AdvanceTextureFrameLocked() {
           ++evicted;
           if (reclaimed >= target_reclaim)
             break;
-        }
-        if (reclaimed >= (8ull << 20)) {
-          plume::Deko3DReleaseEmptyImageChunks(false);
-          plume::Deko3DRegionGiveBack();
         }
         static uint32_t cap_logged = 0;
         if (cap_logged++ < 32) {
@@ -2656,7 +2753,6 @@ void QueuePhysicalMemoryFree(u32 physical, u32 size) {
 void DrainPhysicalMemoryFreesLocked() {
   if (!g_has_pending_phys_free.load(std::memory_order_acquire))
     return;
-  Video::WaitPendingVertexFills();
   std::vector<std::pair<u32, u32>> batch;
   {
     std::lock_guard<std::mutex> lock(g_pending_phys_free_mutex);
@@ -2686,6 +2782,23 @@ void ReleaseHostTexturesInMemoryLocked(u32 physical, u32 size) {
     if (auto it = g_textures.find(va); it != g_textures.end())
       CountRtRelease(it->second.get(), g_rt_released_memory);  // blur-nx (2026-11-17, audit #5)
     ReleaseHostTextureLocked(va);
+  }
+  for (auto st_it = g_resolve_va_stash.begin(); st_it != g_resolve_va_stash.end();) {
+    auto &vec = st_it->second;
+    for (size_t i = 0; i < vec.size();) {
+      const auto &t = vec[i];
+      if (!t || inside(t->desc[1] >> 12) || (t->desc[5] >> 12 && inside(t->desc[5] >> 12))) {
+        if (t) {
+          CountRtRelease(t.get(), g_rt_released_memory);
+          Retire(*t);
+        }
+        vec.erase(vec.begin() + i);
+        --g_resolve_va_stash_count;
+      } else {
+        ++i;
+      }
+    }
+    st_it = vec.empty() ? g_resolve_va_stash.erase(st_it) : std::next(st_it);
   }
 }
 
@@ -2846,6 +2959,14 @@ uint32_t RawViewSlotLocked(HostTexture &t) {
 }
 
 void ReleaseHostTextureLocked(u32 texture_va) {
+  if (auto st_it = g_resolve_va_stash.find(texture_va); st_it != g_resolve_va_stash.end()) {
+    for (auto &t : st_it->second) {
+      if (t)
+        Retire(*t);
+    }
+    g_resolve_va_stash_count -= st_it->second.size();
+    g_resolve_va_stash.erase(st_it);
+  }
   auto it = g_textures.find(texture_va);
   if (it == g_textures.end())
     return;

@@ -147,7 +147,7 @@ endif()
 # renut-ultimate (2026-11-14, port 140; blur-nx's #66, exact): the generated tree's store cards by the copies' rule
 # (tools/store_cards.py: only the pages whose cards Renut reads, a card written only when not set yet). ON, as in
 # blur-nx's every build; OFF: every store marks its card as before.
-option(BLUR_CARD_VIEWS_ONLY "The generated tree's store cards only for Renut's views, written only when set (exact)" ON)
+option(BLUR_CARD_VIEWS_ONLY "The generated tree's store cards only for Renut's views, written only when set (exact)" OFF)
 if(BLUR_CARD_VIEWS_ONLY)
     add_compile_definitions(REX_CARD_VIEWS_ONLY)
 endif()
@@ -447,7 +447,7 @@ option(SASRT_HOT_MERGED_STORES "Localized copies: merged unaligned vector stores
 # renut-ultimate (2026-11-11, port 84, the user's call): OFF by default. vivapinata-nx's guard found 8 differences from it
 # (the link register's save elided in one of a copy's forms and not the other: forms in different translation units,
 # only one with the define). ON in a game that has checked its copies with it (a guard run, 0 differences).
-option(SASRT_HOT_LR_ELIDE "The bulk copies (every shard): the link register's dead moves left out (REX_LR_MOVES_ELIDE)" OFF)
+option(SASRT_HOT_LR_ELIDE "The bulk copies (every shard): the link register's dead moves left out (REX_LR_MOVES_ELIDE)" ON)
 option(SASRT_HOT_PREFETCH "Localized copies: a prefetch after a loop's next-pointer load (REX_PREFETCH_GUEST)" ON)
 option(SASRT_HOT_CARD_RUNS "The bulk copies (every shard): store cards marked per run of stores to a page" ON)
 if(NOT SASRT_HOT_MERGED_STORES)
@@ -467,6 +467,9 @@ if(SASRT_HOT_CARD_RUNS)
     endforeach()
     if(REXGLUE_PLATFORM_SWITCH)
         set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS SSASR_CARD_ASM_STORE)
+        if(TARGET renut_recomp)
+            target_compile_definitions(renut_recomp PRIVATE SSASR_CARD_ASM_STORE)
+        endif()
     endif()
 endif()
 # Port 438 (2026-11-30; Theft4-NX's merged unaligned vector loads, its U31 c2a5bf5 and U32 3a08f6a): an lvlx / lvrx /

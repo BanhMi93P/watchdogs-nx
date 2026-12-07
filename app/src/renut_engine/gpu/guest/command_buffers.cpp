@@ -1917,14 +1917,16 @@ struct ResourceMemo {
   struct Geo {
     u32 key[6] = {};
     GeometryObject *obj = nullptr;
+    uint64_t neg_gen = 0;
   };
   struct Ib {
     u32 ib[3] = {};
     GeometryObject *obj = nullptr;
+    uint64_t neg_gen = 0;
   };
   static inline GeometryObject *NoGeoSentinel() { return reinterpret_cast<GeometryObject *>(uintptr_t(1)); }
   struct L2 {
-    static constexpr u32 kTexL2Sets = 1024, kStreamL2Sets = 1024, kIbL2Sets = 512;
+    static constexpr u32 kTexL2Sets = 1024, kStreamL2Sets = 2048, kIbL2Sets = 512;
     Tex tex[kTexL2Sets][2];
     Geo stream[kStreamL2Sets][2];
     Ib ib[kIbL2Sets][2];
@@ -1947,8 +1949,8 @@ struct ResourceMemo {
     return ((va * 0x9E3779B1u) ^ (h[0] * 0x85EBCA6Bu) ^ (h[2] * 0xC2B2AE35u)) >> 22;
   }
   static inline u32 StreamL2Idx(const u32 k[6]) {
-    static_assert(L2::kStreamL2Sets == 1024);
-    return ((k[0] * 0x9E3779B1u) ^ (k[1] * 0x85EBCA6Bu) ^ (k[2] * 0xC2B2AE35u) ^ (k[3] * 0x27D4EB2Fu)) >> 22;
+    static_assert(L2::kStreamL2Sets == 2048);
+    return ((k[0] * 0x9E3779B1u) ^ (k[1] * 0x85EBCA6Bu) ^ (k[2] * 0xC2B2AE35u) ^ (k[3] * 0x27D4EB2Fu)) >> 21;
   }
   static inline u32 IbL2Idx(const u32 k[3]) {
     static_assert(L2::kIbL2Sets == 512);
@@ -2070,6 +2072,7 @@ void PlanResources(ResourcePlan &p, const u8 *device, uint64_t plain_dirty, OpKi
   // flags bit 1: a word of their mask (and a pad word) and their pointers follow the header words; bit 2: then the
   // index buffer's.
   if (draw && GeometryObjectsRecorded()) {
+    const uint64_t neg_gen = StreamCacheFrame() >> 6;
     for (u32 bits = head.vb_mask; bits; bits &= bits - 1) {
       const u32 s = u32(std::countr_zero(bits));
       const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(s);
@@ -2091,6 +2094,8 @@ void PlanResources(ResourcePlan &p, const u8 *device, uint64_t plain_dirty, OpKi
             (ways[0].obj && SameWords<6>(ways[0].key, key))
                 ? &ways[0]
                 : ((ways[1].obj && SameWords<6>(ways[1].key, key)) ? &ways[1] : nullptr);
+        if (hit && hit->obj == ResourceMemo::NoGeoSentinel() && hit->neg_gen != neg_gen)
+          hit = nullptr;
         if (hit) {
           if (hit->obj != ResourceMemo::NoGeoSentinel()) {
             std::memcpy(memo->stream[s].key, key, 24);
@@ -2121,6 +2126,8 @@ void PlanResources(ResourcePlan &p, const u8 *device, uint64_t plain_dirty, OpKi
             (ways[0].obj && SameWords<3>(ways[0].ib, head.ib))
                 ? &ways[0]
                 : ((ways[1].obj && SameWords<3>(ways[1].ib, head.ib)) ? &ways[1] : nullptr);
+        if (hit && hit->obj == ResourceMemo::NoGeoSentinel() && hit->neg_gen != neg_gen)
+          hit = nullptr;
         if (hit) {
           if (hit->obj != ResourceMemo::NoGeoSentinel()) {
             std::memcpy(memo->ib, head.ib, 12);
@@ -2185,6 +2192,7 @@ u32 FinishResources(HostCommandBuffer &buffer, ResourcePlan &p) {
   const bool index_lookup = p.index_lookup;
   // Step 3: the tables (their lines asked for in step 2); the memo takes what they gave.
   const bool geo_full = (stream_lookups || index_lookup) && GeometryObjectsFull();
+  const uint64_t neg_gen = geo_full ? (StreamCacheFrame() >> 6) : 0;
   for (u32 bits = stream_lookups; bits; bits &= bits - 1) {
     const u32 s = u32(std::countr_zero(bits));
     if (GeometryObject *o = FindStreamObjectAt(p.stream_hash[s], p.stream_keys[s])) {
@@ -2205,6 +2213,7 @@ u32 FinishResources(HostCommandBuffer &buffer, ResourcePlan &p) {
       ResourceMemo::Geo &e = l2->stream[set][w];
       std::memcpy(e.key, p.stream_keys[s], 24);
       e.obj = ResourceMemo::NoGeoSentinel();
+      e.neg_gen = neg_gen;
     }
   }
   if (index_lookup) {
@@ -2220,6 +2229,7 @@ u32 FinishResources(HostCommandBuffer &buffer, ResourcePlan &p) {
         e.obj = index_object;
       } else {
         e.obj = ResourceMemo::NoGeoSentinel();
+        e.neg_gen = neg_gen;
       }
     }
   }

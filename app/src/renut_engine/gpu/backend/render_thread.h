@@ -78,6 +78,8 @@ void OnVertexFillsDone(uint64_t ticket);
 // reach another callback. Returns false when it is not running (nothing would
 // ever complete).
 bool WaitForFenceProgress(std::chrono::milliseconds timeout);
+uint64_t FenceProgress();
+bool WaitForFenceProgress(uint64_t seen, std::chrono::milliseconds timeout);
 
 // A guest frame: 'work' (the Swap) is queued; then the game thread waits while
 // more than kMaxFramesAhead frames are queued but not yet done. Returns the

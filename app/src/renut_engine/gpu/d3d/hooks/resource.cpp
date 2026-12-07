@@ -159,7 +159,9 @@ void FreeHeader(u32 va) {
 // Resource data: XMemAlloc's physical path for its attributes (0x822346A8:
 // the alignment from bits 24-27, the protection from bits 28-29), then
 // XPhysicalAlloc (0x826F1FB8), which asks the kernel. 0 on failure.
-constexpr u32 kGameNoLargePagesVa = 0x8315DFE0;  // XPhysicalAlloc drops MEM_LARGE_PAGES while set (katamari-nx: 0x82DA3778->0x8315DFE0)
+#if !defined(WATCHDOGS_RENUT_HOOKS)
+constexpr u32 kGameNoLargePagesVa = 0x8315DFE0;  // XPhysicalAlloc drops MEM_LARGE_PAGES while set
+#endif
 
 u32 AllocPhysical(u32 size, u32 attributes) {
   static constexpr u32 kAlignment[16] = {4,    4,    4,     8,     16,    32,     64,     128,
@@ -168,8 +170,10 @@ u32 AllocPhysical(u32 size, u32 attributes) {
   if (!size)
     return 0;
   u32 protect = kProtect[(attributes >> 28) & 3];
+#if !defined(WATCHDOGS_RENUT_HOOKS)
   if (const auto *no_large_pages = GuestPtr<const be_u32>(kGameNoLargePagesVa); u32(*no_large_pages))
     protect &= ~0x20000000u;
+#endif
   const u32 va = MmAllocatePhysicalMemoryEx(0, size, protect, 0, ~0u, kAlignment[(attributes >> 24) & 0xF]);
   if (!va)
     RGPU_ERROR("D3D: {} bytes of physical memory not available", size);
@@ -199,8 +203,21 @@ u32 FormatBitsPerPixel(u32 format) {
   return FormatTableEntry(format) & 0xFF;
 }
 
-// The word at 0x82E108A0: set while a depth surface owns the HiZ memory.
-constexpr u32 kHiZOwnerVa = 0x8315E830;  // katamari-nx: 0x82E108A0->0x8315E830
+#if defined(WATCHDOGS_RENUT_HOOKS)
+std::atomic<u32> g_wd_hiz_owner{0};
+inline u32 LoadHiZOwner() { return g_wd_hiz_owner.load(std::memory_order_acquire); }
+inline void StoreHiZOwner(u32 v) { g_wd_hiz_owner.store(v, std::memory_order_release); }
+#else
+constexpr u32 kHiZOwnerVa = 0x8315E830;
+inline u32 LoadHiZOwner() {
+  const auto *p = GuestPtr<const be_u32>(kHiZOwnerVa);
+  return p ? u32(*p) : 0;
+}
+inline void StoreHiZOwner(u32 v) {
+  if (auto *p = GuestPtr<be_u32>(kHiZOwnerVa))
+    *p = v;
+}
+#endif
 
 u32 LoadU32(u32 va) {
   const auto *p = GuestPtr<const be_u32>(va);
@@ -390,7 +407,7 @@ void SetSurfaceHeader(u32 width, u32 height, u32 format, u32 multisample, u32 pa
     base = parameters[0];
     hiz_base = i32(u32(parameters[1]));
     color_exp_bias = parameters[2];
-  } else if (depth && !LoadU32(kHiZOwnerVa)) {
+  } else if (depth && !LoadHiZOwner()) {
     hiz_base = 0;
   }
   u32 pitch_tiles, pitch;
@@ -460,8 +477,8 @@ u32 CreateSurface(u32 width, u32 height, u32 format, u32 multisample, u32 parame
     }
     s[0] = u32(s[0]) | 0x80000000u;  // owns its EDRAM
     s[7] = Insert(s[7], u32(base), 0, 12);
-    if (depth && !LoadU32(kHiZOwnerVa)) {
-      StoreU32(kHiZOwnerVa, 1);
+    if (depth && !LoadHiZOwner()) {
+      StoreHiZOwner(1);
       s[8] = u32(s[8]) & 0x1FFFF;
     }
   }
@@ -967,7 +984,7 @@ void DestroyGuestResource(u32 resource) {
       if (common & 0x80000000u)
         FreeEdram(u32(r[7]) & 0xFFF, u32(r[11]) / 0x1400);
       if (u32(r[8]) & 1)
-        StoreU32(kHiZOwnerVa, 0);
+        StoreHiZOwner(0);
     }
     break;
   case 6:  // vertex shader: its physical part
@@ -1029,7 +1046,7 @@ void D3DResource_Destroy_hook(u32 resource) {
       if (common & 0x80000000u)
         FreeEdram(u32(s[7]) & 0xFFF, u32(s[11]) / 0x1400);
       if (u32(s[8]) & 1)
-        StoreU32(kHiZOwnerVa, 0);
+        StoreHiZOwner(0);
       render_thread::Queue([resource] { ReleaseHostSurfaceLocked(resource); });
       render_thread::QueueUnlocked([surface] { DestroyRecord(surface); });
     }

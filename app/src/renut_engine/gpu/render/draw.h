@@ -530,6 +530,7 @@ std::string ConvertReuseReport();  // banjo-nx (2026-10-26, banjo_renut_convert_
 
 // Once per guest Swap: ages the converted vertex stream cache and drops the
 // streams no draw has read for a while.
+uint64_t StreamCacheFrame();
 void AdvanceStreamCacheFrameLocked();
 
 // For the memory report: the converted vertex stream and index caches (the

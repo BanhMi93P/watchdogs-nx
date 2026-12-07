@@ -67,8 +67,8 @@ dmc_deko3d_uam_uniform_phi = false
 dmc_deko3d_uam_rescue_40 = false
 banjo_gpu_bool_spec = false
 asura_switch_ui_thread_off_core0 = true
-blur_renut_ring_cleaner_priority = 47
-switch_thread_priorities = "Main XThread=0x2F,@83939668=0x2D,@839396C8=0x2D,Dare::AudioRend=0x30,Dare::XAudio2Vo=0x32,@838CA2A8=0x30"
+blur_renut_ring_cleaner_priority = 51
+switch_thread_priorities = "Main XThread=0x2F,@83939668=0x2F,@839396C8=0x2F,Dare::AudioRend=0x30,Dare::XAudio2Vo=0x32,@838CA2A8=0x30"
 switch_thread_cores = "Main XThread=0x1,Dare::CommandEx=0x4,@83939668=0x8,@839396C8=0x8,@838CA2A8=0xF@2"
 audio_xma_in_worker = 3
 audio_maxqframes = 16
@@ -76,7 +76,7 @@ audio_switch_frames_in_queue = 16
 audio_switch_pump_pairs = true
 banjo_xma_frame_cache_mb = 96
 masseffect_io_ranges_mb = 160
-masseffect_io_ranges_min_kb = 4
+masseffect_io_ranges_min_kb = 64
 audio_xma_kick_wake_idle_only = true
 audio_xma_kick_without_lock = true
 kernel_handle_lookup_striped = true
@@ -109,13 +109,15 @@ sasrt_memory_cpu_critical_mb = 56
 banjo_deko3d_heap_short_mb = 48
 banjo_renut_stream_cache_mb = 192
 renut_deko3d_image_pool_mb = 64
-banjo_deko3d_image_chunk_mb = 8
+banjo_deko3d_image_chunk_mb = 16
 blur_renut_image_spare_chunk = true
 sasrt_target_block_cache_mb = 64
 banjo_renut_keep_gpu_written = true
 watchdogs_evict_gpu_cold_frames = 0
-watchdogs_texture_cache_cap_mb = 608
+watchdogs_texture_cache_cap_mb = 768
 banjo_renut_texture_park = true
+banjo_renut_whole_max_copy_mb = 4
+banjo_deko3d_compile_recheck = true
 sasrt_gpu_tiled_cache = false
 watchdogs_renut_depth_backup_copy = true
 gears_fused_fp10_resolve = true

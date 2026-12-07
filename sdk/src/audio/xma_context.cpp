@@ -896,7 +896,8 @@ static std::string XmaFrameCacheReport() {
 // blur-nx (2026-11-13, cache v2): this frame as the context's previous one (the next frame's key; the catch-up's
 // packet): its bytes and FFmpeg's zero padding past them, as the decoder was given them (ProcessFrame's xma_frame_).
 void XmaContext::CacheKeepPrev(const uint8_t* data, uint32_t size, uint64_t hash) {
-  static_assert(sizeof(cache_prev_packet_) >= sizeof(xma_frame_) + AV_INPUT_BUFFER_PADDING_SIZE);
+  static_assert(kXmaPacketPadding == AV_INPUT_BUFFER_PADDING_SIZE);
+  static_assert(sizeof(cache_prev_packet_) >= kXmaPacketMaxBytes + AV_INPUT_BUFFER_PADDING_SIZE);
   std::memcpy(cache_prev_packet_.data(), data, size);
   std::memset(cache_prev_packet_.data() + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
   cache_prev_size_ = size;
@@ -923,6 +924,7 @@ bool XmaContext::DecodeFrame(int prepared, int sample_rate, bool stereo) {
     }
     if (!DecodePacket(av_context_, av_packet_, av_frame_)) return false;
     ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), stereo, raw_frame_.data());
+    av_frame_unref(av_frame_);
     return true;
   };
   if (!on) return decode();
@@ -941,6 +943,7 @@ bool XmaContext::DecodeFrame(int prepared, int sample_rate, bool stereo) {
     }
     if (chain_context_ && chain_frame_ && DecodePacket(chain_context_, av_packet_, chain_frame_)) {
       ConvertFrame(reinterpret_cast<const uint8_t**>(&chain_frame_->data), stereo, chain_raw_.data());
+      av_frame_unref(chain_frame_);
       chain_ok = true;
     }
   }
@@ -1007,6 +1010,7 @@ bool XmaContext::DecodeFrame(int prepared, int sample_rate, bool stereo) {
     av_packet_->data = cache_prev_packet_.data();
     av_packet_->size = int(cache_prev_size_);
     const bool ok = OpenCodec() && DecodePacket(av_context_, av_packet_, av_frame_);
+    av_frame_unref(av_frame_);
     av_packet_->data = data;
     av_packet_->size = size;
     cache_behind_ = false;
@@ -1829,7 +1833,17 @@ void XmaContext::PreparePacket(uint32_t frame_size, uint32_t frame_padding) {
 }
 
 bool XmaContext::DecodePacket(AVCodecContext* av_context, const AVPacket* av_packet,
-                              AVFrame* av_frame) {
+                              AVFrame*& av_frame) {
+  if (av_frame->buf[0] || av_frame->nb_side_data || av_frame->side_data || av_frame->extended_buf ||
+      av_frame->nb_extended_buf || av_frame->private_ref || av_frame->extended_data != av_frame->data) [[unlikely]] {
+    static std::atomic<uint32_t> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+      REXAPU_ERROR("XmaContext {}: FFmpeg frame corrupted between decodes; allocating fresh AVFrame", id());
+    }
+    AVFrame* fresh = av_frame_alloc();
+    if (!fresh) return false;
+    av_frame = fresh;
+  }
   auto ret = avcodec_send_packet(av_context, av_packet);
   if (ret < 0) {
     char errbuf[AV_ERROR_MAX_STRING_SIZE];

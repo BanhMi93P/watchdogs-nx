@@ -3,8 +3,28 @@
 // Included inside app/src/cpu/banjo_hot_prelude.h right after cpu/hot/banjo_hand_natives.h.
 // Each shard only compiles the specializations whose n_<ID>::Native exists in that shard's .inc.
 
+#include <cmath>
+#include <cstring>
+
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 8
+REX_EXTERN(__imp__KeSetEvent);
+REX_EXTERN(__imp__KeWaitForMultipleObjects);
+REX_EXTERN(__imp__XAudioSubmitRenderDriverFrame);
+#endif
+
 namespace banjo::hot {
 namespace w38_detail {
+
+[[gnu::always_inline]] inline uint16_t LoadBe16(uint8_t* base, uint32_t va) {
+  uint16_t v = 0;
+  std::memcpy(&v, Raw(base, va), 2);
+  return __builtin_bswap16(v);
+}
+
+[[gnu::always_inline]] inline void StoreBe16(uint8_t* base, uint32_t va, uint16_t v) {
+  v = __builtin_bswap16(v);
+  std::memcpy(Raw(base, va), &v, 2);
+}
 
 [[gnu::always_inline]] inline uint32_t LoadBe32Atomic(const uint8_t* base, uint32_t va) {
   return __builtin_bswap32(
@@ -97,6 +117,58 @@ template <>
   ::banjo::hand::wd_detail::Store32(base, out, 0u);
   ::banjo::hand::wd_detail::Store32(base, out + 4u, raw_le);
   Card(base, out, 8u);
+  return true;
+}
+
+namespace n_824202D8 {
+BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
+}  // namespace n_824202D8
+
+// sub_824202D8: Sphere-vs-Frustum test (6 base planes + extra planes at f+96, count at f+284).
+template <>
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_824202D8::Native>(PPCContext& ctx, uint8_t* base) {
+  const uint32_t f_va = ctx.r3.u32;
+  const uint32_t s_va = ctx.r4.u32;
+  if (!::banjo::hand::detail::Straight(f_va, 288u) || !::banjo::hand::detail::Straight(s_va, 16u)) [[unlikely]] {
+    return false;
+  }
+  const uint32_t extra = ::banjo::hand::wd_detail::Load32(base, f_va + 284u);
+  if (extra > 64u || (extra != 0u && !::banjo::hand::detail::Straight(f_va + 96u, extra * 16u))) [[unlikely]] {
+    return false;
+  }
+  ctx.fpscr.disableFlushMode();
+  const uint8_t* sp = Raw(base, s_va);
+  const float sx = ::banjo::hand::wd_detail::LoadF32(sp);
+  const float sy = ::banjo::hand::wd_detail::LoadF32(sp + 4);
+  const float sz = ::banjo::hand::wd_detail::LoadF32(sp + 8);
+  const float sr = ::banjo::hand::wd_detail::LoadF32(sp + 12);
+  const uint8_t* fp = Raw(base, f_va);
+  for (uint32_t i = 0; i < 6u; ++i) {
+    const uint8_t* pp = fp + size_t(i) * 16u;
+    const float px = ::banjo::hand::wd_detail::LoadF32(pp);
+    const float py = ::banjo::hand::wd_detail::LoadF32(pp + 4);
+    const float pz = ::banjo::hand::wd_detail::LoadF32(pp + 8);
+    const float pw = ::banjo::hand::wd_detail::LoadF32(pp + 12);
+    const float d = std::fmaf(px, sx, std::fmaf(py, sy, pz * sz)) + pw - sr;
+    if (d >= 0.0f) {
+      ctx.r3.u64 = 0u;
+      return true;
+    }
+  }
+  const uint8_t* ep = fp + 96u;
+  for (uint32_t i = 0; i < extra; ++i) {
+    const uint8_t* pp = ep + size_t(i) * 16u;
+    const float px = ::banjo::hand::wd_detail::LoadF32(pp);
+    const float py = ::banjo::hand::wd_detail::LoadF32(pp + 4);
+    const float pz = ::banjo::hand::wd_detail::LoadF32(pp + 8);
+    const float pw = ::banjo::hand::wd_detail::LoadF32(pp + 12);
+    const float d = std::fmaf(pz, sz, std::fmaf(px, sx, py * sy)) + pw - sr;
+    if (d >= 0.0f) {
+      ctx.r3.u64 = 0u;
+      return true;
+    }
+  }
+  ctx.r3.u64 = 1u;
   return true;
 }
 #endif  // BANJO_HOT_SHARD_ID == 1
@@ -260,6 +332,80 @@ template <>
 }
 #endif  // BANJO_HOT_SHARD_ID == 3
 
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 4
+namespace n_82413B98 {
+BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
+}  // namespace n_82413B98
+
+// sub_82413B98 (Rank #23): Disrupt job queue selector (inlines sub_82412CC8 comparison).
+template <>
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_82413B98::Native>(PPCContext& ctx, uint8_t* base) {
+  const uint32_t mgr = ctx.r3.u32;
+  const uint32_t pref = ctx.r4.u32;
+  const uint32_t widx = ctx.r5.u32;
+  if (!::banjo::hand::detail::Straight(mgr, 24u)) [[unlikely]] {
+    return false;
+  }
+  const uint32_t count = ::banjo::hand::wd_detail::Load32(base, mgr + 20u);
+  if (count == 0u) {
+    ctx.r3.u64 = 0u;
+    return true;
+  }
+  if (count > 256u || !::banjo::hand::detail::Straight(mgr + 24u, count * 4u)) [[unlikely]] {
+    return false;
+  }
+  uint32_t best = 0u;
+  uint8_t best_prio = 0u;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t q = ::banjo::hand::wd_detail::Load32(base, mgr + 24u + i * 4u);
+    if (!::banjo::hand::detail::Straight(q, 2112u)) [[unlikely]] {
+      return false;
+    }
+    const uint32_t ptbl = ::banjo::hand::wd_detail::Load32(base, q + 2096u);
+    if (!::banjo::hand::detail::Straight(ptbl + widx, 1u)) [[unlikely]] {
+      return false;
+    }
+    const uint8_t q_prio = *Raw(base, ptbl + widx);
+    if (q_prio == 0u) continue;
+    const uint16_t q_active = w38_detail::LoadBe16(base, q + 2108u);
+    const uint8_t q_hard = *Raw(base, q + 2111u);
+    if (q != pref && q_active >= q_hard) continue;
+    if (::banjo::hand::wd_detail::Load32(base, q + 2104u) == 0u) continue;
+    if (best == 0u) {
+      best = q;
+      best_prio = q_prio;
+      continue;
+    }
+    if (q_prio != best_prio) {
+      if (q_prio < best_prio) {
+        best = q;
+        best_prio = q_prio;
+      }
+      continue;
+    }
+    const bool q_under = q_active < *Raw(base, q + 2110u);
+    const uint16_t b_active = w38_detail::LoadBe16(base, best + 2108u);
+    const bool b_under = b_active < *Raw(base, best + 2110u);
+    if (q_under != b_under) {
+      if (q_under) {
+        best = q;
+        best_prio = q_prio;
+      }
+    } else if (q_active != b_active) {
+      if (q_active < b_active) {
+        best = q;
+        best_prio = q_prio;
+      }
+    } else if (q == pref || best != pref) {
+      best = q;
+      best_prio = q_prio;
+    }
+  }
+  ctx.r3.u64 = best;
+  return true;
+}
+#endif  // BANJO_HOT_SHARD_ID == 4
+
 #if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 6
 namespace n_832F2B70 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
@@ -359,7 +505,267 @@ template <>
   ctx.r3.u64 = out_va;
   return true;
 }
+
+namespace n_8393D190 {
+BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
+}  // namespace n_8393D190
+
+// sub_8393D190 (Rank #34): XAudio2 256x6 float transpose + ring submit + spin count.
+template <>
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_8393D190::Native>(PPCContext& ctx, uint8_t* base) {
+  if (w38_detail::GuardRejectsAtomic()) [[unlikely]] {
+    return false;
+  }
+  const uint32_t obj = ctx.r3.u32;
+  const uint32_t r1_orig = ctx.r1.u32;
+  const uint32_t frame = r1_orig - 1920u;
+  if ((obj & 7u) != 0u || !::banjo::hand::detail::Straight(obj, 112u) ||
+      !::banjo::hand::detail::Straight(frame, 1920u)) [[unlikely]] {
+    return false;
+  }
+  const uint64_t saved_lr = ctx.lr;
+  const PPCRegister saved_r29 = ctx.r29;
+  const PPCRegister saved_r30 = ctx.r30;
+  const PPCRegister saved_r31 = ctx.r31;
+
+  ::banjo::hand::wd_detail::Store64(base, r1_orig - 32u, saved_r29.u64);
+  ::banjo::hand::wd_detail::Store64(base, r1_orig - 24u, saved_r30.u64);
+  ::banjo::hand::wd_detail::Store64(base, r1_orig - 16u, saved_r31.u64);
+  ::banjo::hand::wd_detail::Store32(base, r1_orig - 8u, uint32_t(saved_lr));
+  ::banjo::hand::wd_detail::Store32(base, frame, r1_orig);
+  Card(base, frame, 4u);
+  Card(base, r1_orig - 32u, 28u);
+
+  ctx.r1.u32 = frame;
+  ctx.r29.u64 = obj + 88u;
+  ctx.r31.u64 = obj;
+  if (int64_t(::banjo::hand::wd_detail::Load64(base, obj + 88u)) > 0) {
+    ctx.r3.u64 = ::banjo::hand::wd_detail::Load32(base, obj + 76u);
+    ctx.r4.s64 = 1;
+    ctx.r5.s64 = 0;
+    ctx.lr = 0x8393D1C0u;
+    __imp__KeSetEvent(ctx, base);
+  }
+  const uint32_t ev0 = ::banjo::hand::wd_detail::Load32(base, obj + 84u);
+  const uint32_t ev1 = ::banjo::hand::wd_detail::Load32(base, obj + 80u);
+  ::banjo::hand::wd_detail::Store32(base, frame + 80u, ev0);
+  ::banjo::hand::wd_detail::Store32(base, frame + 84u, ev1);
+  ::banjo::hand::wd_detail::Store32(base, frame + 96u, ev0);
+  ::banjo::hand::wd_detail::Store32(base, frame + 100u, ev1);
+  Card(base, frame + 80u, 24u);
+
+  ctx.r30.u64 = frame + 96u;
+  ctx.r3.s64 = 2;
+  ctx.r4.u64 = frame + 96u;
+  ctx.r5.s64 = 1;
+  ctx.r6.s64 = 3;
+  ctx.r7.s64 = 1;
+  ctx.r8.s64 = 0;
+  ctx.r9.s64 = 0;
+  ctx.r10.u64 = frame + 352u;
+  ctx.lr = 0x8393D20Cu;
+  __imp__KeWaitForMultipleObjects(ctx, base);
+
+  if (ctx.r3.u32 == 1u) {
+    const uint32_t dst_base = static_cast<uint32_t>(-2079457280) + 25280u;
+    const uint32_t src_base = ::banjo::hand::wd_detail::Load32(base, obj + 60u);
+    if (::banjo::hand::detail::Straight(src_base, 6144u) &&
+        ::banjo::hand::detail::Straight(dst_base, 6144u)) [[likely]] {
+      const uint8_t* src_p = Raw(base, src_base);
+      uint8_t* dst_p = Raw(base, dst_base);
+      for (uint32_t i = 0; i < 256u; ++i) {
+        const uint8_t* row = src_p + size_t(i) * 24u;
+        for (uint32_t c = 0; c < 6u; ++c) {
+          uint32_t raw_be = 0;
+          std::memcpy(&raw_be, row + size_t(c) * 4u, 4);
+          raw_be = ::banjo::hand::wd_detail::CopyFloat32BitsAny(raw_be);
+          std::memcpy(dst_p + size_t(c) * 1024u + size_t(i) * 4u, &raw_be, 4);
+        }
+      }
+      Card(base, dst_base, 6144u);
+    } else {
+      for (uint32_t i = 0; i < 256u; ++i) {
+        for (uint32_t c = 0; c < 6u; ++c) {
+          uint32_t raw_be = 0;
+          std::memcpy(&raw_be, Raw(base, src_base + i * 24u + c * 4u), 4);
+          raw_be = ::banjo::hand::wd_detail::CopyFloat32BitsAny(raw_be);
+          const uint32_t dst_ea = dst_base + c * 1024u + i * 4u;
+          std::memcpy(Raw(base, dst_ea), &raw_be, 4);
+          Card(base, dst_ea, 4u);
+        }
+      }
+    }
+
+    const uint32_t cnt_va = static_cast<uint32_t>(-2080440320) + 8128u;
+    if ((cnt_va & 3u) == 0u && ::banjo::hand::detail::Straight(cnt_va, 4u) &&
+        ::banjo::hand::wd_detail::Load32(base, cnt_va) != 6144u) {
+      uint32_t old = 0u;
+      for (;;) {
+        old = w38_detail::LoadBe32Atomic(base, cnt_va);
+        if (w38_detail::CasBe32(base, cnt_va, old, old + 6144u)) {
+          break;
+        }
+      }
+      if (old == 0u) {
+        const uint32_t val =
+            ::banjo::hand::wd_detail::Load32(base, static_cast<uint32_t>(-2078867456) + 11268u);
+        ::banjo::hand::wd_detail::Store32(base, obj + 100u, val);
+        Card(base, obj + 100u, 4u);
+      } else {
+        const uint32_t prev = ::banjo::hand::wd_detail::Load32(base, obj + 100u);
+        const uint32_t run = (old - prev == 6144u) ? (::banjo::hand::wd_detail::Load32(base, obj + 104u) + 1u) : 1u;
+        ::banjo::hand::wd_detail::Store32(base, obj + 104u, run);
+        ::banjo::hand::wd_detail::Store32(base, obj + 100u, old);
+        Card(base, obj + 100u, 8u);
+        if (run <= 14u && ::banjo::hand::detail::Straight(old, 6144u) &&
+            ::banjo::hand::detail::Straight(dst_base, 6144u)) {
+          std::memcpy(Raw(base, old), Raw(base, dst_base), 6144u);
+          Card(base, old, 6144u);
+          std::atomic_thread_fence(std::memory_order_release);
+        }
+      }
+    }
+
+    ctx.r30.u64 = dst_base;
+    ctx.r3.u64 = ::banjo::hand::wd_detail::Load32(base, obj + 68u);
+    ctx.r4.u64 = dst_base;
+    ctx.lr = 0x8393D274u;
+    __imp__XAudioSubmitRenderDriverFrame(ctx, base);
+
+    for (;;) {
+      const uint64_t cur = w38_detail::LoadBe64Atomic(base, obj + 88u);
+      if (w38_detail::CasBe64(base, obj + 88u, cur, cur + 1ull)) {
+        break;
+      }
+    }
+  }
+
+  ctx.r1.u32 = r1_orig;
+  ctx.r29 = saved_r29;
+  ctx.r30 = saved_r30;
+  ctx.r31 = saved_r31;
+  ctx.lr = saved_lr;
+  return true;
+}
 #endif  // BANJO_HOT_SHARD_ID == 8
+
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 10
+namespace n_838F9DC8 {
+BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
+}  // namespace n_838F9DC8
+
+// sub_838F9DC8 (Rank #17): XDK LZX make_decode_table on host arrays with bulk Card() marks.
+template <>
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_838F9DC8::Native>(PPCContext& ctx, uint8_t* base) {
+  const uint32_t nsyms = ctx.r4.u32;
+  const uint32_t len_va = ctx.r5.u32;
+  const uint32_t nbits = ctx.r6.u32 & 0xFFu;
+  const uint32_t table_va = ctx.r7.u32;
+  const uint32_t lr_va = ctx.r8.u32;
+  if (nbits < 1u || nbits > 16u || nsyms < 1u || nsyms > 4096u) [[unlikely]] {
+    return false;
+  }
+  const uint32_t table_size = 1u << nbits;
+  if (!::banjo::hand::detail::Straight(len_va, nsyms) ||
+      !::banjo::hand::detail::Straight(table_va, table_size * 2u) ||
+      !::banjo::hand::detail::Straight(lr_va, nsyms * 8u)) [[unlikely]] {
+    return false;
+  }
+  const uint8_t* len_p = Raw(base, len_va);
+  uint8_t* table_p = Raw(base, table_va);
+
+  uint32_t count[17] = {};
+  for (uint32_t i = 0; i < nsyms; ++i) {
+    const uint8_t len = len_p[i];
+    if (len > 16u) [[unlikely]] {
+      return false;
+    }
+    ++count[len];
+  }
+  uint32_t start[18];
+  start[1] = 0u;
+  for (uint32_t i = 1u; i <= 16u; ++i) {
+    start[i + 1u] = start[i] + (count[i] << (16u - i));
+  }
+  if (start[17] != 65536u) {
+    if (start[17] == 0u) {
+      std::memset(table_p, 0, size_t(table_size) * 2u);
+      Card(base, table_va, table_size * 2u);
+      ctx.r3.u64 = 1u;
+      return true;
+    }
+    ctx.r3.u64 = 0u;
+    return true;
+  }
+
+  const uint32_t ju = 16u - nbits;
+  uint32_t weight[17];
+  for (uint32_t i = 1u; i <= nbits; ++i) {
+    start[i] >>= ju;
+    weight[i] = 1u << (nbits - i);
+  }
+  for (uint32_t i = nbits + 1u; i <= 16u; ++i) {
+    weight[i] = 1u << (16u - i);
+  }
+  const uint32_t zero_from = start[nbits + 1u] >> ju;
+  if (zero_from != 65536u && zero_from < table_size) {
+    std::memset(table_p + size_t(zero_from) * 2u, 0, size_t(table_size - zero_from) * 2u);
+  }
+
+  uint32_t next_sym = nsyms;
+  bool touched_lr = false;
+  for (uint32_t sym = 0u; sym < nsyms; ++sym) {
+    const uint8_t len = len_p[sym];
+    if (len == 0u) continue;
+    const uint32_t cur = start[len];
+    const uint32_t next = cur + weight[len];
+    start[len] = next;
+    if (len <= nbits) {
+      if (next > table_size) {
+        Card(base, table_va, table_size * 2u);
+        ctx.r3.u64 = 0u;
+        return true;
+      }
+      const uint16_t be_sym = __builtin_bswap16(static_cast<uint16_t>(sym));
+      for (uint32_t p = cur; p < next; ++p) {
+        std::memcpy(table_p + size_t(p) * 2u, &be_sym, 2);
+      }
+    } else {
+      uint32_t extra = len - nbits;
+      uint32_t pos_va = table_va + ((cur >> ju) << 1);
+      uint32_t bits = cur << nbits;
+      do {
+        uint16_t v = w38_detail::LoadBe16(base, pos_va);
+        if (v == 0u) {
+          if (next_sym >= 2u * nsyms || !::banjo::hand::detail::Straight(lr_va + next_sym * 4u, 4u)) [[unlikely]] {
+            Card(base, table_va, table_size * 2u);
+            if (touched_lr && next_sym > nsyms) {
+              Card(base, lr_va + nsyms * 4u, (next_sym - nsyms) * 4u);
+            }
+            return false;
+          }
+          ::banjo::hand::wd_detail::Store32(base, lr_va + next_sym * 4u, 0u);
+          v = static_cast<uint16_t>(static_cast<int16_t>(-static_cast<int32_t>(next_sym)));
+          w38_detail::StoreBe16(base, pos_va, v);
+          ++next_sym;
+          touched_lr = true;
+        }
+        const uint32_t node_va = lr_va - (static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(v))) << 2);
+        pos_va = (static_cast<int16_t>(bits) < 0) ? (node_va + 2u) : node_va;
+        bits <<= 1;
+      } while (--extra != 0u);
+      w38_detail::StoreBe16(base, pos_va, static_cast<uint16_t>(sym));
+      touched_lr = true;
+    }
+  }
+  Card(base, table_va, table_size * 2u);
+  if (touched_lr && next_sym > nsyms) {
+    Card(base, lr_va + nsyms * 4u, (next_sym - nsyms) * 4u);
+  }
+  ctx.r3.u64 = 1u;
+  return true;
+}
+#endif  // BANJO_HOT_SHARD_ID == 10
 
 #if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 11
 namespace n_8241AA60 {

@@ -1433,10 +1433,11 @@ u32 BlockOnFence_hook(u32 device_va, u32 fence, u32 type, u32 /*no_kick*/) {
   const bool hb_census = ::renut::gpu::host_batch::CensusOn();  // blur-nx (2026-11-18, the census's #8)
   const uint64_t hb_t0 = hb_census ? ::renut::gpu::host_batch::Ticks() : 0;
   for (;;) {
+    const uint64_t progress = render_thread::FenceProgress();
     RunReadyCallbacks();
     if (!FencePending(bytes, fence))
       break;
-    if (!render_thread::WaitForFenceProgress(std::chrono::milliseconds(2)))
+    if (!render_thread::WaitForFenceProgress(progress, std::chrono::milliseconds(2)))
       break;  // no render thread: nothing would complete it
   }
   if (hb_census) {
@@ -1464,19 +1465,26 @@ u32 IsFencePending_hook(u32 fence) {
   auto *bytes = GuestPtr<u8>(device_va);
   if (!bytes)
     return 0;
-  if (fence == *reinterpret_cast<const be_u32 *>(bytes + d3d::kDeviceOffsetFenceTag))
-    KickOff_hook(device_va);
   thread_local u32 s_poll_fence = 0;
   thread_local u32 s_poll_streak = 0;
+  thread_local u32 s_unflushed_tag_polls = 0;
+  if (fence == *reinterpret_cast<const be_u32 *>(bytes + d3d::kDeviceOffsetFenceTag)) {
+    if (fence == s_poll_fence || ++s_unflushed_tag_polls >= 4u) {
+      s_unflushed_tag_polls = 0;
+      KickOff_hook(device_va);
+    }
+  }
+  const uint64_t progress = render_thread::FenceProgress();
   if (!FencePending(bytes, fence)) {
     s_poll_fence = fence;
     s_poll_streak = 0;
+    s_unflushed_tag_polls = 0;
     return 0;
   }
   if (fence == s_poll_fence) {
     if (++s_poll_streak >= 16u) {
       s_poll_streak = 0;
-      render_thread::WaitForFenceProgress(std::chrono::milliseconds(1));
+      render_thread::WaitForFenceProgress(progress, std::chrono::milliseconds(1));
       RunReadyCallbacks();
       if (!FencePending(bytes, fence))
         return 0;

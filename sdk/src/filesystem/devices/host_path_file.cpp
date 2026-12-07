@@ -207,7 +207,7 @@ std::atomic<uint64_t> g_bytes_ram{0};
 std::atomic<int64_t> g_live_windows{0};
 
 // Above this it does not pay off: the request is already large and the window would only add an extra copy.
-constexpr size_t kSubmissionMaxFraction = 4;  // request <= window/4
+constexpr size_t kSubmissionMaxFraction = 2;  // request <= window/2
 
 /* The read cache (see masseffect_io_cache_mb). */
 constexpr size_t kBlockCache = 256 * 1024;
@@ -520,6 +520,18 @@ std::shared_ptr<const std::vector<uint8_t>> SearchRange(uint32_t id, uint64_t di
  * The copy is done outside the lock: it is up to 12 MB of memcpy plus a heap allocation, and
  * neither has any reason to block another thread that only wants to look at the table.
  */
+constexpr uint32_t kRangeSeenSlots = 16384;
+uint64_t g_ranges_seen[kRangeSeenSlots] = {};
+inline uint64_t RangeSeenSig(uint32_t id, uint64_t displacement, uint32_t request) {
+  uint64_t h = (uint64_t(id) << 32) ^ displacement ^ (uint64_t(request) * 0x9E3779B97F4A7C15ull);
+  h ^= h >> 30;
+  h *= 0xBF58476D1CE4E5B9ull;
+  h ^= h >> 27;
+  h *= 0x94D049BB133111EBull;
+  h ^= h >> 31;
+  return h ? h : 1ull;
+}
+
 void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8_t* data,
                   size_t bytes) {
   if (!bytes) {
@@ -552,6 +564,12 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
       g_sequential_ranges.fetch_add(1, std::memory_order_relaxed);
       g_sequential_ranges_mb.fetch_add(bytes, std::memory_order_relaxed);
       return;
+    }
+    const uint64_t sig = RangeSeenSig(id, displacement, request);
+    uint64_t& seen_slot = g_ranges_seen[sig & (kRangeSeenSlots - 1u)];
+    if (seen_slot != sig) {
+      seen_slot = sig;
+      return;  // 2-touch admission: skip caching 1-shot streaming reads
     }
   }
 
@@ -777,6 +795,8 @@ bool HostPathFile::FillWindow(size_t byte_offset, size_t request, std::span<uint
     // Real error. The window is turned off and the normal path answers.
     window_bytes_ = 0;
     active_window_ = false;
+    last_direct_end_ = 0;
+    direct_seq_streak_ = 0;
     window_.clear();
     window_.shrink_to_fit();
     return false;
@@ -797,6 +817,8 @@ bool HostPathFile::FillWindow(size_t byte_offset, size_t request, std::span<uint
      */
     if (++short_window_ >= 4) {
       active_window_ = false;
+      last_direct_end_ = 0;
+      direct_seq_streak_ = 0;
       window_bytes_ = 0;
       window_.clear();
       window_.shrink_to_fit();
@@ -958,6 +980,24 @@ X_STATUS HostPathFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
   g_direct.fetch_add(1, std::memory_order_relaxed);
   const X_STATUS state = DirectRead(buffer, byte_offset, out_bytes_read);
 
+  if (state == X_STATUS_SUCCESS && *out_bytes_read && !active_window_ && window_size_ > 0 &&
+      short_window_ < 4) {
+    if (request <= window_size_ / kSubmissionMaxFraction &&
+        (byte_offset == last_direct_end_ ||
+         (byte_offset > last_direct_end_ && byte_offset - last_direct_end_ <= window_size_ / 2))) {
+      ++direct_seq_streak_;
+    } else {
+      direct_seq_streak_ = 0;
+    }
+    last_direct_end_ = byte_offset + *out_bytes_read;
+    if (direct_seq_streak_ >= 4u) {
+      active_window_ = true;
+      filled_window_ = 0;
+      window_hits_ = 0;
+      direct_seq_streak_ = 0;
+    }
+  }
+
   /*
    * And here what just arrived is stored. None of this happens with a shared lock held: the read
    * above has already finished. That exact mistake (g_cache_mutex held inside the pread) is what
@@ -984,6 +1024,8 @@ X_STATUS HostPathFile::WriteSync(std::span<const uint8_t> buffer, size_t byte_of
   // Safety belt: a file being written cannot have a window. It should never get here with one (it is
   // only enabled on read-only devices and without write access), but if it did, the window is dropped.
   active_window_ = false;
+  last_direct_end_ = 0;
+  direct_seq_streak_ = 0;
   window_bytes_ = 0;
 
   if (file_handle_->Write(byte_offset, buffer.data(), buffer.size(), out_bytes_written)) {
@@ -1002,6 +1044,8 @@ X_STATUS HostPathFile::SetLength(size_t length) {
   }
 
   active_window_ = false;
+  last_direct_end_ = 0;
+  direct_seq_streak_ = 0;
   window_bytes_ = 0;
 
   if (file_handle_->SetLength(length)) {

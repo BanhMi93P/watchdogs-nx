@@ -39,6 +39,10 @@ REXCVAR_DEFINE_BOOL(asura_deko3d_vtx_slot_bound, false, "Banjo/Enhancements",
                     "attribute instead of pointing at buffer 16, which deko3d never sets up. false: as before. Read at "
                     "start")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_deko3d_compile_recheck, true, "Banjo/Renut",
+                    "deko3d (renut compile_recheck): recheck DKSH cache before running a queued compile so duplicate "
+                    "concurrent misses compile only once")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // ssasr-nx (2026-12-01, the present work): the swapchain's images without hardware compression (plume::Deko3DOptions::
 // swapchainCompression): no decompression at each present; the same pixels.
 REXCVAR_DEFINE_BOOL(ssasr_present_uncompressed, true, "SSASR/GPU",
@@ -1053,6 +1057,7 @@ void InstallShaderCache() {
   options.backgroundCompileShare = Deko3DBackgroundCompileShare();  // 2026-10-23
   options.compileWaitBoost = Deko3DCompileWaitBoostOn();  // 2026-10-23
   options.fastFirstCompile = Deko3DFastFirstCompileOn();  // port 56 (mk9-nx)
+  options.compileRecheck = REXCVAR_GET(banjo_deko3d_compile_recheck);
   options.asyncCacheReads = Deko3DAsyncCacheReadsOn();     // 2026-10-23
   options.directCacheRead = REXCVAR_GET(watchdogs_deko3d_direct_cache_read);  // watchdogs-nx Wave 9 (A/B 411)
   options.uploadNoFullBarrier = REXCVAR_GET(watchdogs_deko3d_upload_no_full_barrier);  // watchdogs-nx Wave 11 (A/B 422)
@@ -1313,6 +1318,8 @@ std::string ReportBody(const plume::Deko3DStats &st, uint64_t compiles) {
   // sasrt-nx (2026-12-03): draws that bound a provisional pipeline, and those drawn with a generic variant still.
   r += fmt::format("; provisional pipeline binds {} ({} drawn with a generic variant still)", st.provisionalBinds.load(),
                    st.provisionalWaiting.load());
+  if (const uint64_t rechecks = st.compileRecheckHits.load())
+    r += fmt::format("; compile recheck hits (banjo_deko3d_compile_recheck): {}", rechecks);
   return r;
 }
 

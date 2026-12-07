@@ -2058,16 +2058,17 @@ namespace plume {
         return nullptr;
     }
 
-    void Deko3DDevice::wantSpareLocked() {
+    void Deko3DDevice::wantSpareLocked(bool smallOnly) {
         if (!g_imageSpare.load(std::memory_order_relaxed) || g_memoryLow.load(std::memory_order_relaxed))
             return;
         for (const Chunk &c : chunks)
-            if (c.block && !c.dedicated && !c.smallOnly && c.freeList.size() == 1 && c.freeList[0].first == 0 && c.freeList[0].second == c.size)
-                return;  // an empty large shared chunk: the spare is there
+            if (c.block && !c.dedicated && c.smallOnly == smallOnly && c.freeList.size() == 1 && c.freeList[0].first == 0 && c.freeList[0].second == c.size)
+                return;
         std::lock_guard<std::mutex> lock(spareMutex);
         if (spareStop || spareWanted || spareMaking)
             return;
         spareWanted = true;
+        spareSmall = smallOnly;
         if (!spareStarted) {
             spareStarted = true;
             pthread_attr_t attr;
@@ -2116,11 +2117,12 @@ namespace plume {
             if (spareStop)
                 break;
             spareWanted = false;
+            const bool smallOnly = spareSmall;
             spareMaking = true;
             lock.unlock();
             DkMemBlock block = nullptr;
             const uint64_t t0 = armGetSystemTick();
-            const uint32_t spareBytes = ImageChunkBytes();
+            const uint32_t spareBytes = smallOnly ? std::min<uint32_t>(ImageChunkBytes(), 4u << 20) : ImageChunkBytes();
             char *brk = static_cast<char *>(sbrk(0));
             const uint64_t room = (brk && fake_heap_end > brk) ? uint64_t(fake_heap_end - brk) : 0;
             const uint64_t reserve = g_regionCpuReserve.load(std::memory_order_relaxed);
@@ -2148,7 +2150,7 @@ namespace plume {
                     c.block = block;
                     c.size = spareBytes;
                     c.dedicated = false;
-                    c.smallOnly = false;
+                    c.smallOnly = smallOnly;
                     c.freeList.clear();
                     c.freeList.push_back({0, spareBytes});
                     updateImageHeapFreeLocked();
@@ -2243,8 +2245,7 @@ namespace plume {
                     out.size = size;
                     out.chunk = int32_t(bc);
                     updateImageHeapFreeLocked();
-                    if (!wantSmall)
-                        wantSpareLocked();  // blur-nx (2026-11-18): the next chunk made ahead if none is empty now
+                    wantSpareLocked(wantSmall);
                     return true;
                 }
             }
@@ -2267,8 +2268,7 @@ namespace plume {
                     out.size = size;
                     out.chunk = int32_t(ci);
                     updateImageHeapFreeLocked();
-                    if (!wantSmall)
-                        wantSpareLocked();  // blur-nx (2026-11-18): the next chunk made ahead if none is empty now
+                    wantSpareLocked(wantSmall);
                     return true;
                 }
             }
@@ -2886,6 +2886,34 @@ namespace plume {
                 }
                 job->ownDksh.clear();  // gone from the file (a failed write): compiled as any other
             }
+            if ((job->async ? !job->cached : job->keyed) && g_deko3dOptions.compileRecheck && g_cacheContains &&
+                g_cacheLookup && g_cacheContains(job->request.key)) {
+                std::vector<uint8_t> cached;
+                if (g_cacheLookup(job->request.key, cached) && !cached.empty()) {
+                    g_deko3dStats.shaderCacheHits++;
+                    g_deko3dStats.compileRecheckHits++;
+                    static std::atomic<uint32_t> told{0};
+                    if (told.fetch_add(1, std::memory_order_relaxed) < 8)
+                        logf("uam: %s variant %016" PRIx64 " served from cache before compile (banjo_deko3d_compile_recheck)",
+                             job->async ? "background" : "blocking", job->request.key);
+                    if (job->async) {
+                        job->ok = true;
+                        job->ownDksh = std::move(cached);
+                        finishAsync(job);
+                        delete job;
+                        continue;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(compileMutex);
+                        *job->dksh = std::move(cached);
+                        job->log->clear();
+                        job->ok = true;
+                        job->done = true;
+                    }
+                    compileDone.notify_all();
+                    continue;
+                }
+            }
             // banjo-nx (2026-10-21): a background job's text, made now from the shared one (one at a time).
             if (job->async) {
                 // banjo-nx (2026-11-01): unpacked now (Deko3DGlslSource); none: an empty text, which fails to compile.
@@ -2997,6 +3025,8 @@ namespace plume {
                 // the rest: 86 compiles in 10 minutes took 26 % of core 3 on the console.
                 continue;
             }
+            if (job->keyed && g_deko3dOptions.compileRecheck && r.ok && !r.dksh.empty() && g_cacheStore)
+                g_cacheStore(job->request.key, r.dksh);
             {
                 std::lock_guard<std::mutex> lock(compileMutex);
                 job->ok = r.ok;
@@ -3057,8 +3087,15 @@ namespace plume {
     }
 
     bool Deko3DDevice::compile(DkStage stage, const std::string &source, std::vector<uint8_t> &dksh, std::string &log) {
+        return compile(stage, 0, source, dksh, log);
+    }
+
+    bool Deko3DDevice::compile(DkStage stage, uint64_t key, const std::string &source, std::vector<uint8_t> &dksh,
+                               std::string &log) {
         CompileJob job;
         job.stage = stage;
+        job.request.key = key;
+        job.keyed = key != 0;
         job.source = &source;
         job.dksh = &dksh;
         job.log = &log;
@@ -3790,7 +3827,8 @@ namespace plume {
                     source.append(glsl, nl + 1, std::string::npos);
                 }
                 std::string log;
-                if (!compile(shader->stage, source, dksh, log)) {
+                const bool recheck = g_deko3dOptions.compileRecheck && key != 0;
+                if (!compile(shader->stage, recheck ? key : 0, source, dksh, log)) {
                     g_deko3dStats.shaderCompileFailures++;
                     static std::atomic<uint32_t> logged{0};
                     if (logged.fetch_add(1) < 32)
@@ -3798,7 +3836,7 @@ namespace plume {
                 }
                 else {
                     have = true;
-                    if (g_cacheStore)
+                    if (g_cacheStore && !recheck)
                         g_cacheStore(key, dksh);
                 }
             }

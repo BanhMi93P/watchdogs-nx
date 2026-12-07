@@ -147,6 +147,8 @@ class HostPathFile : public File {
   uint32_t window_hits_ = 0;
   bool active_window_ = false;
   bool counted_window_ = false;
+  size_t last_direct_end_ = 0;
+  uint32_t direct_seq_streak_ = 0;
   // File id inside the RAM cache (0 = this file is not cached). See
   // masseffect_io_cache_mb.
   uint32_t cache_id_ = 0;

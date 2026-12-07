@@ -333,7 +333,7 @@ class XmaContext {
   memory::RingBuffer PrepareOutputRingBuffer(XMA_CONTEXT_DATA* data);
   int PrepareDecoder(int sample_rate, bool is_two_channel);
   void PreparePacket(uint32_t frame_size, uint32_t frame_padding);
-  bool DecodePacket(AVCodecContext* av_context, const AVPacket* av_packet, AVFrame* av_frame);
+  bool DecodePacket(AVCodecContext* av_context, const AVPacket* av_packet, AVFrame*& av_frame);
 
   void StoreContextMerged(const XMA_CONTEXT_DATA& data, const XMA_CONTEXT_DATA& initial_data,
                           uint8_t* context_ptr);
@@ -364,7 +364,9 @@ class XmaContext {
   // Packet data buffer (two packets worth for split frame handling)
   std::array<uint8_t, kBytesPerPacketData * 2> input_buffer_;
   // First byte contains bit offset information
-  std::array<uint8_t, 1 + 4096> xma_frame_;
+  static constexpr size_t kXmaPacketMaxBytes = 1 + 4097;
+  static constexpr size_t kXmaPacketPadding = 64;
+  std::array<uint8_t, kXmaPacketMaxBytes + kXmaPacketPadding> xma_frame_;
   // Conversion buffer for up to 2-channel frame
   std::array<uint8_t, kBytesPerFrameChannel * 2> raw_frame_;
 
@@ -402,7 +404,7 @@ class XmaContext {
   bool cache_behind_ = false;
   uint32_t cache_prev_size_ = 0;
   uint64_t cache_prev_hash_ = 0;
-  std::array<uint8_t, 1 + 4096 + 64> cache_prev_packet_;  // (xma_frame_'s size and AV_INPUT_BUFFER_PADDING_SIZE)
+  std::array<uint8_t, kXmaPacketMaxBytes + kXmaPacketPadding> cache_prev_packet_;
   void CacheKeepPrev(const uint8_t* data, uint32_t size, uint64_t hash);
   // blur-nx (2026-11-13, M-05 lazy open, xma_context.cpp PrepareDecoder): the format of the codec (0: none yet, or a
   // new sound: ResetDecoderState), whether it still has to be opened fresh for it (OpenCodec, which counts the opens

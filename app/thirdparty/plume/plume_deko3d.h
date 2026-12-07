@@ -59,6 +59,7 @@ namespace plume {
         // compiled in the background, background compiles done, stages that took their own variant afterwards.
         std::atomic<uint64_t> variantFallbacks{0}, variantBackground{0}, variantUpgrades{0};
         std::atomic<uint64_t> variantCacheReadsBackground{0};  // banjo-nx (2026-10-23): asyncCacheReads
+        std::atomic<uint64_t> compileRecheckHits{0};
         // sasrt-nx (2026-12-03): binds of a pipeline still provisional (a stage on its generic variant) at a draw, and
         // of those the ones whose variant was still being made (the draw drew with the generic variant).
         std::atomic<uint64_t> provisionalBinds{0}, provisionalWaiting{0};
@@ -869,8 +870,8 @@ namespace plume {
         // held). wantSpareLocked (heapMutex held) asks for one when no shared chunk is empty; heapMutex, then spareMutex.
         std::mutex spareMutex;
         std::condition_variable spareWake, spareDone;
-        bool spareWanted = false, spareMaking = false, spareStop = false, spareStarted = false, spareRunning = false;
-        void wantSpareLocked();
+        bool spareWanted = false, spareSmall = false, spareMaking = false, spareStop = false, spareStarted = false, spareRunning = false;
+        void wantSpareLocked(bool smallOnly = false);
         void spareWorker();
         void updateImageHeapFreeLocked();
         void cacheTargetBlockLocked(DkMemBlock block, uint32_t size);
@@ -904,6 +905,7 @@ namespace plume {
             // fetch-specialised pipelines, built on the prebuild thread while the draws use the generic one): no rest.
             bool urgent = false;
             bool background = false;  // asked by a thread that does not draw (Deko3DSetBackgroundThread): queued last
+            bool keyed = false;
             Deko3DVariantRequest request;  // the text is made from it on the uam thread, one at a time
             std::string ownSource;
             std::vector<uint8_t> ownDksh;
@@ -1055,6 +1057,7 @@ namespace plume {
         // Queues the request once (false: a background thread's, and their cap reached). compileMutex not held.
         bool queueAsync(const Deko3DVariantRequest &request, bool background, bool cached = false);
         bool compile(DkStage stage, const std::string &source, std::vector<uint8_t> &dksh, std::string &log);
+        bool compile(DkStage stage, uint64_t key, const std::string &source, std::vector<uint8_t> &dksh, std::string &log);
         void finishAsync(CompileJob *job);
         // banjo-nx (2026-10-21): Deko3DRefreshPipeline's work; true while a stage still waits.
         bool refreshPipeline(Deko3DGraphicsPipeline *p, bool &changed);
@@ -1475,6 +1478,7 @@ namespace plume {
         // shader's full compile), stored in the cache as it is. Background compiles stay full. mk9-nx: the fight intros'
         // compile waits ~2.5x shorter, GPU 10.00 against 10.05 ms a frame (no difference to see).
         bool fastFirstCompile = false;
+        bool compileRecheck = false;
         // banjo-nx (2026-10-19, GPU): barriers recorded one after another with no work between them are one barrier
         // (the strongest wait and every invalidation of them), emitted right before the next command that does GPU
         // work: the same ordering, one drain instead of several.
