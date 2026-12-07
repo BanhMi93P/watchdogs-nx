@@ -50,6 +50,8 @@ template <uint32_t N>
   if (rex::ppc::CoversSlot<N>(dst, ctx.r1.u32 - 8u)) return false;
   REX_STORE_U64(ctx.r1.u32 - 8, ctx.r3.u64);                // std r3,-8(r1), the original's first instruction
   rex::ppc::CopyConst<N>(REX_RAW_ADDR(dst), REX_RAW_ADDR(src));
+  REX_CARD(dst);
+  if (((dst) ^ ((dst) + (N) - 1u)) >> 12) REX_CARD((dst) + (N) - 1u);
   return true;
 }
 template <uint32_t N>
@@ -57,6 +59,8 @@ template <uint32_t N>
   const uint32_t dst = ctx.r3.u32;
   if (!rex::ppc::PlainRange<N>(dst)) return false;
   __builtin_memset(REX_RAW_ADDR(dst), int(ctx.r4.u32 & 0xFF), N);
+  REX_CARD(dst);
+  if (((dst) ^ ((dst) + (N) - 1u)) >> 12) REX_CARD((dst) + (N) - 1u);
   return true;
 }
 #define REX_MEMCPY_CONST(n, call) do { if (!RexMemcpyConst<n>(ctx, base)) { call; } } while (0)

@@ -477,6 +477,11 @@ inline uint32_t CriticalSectionOwner(PPCContext& ctx, uint8_t* base) {
 // default_spin: the tries for a section initialised without a spin count (kernel_critsec_spin).
 static void xeEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thread, uint32_t default_spin) {
   REX_SYS_CENSUS(rex::syscount::kCensusCritSecEnter, 1);
+  if (rex::thread::atomic_cas(-1, 0, &cs->lock_count)) [[likely]] {
+    cs->owning_thread = cur_thread;
+    cs->recursion_count = 1;
+    return;
+  }
   uint32_t spin_count = cs->header.absolute * 256;
   if (spin_count == 0) {
     // Plain InitializeCriticalSection has no spin count: a contended acquire went straight to the full
@@ -540,8 +545,7 @@ static void xeEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t cur_thre
 }
 
 void RtlEnterCriticalSection_entry(ppc_ptr_t<X_RTL_CRITICAL_SECTION> cs) {
-  xeEnterCriticalSection(cs, XThread::GetCurrentThread()->guest_object(),
-                         static_cast<uint32_t>(std::max(REXCVAR_GET(kernel_critsec_spin), 0)));
+  xeEnterCriticalSection(cs, XThread::GetCurrentThread()->guest_object(), GuestCriticalSection().spin);
 }
 
 static uint32_t xeTryEnterCriticalSection(X_RTL_CRITICAL_SECTION* cs, uint32_t thread) {

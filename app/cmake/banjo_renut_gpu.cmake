@@ -171,7 +171,7 @@ endif()
 # banjo-nx (2026-10-20): a Switch build without the Vulkan driver (REXGLUE_SWITCH_NVK OFF) always boots Renut on
 # deko3d, the one renderer that does not need it (banjo_renut_select.cpp, backend.cpp ResolveBackend).
 if(REXGLUE_PLATFORM_SWITCH AND NOT REXGLUE_SWITCH_NVK)
-    target_compile_definitions(banjo_renut_gpu PRIVATE BANJO_SWITCH_NO_VULKAN=1)
+    target_compile_definitions(banjo_renut_gpu PUBLIC BANJO_SWITCH_NO_VULKAN=1)
 endif()
 target_link_libraries(renut PRIVATE banjo_renut_gpu)
 target_compile_definitions(renut PRIVATE BANJO_RENUT_RENDERER=1)

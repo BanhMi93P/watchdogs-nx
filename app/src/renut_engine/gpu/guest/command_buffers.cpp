@@ -2492,15 +2492,30 @@ inline uint64_t PacketKeyOf(const OpCall &c) {
   return k ? k : 1;
 }
 
+inline bool StackHeaderSetsEqual(const StackHeaderSet &a, const StackHeaderSet &b) {
+  if (a.count != b.count)
+    return false;
+  if (a.count == 0)
+    return true;
+  return std::memcmp(a.va, b.va, a.count * sizeof(u32)) == 0 &&
+         std::memcmp(a.desc, b.desc, a.count * sizeof(d3d::SurfaceDesc)) == 0;
+}
+
 // blur-nx (2026-11-10, port 76; its key 215: blur_renut_stack_surface_headers): the headers recorded with op 'op_index',
 // or nullptr.
 const StackHeaderSet *StackHeadersOf(const HostCommandBuffer &buffer, size_t op_index) {
   const auto &list = buffer.stack_headers;
-  if (list.empty())
+  if (list.empty() || op_index < list.front().first)
     return nullptr;
-  const auto it = std::lower_bound(list.begin(), list.end(), op_index,
-                                   [](const std::pair<u32, StackHeaderSet> &e, size_t i) { return e.first < i; });
-  return it != list.end() && it->first == op_index ? &it->second : nullptr;
+  if (op_index >= list.back().first)
+    return list.back().second.count ? &list.back().second : nullptr;
+  const auto it = std::upper_bound(
+      list.begin(), list.end(), op_index,
+      [](size_t i, const std::pair<u32, StackHeaderSet> &e) { return i < e.first; });
+  if (it == list.begin())
+    return nullptr;
+  const auto &found = *std::prev(it);
+  return found.second.count ? &found.second : nullptr;
 }
 
 Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
@@ -2581,9 +2596,16 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   {
     StackHeaderSet headers;  // blur-nx (2026-11-10, port 76; its key 215: blur_renut_stack_surface_headers)
     CaptureStackHeaders(bytes, headers);
-    if (headers.count) {
-      buffer.stack_headers.emplace_back(u32(buffer.ops.size() - 1), headers);
-      if (hb_census)  // blur-nx (2026-11-18, the census's #21)
+    const u32 op_idx = u32(buffer.ops.size() - 1);
+    if (buffer.stack_headers.empty()) {
+      if (headers.count) {
+        buffer.stack_headers.emplace_back(op_idx, headers);
+        if (hb_census)  // blur-nx (2026-11-18, the census's #21)
+          ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kOpsStackHeaders);
+      }
+    } else if (!StackHeaderSetsEqual(buffer.stack_headers.back().second, headers)) {
+      buffer.stack_headers.emplace_back(op_idx, headers);
+      if (hb_census && headers.count)
         ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kOpsStackHeaders);
     }
   }

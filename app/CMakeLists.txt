@@ -253,6 +253,7 @@ set(RENUT_SOURCES
     src/cpu/blur_microbench.cpp
     # native copies of hot game functions (banjo_hot_guest.cpp and its shards)
     src/cpu/banjo_hot_guest.cpp
+    src/cpu/watchdogs_wave38_natives.cpp
     ${BANJO_HOT_SHARD_FILES}  # BANJO_HOT_SHARD_COUNT, above
     src/profiler/banjo_pc_profiler.cpp
     # PNG captures of the presented game image (nfsmw_captura_cada_s), from nfsmw-nx: for testing.
@@ -403,6 +404,7 @@ endif()
 # the any-mode helper counts stay complete.
 # 2026-10-22: the bulk shards are the same kind of code (BANJO_HOT_SOURCES: every file that compiles copies).
 set(BANJO_HOT_SOURCES src/cpu/banjo_hot_guest.cpp
+    src/cpu/watchdogs_wave38_natives.cpp
     ${BANJO_HOT_SHARD_FILES}
 )
 # S4ep2-XBLA-nx (github.com/FurryLilManChild/S4ep2-XBLA-nx, GPL-3.0, 0.5.0; its ce9ec65d "Make the hot-copy sources wait
@@ -894,7 +896,7 @@ if(REXGLUE_PLATFORM_SWITCH)
     else()
         set(_banjo_pgo_profile "${BANJO_PGO_DIR}")
     endif()
-    set(_banjo_opt_targets renut_recomp renut banjo_renut_gpu plume)
+    set(_banjo_opt_targets renut_recomp renut banjo_renut_gpu plume o1heap mspack renut_xxhash renut_zstd renut_smolv rexblockcodecs)
     # renut-ultimate (2026-11-07): the SDK runtime (kernel calls, threads, the audio driver) and FFmpeg (XMA decoding) too,
     # their C and C++ only: about 8 % of busy CPU in the console profile of 3 Nov. They were out only because every build
     # folder shared the SDK's libraries (REXGLUE_OUTPUT_IN_BUILD above).
@@ -943,6 +945,19 @@ if(REXGLUE_PLATFORM_SWITCH)
         if(_banjo_sdk_no_lto)  # port 89: after the targets' -flto, so it wins
             set_property(SOURCE ${_banjo_sdk_no_lto} TARGET_DIRECTORY rexcore rexui APPEND PROPERTY COMPILE_OPTIONS
                          -fno-lto)
+        endif()
+        set(_banjo_w38_fast_targets
+            banjo_renut_gpu plume o1heap mspack renut_xxhash renut_zstd renut_smolv rexblockcodecs
+            rexruntime rexaudio libavcodec libavutil rexcore rexfilesystem)
+        foreach(target ${_banjo_w38_fast_targets})
+            if(TARGET ${target})
+                target_compile_options(${target} PRIVATE
+                    "$<$<COMPILE_LANGUAGE:C,CXX>:-fno-math-errno;-fno-trapping-math;-fomit-frame-pointer>")
+            endif()
+        endforeach()
+        if(_banjo_sdk_no_lto)
+            set_property(SOURCE ${_banjo_sdk_no_lto} TARGET_DIRECTORY rexcore rexui APPEND PROPERTY COMPILE_OPTIONS
+                         -fno-omit-frame-pointer)
         endif()
         message(STATUS "banjo: Switch LTO (${BANJO_SWITCH_LTO_JOBS} jobs)")
     endif()

@@ -209,7 +209,7 @@ def main():
     run(tool('fp_sign_ops.py'), '--gen', gen)
     run(tool('leaf_dead_stores.py'), '--gen', gen, '--image', IMAGE)
     run(tool('single_floats.py'), '--gen', gen)
-    run(tool('inline_memcalls.py'), '--gen', gen)
+    run(tool('inline_memcalls.py'), '--gen', gen, '--memcpy', '838C7210', '--memset', '838C7770')
     run(tool('vec_unaligned_stores.py'), '--gen', gen)
     # blur-nx (2026-11-11): stvewx / stvehx lanes read from the register, not stored to the stack and loaded back (the
     # A57 cannot forward the wider store; sdk/include/rex/ppc/vec_lane.h, checked on the device by the forms

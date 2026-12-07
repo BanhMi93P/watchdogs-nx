@@ -132,6 +132,7 @@ class ObjectTable {
     return (handle - XObject::kHandleBase) >> 2;
   }
   X_STATUS FindFreeSlot(uint32_t* out_slot);
+  X_STATUS RemoveHandleLocked(X_HANDLE handle, XObject** out_release);
   bool Resize(uint32_t new_capacity);
 
   rex::thread::global_critical_region global_critical_region_;
@@ -214,6 +215,7 @@ class ObjectTable {
   uint32_t table_capacity_ = 0;
   ObjectTableEntry* table_ = nullptr;
   uint32_t last_free_entry_ = 0;
+  uint32_t scan_from_ = 1;
   std::unordered_map<string::string_key_case, X_HANDLE> name_table_;
 };
 

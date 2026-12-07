@@ -1,5 +1,6 @@
 // banjo-nx (2026-10-22): bulk localized copies, shard 1 of 12 (tools/localize_native.py --bulk writes
 // app/generated/hot/banjo_hot_bulk_1.inc from app/src/cpu/hot/localized_bulk.txt; docs/enhancements.md).
+#define BANJO_HOT_SHARD_ID 1
 #include "cpu/banjo_hot_prelude.h"
 
 #include "hot/banjo_hot_bulk_1.inc"

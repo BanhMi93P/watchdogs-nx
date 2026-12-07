@@ -20,6 +20,7 @@
 #include <rex/logging.h>
 #include <rex/stream.h>
 #include <rex/sys_counters.h>
+#include <rex/system/util/object_slot_scan.h>
 #include <rex/system/util/object_table.h>
 #include <rex/system/xobject.h>
 #include <rex/system/xthread.h>
@@ -62,7 +63,28 @@ REXCVAR_DEFINE_BOOL(kernel_handle_lookup_striped, false, "Kernel",
                     "serialised on the table's lock (sleeping-dogs-nx). false: the table's own lock, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(kernel_handle_scan_hint, true, "Kernel",
+                    "Maintain lowest-free-slot scan hint for ObjectTable::FindFreeSlot")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(kernel_handle_release_unlocked, true, "Kernel",
+                    "Release removed XObject references after leaving ObjectTable::global_critical_region_")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace rex::system::util {
+
+namespace {
+std::atomic<int8_t> g_table_opts{-1};
+[[gnu::always_inline]] inline uint8_t TableOpts() {
+  int8_t v = g_table_opts.load(std::memory_order_relaxed);
+  if (v < 0) [[unlikely]] {
+    v = int8_t((REXCVAR_GET(kernel_handle_scan_hint) ? 1 : 0) |
+               (REXCVAR_GET(kernel_handle_release_unlocked) ? 2 : 0));
+    g_table_opts.store(v, std::memory_order_relaxed);
+  }
+  return uint8_t(v);
+}
+}  // namespace
 
 std::atomic<int8_t> ObjectTable::lookup_mode_{-1};
 
@@ -120,6 +142,7 @@ void ObjectTable::Reset() {
     old_capacity = table_capacity_;
     table_capacity_ = 0;
     last_free_entry_ = 0;
+    scan_from_ = 1;
     table_ = nullptr;
   }
 
@@ -134,21 +157,27 @@ void ObjectTable::Reset() {
 }
 
 X_STATUS ObjectTable::FindFreeSlot(uint32_t *out_slot) {
-  // Find a free slot.
-  uint32_t slot = last_free_entry_;
-  uint32_t scan_count = 0;
-  while (scan_count < table_capacity_) {
-    ObjectTableEntry &entry = table_[slot];
-    if (!entry.object) {
-      *out_slot = slot;
+  if ((TableOpts() & 1u) != 0u) {
+    if (FindFreeObjectSlot(table_, table_capacity_, scan_from_, out_slot)) {
       return X_STATUS_SUCCESS;
     }
-    scan_count++;
-    slot = (slot + 1) % table_capacity_;
-    if (slot == 0) {
-      // Never allow 0 handles.
+  } else {
+    // Find a free slot.
+    uint32_t slot = last_free_entry_;
+    uint32_t scan_count = 0;
+    while (scan_count < table_capacity_) {
+      ObjectTableEntry &entry = table_[slot];
+      if (!entry.object) {
+        *out_slot = slot;
+        return X_STATUS_SUCCESS;
+      }
       scan_count++;
-      slot++;
+      slot = (slot + 1) % table_capacity_;
+      if (slot == 0) {
+        // Never allow 0 handles.
+        scan_count++;
+        slot++;
+      }
     }
   }
 
@@ -159,7 +188,8 @@ X_STATUS ObjectTable::FindFreeSlot(uint32_t *out_slot) {
   }
 
   // Never allow 0 handles.
-  slot = ++last_free_entry_;
+  uint32_t slot = ++last_free_entry_;
+  scan_from_ = (slot + 1u < table_capacity_) ? (slot + 1u) : 1u;
   *out_slot = slot;
 
   return X_STATUS_SUCCESS;
@@ -183,6 +213,7 @@ bool ObjectTable::Resize(uint32_t new_capacity) {
   }
 
   last_free_entry_ = table_capacity_;
+  scan_from_ = table_capacity_ ? table_capacity_ : 1u;
   table_capacity_ = new_capacity;
   table_ = new_table;
 
@@ -256,34 +287,40 @@ X_STATUS ObjectTable::RetainHandle(X_HANDLE handle) {
 }
 
 X_STATUS ObjectTable::ReleaseHandle(X_HANDLE handle) {
-  auto global_lock = global_critical_region_.Acquire();
+  XObject *to_release = nullptr;
+  {
+    auto global_lock = global_critical_region_.Acquire();
 
-  ObjectTableEntry *entry = LookupTable(handle);
-  if (!entry) {
-    return X_STATUS_INVALID_HANDLE;
+    ObjectTableEntry *entry = LookupTable(handle);
+    if (!entry) {
+      return X_STATUS_INVALID_HANDLE;
+    }
+
+    if (--entry->handle_ref_count == 0) {
+      // No more references. Remove it from the table.
+      X_STATUS st = RemoveHandleLocked(handle, &to_release);
+      if (XFAILED(st)) {
+        return st;
+      }
+    } else {
+      // FIXME: Return a status code telling the caller it wasn't released
+      // (but not a failure code)
+      return X_STATUS_SUCCESS;
+    }
   }
-
-  if (--entry->handle_ref_count == 0) {
-    // No more references. Remove it from the table.
-    return RemoveHandle(handle);
+  if (to_release) {
+    to_release->Release();
   }
-
-  // FIXME: Return a status code telling the caller it wasn't released
-  // (but not a failure code)
   return X_STATUS_SUCCESS;
 }
 
-X_STATUS ObjectTable::RemoveHandle(X_HANDLE handle) {
-  X_STATUS result = X_STATUS_SUCCESS;
-
+X_STATUS ObjectTable::RemoveHandleLocked(X_HANDLE handle, XObject **out_release) {
+  *out_release = nullptr;
   handle = TranslateHandle(handle);
   if (!handle) {
     return X_STATUS_INVALID_HANDLE;
   }
 
-  // blur-nx (2026-11-13, #56): the global region taken before the entry is
-  // found (a resize between moved it).
-  auto global_lock = global_critical_region_.Acquire();
   ObjectTableEntry *entry = LookupTable(handle);
   if (!entry) {
     return X_STATUS_INVALID_HANDLE;
@@ -297,6 +334,9 @@ X_STATUS ObjectTable::RemoveHandle(X_HANDLE handle) {
     }
     assert_zero(entry->handle_ref_count);
     entry->handle_ref_count = 0;
+    if ((TableOpts() & 1u) != 0u) {
+      NoteFreedObjectSlot(GetHandleSlot(handle), scan_from_);
+    }
 
     // Walk the object's handles and remove this one.
     auto handle_entry =
@@ -312,11 +352,27 @@ X_STATUS ObjectTable::RemoveHandle(X_HANDLE handle) {
     if (!object->name().empty()) {
       RemoveNameMapping(object->name());
     }
-    // Release now that the object has been removed from the table.
-    object->Release();
+    if ((TableOpts() & 2u) != 0u) {
+      *out_release = object;
+    } else {
+      object->Release();
+    }
   }
 
   return X_STATUS_SUCCESS;
+}
+
+X_STATUS ObjectTable::RemoveHandle(X_HANDLE handle) {
+  XObject *to_release = nullptr;
+  X_STATUS result = X_STATUS_SUCCESS;
+  {
+    auto global_lock = global_critical_region_.Acquire();
+    result = RemoveHandleLocked(handle, &to_release);
+  }
+  if (to_release) {
+    to_release->Release();
+  }
+  return result;
 }
 
 std::vector<object_ref<XObject>> ObjectTable::GetAllObjects() {

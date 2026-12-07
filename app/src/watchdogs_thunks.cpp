@@ -85,12 +85,11 @@ void wd_thunk_blr(PPCContext& /*ctx*/, uint8_t* /*base*/) {}
 inline uint32_t ReadBE32(const uint8_t* base, uint32_t addr) {
   uint32_t be = 0;
   std::memcpy(&be, base + addr, 4);
-  return ((be & 0xFFu) << 24) | ((be & 0xFF00u) << 8) | ((be >> 8) & 0xFF00u) | ((be >> 24) & 0xFFu);
+  return __builtin_bswap32(be);
 }
 
 inline void WriteBE32(uint8_t* base, uint32_t addr, uint32_t val) {
-  const uint32_t be =
-      ((val & 0xFFu) << 24) | ((val & 0xFF00u) << 8) | ((val >> 8) & 0xFF00u) | ((val >> 24) & 0xFFu);
+  const uint32_t be = __builtin_bswap32(val);
   std::memcpy(base + addr, &be, 4);
 }
 
@@ -115,14 +114,23 @@ void wd_dispatch_84029AB8_slot4(PPCContext& ctx, uint8_t* base, uint32_t r11) {
   ctx.r9.u64 = r9;
   ctx.r10.u64 = static_cast<uint32_t>(idx << 1);
   ctx.r11.u64 = idx;
-  if (target == 0 || !g_fd) {
+  if (target == 0) {
     static uint32_t logged = 0;
     if (logged++ < 8) {
       REXLOG_WARN("[watchdogs] wd_dispatch_84029AB8_slot4 skipped zero/null dispatch (idx={}, target={:#010x})", idx, target);
     }
     return;
   }
-  ::PPCFunc* fn = g_fd->GetFunction(target);
+  constexpr uint64_t kDispatchTableOff = 0x82000000ull + 0x21F0000ull;  // REX_IMAGE_BASE + REX_IMAGE_SIZE
+  constexpr uint32_t kCodeBase = 0x82410000u;                           // REX_CODE_BASE
+  constexpr uint32_t kCodeSpan = 0x1BA9CF4u + 0x10000u;                 // REX_CODE_SIZE + REX_THUNK_RESERVE_SIZE
+  ::PPCFunc* fn = nullptr;
+  if (uint32_t(target - kCodeBase) < kCodeSpan) [[likely]] {
+    fn = *reinterpret_cast<::PPCFunc* const*>(base + kDispatchTableOff + (uint64_t(target - kCodeBase) * 2ull));
+  }
+  if (!fn && g_fd) [[unlikely]] {
+    fn = g_fd->GetFunction(target);
+  }
   if (!fn) {
     static uint32_t logged_miss = 0;
     if (logged_miss++ < 8) {

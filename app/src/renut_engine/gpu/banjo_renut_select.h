@@ -17,6 +17,9 @@ namespace banjo::renut_gpu {
 
 // banjo_renderer == "renut", read once (the choice holds for the session). banjo-nx (2026-10-19): inline, a byte load
 // after the first call (every Direct3D hook asks).
+#if defined(BANJO_SWITCH_NO_VULKAN) && BANJO_SWITCH_NO_VULKAN
+[[gnu::always_inline]] constexpr inline bool Active() { return true; }
+#else
 namespace detail {
 extern int8_t g_active;  // 1 renut, -1 not, 0 not read yet
 bool LatchActive();
@@ -25,6 +28,7 @@ inline bool Active() {
   const int8_t a = detail::g_active;
   return a ? a > 0 : detail::LatchActive();
 }
+#endif
 
 // fable2-nx (2026-11-25, the emulated GPU's refresh rate of 0 and the game stopping after the intro): with Renut's
 // renderer not chosen a hook calls the game's original (__imp__sub_X). The generated originals of hooked functions do
@@ -120,6 +124,19 @@ static_assert(offsetof(PPCContext, f31) - offsetof(PPCContext, f14) == 17 * size
 #endif
 
 #if WATCHDOGS_RENUT_HOOKS
+#if defined(BANJO_SWITCH_NO_VULKAN) && BANJO_SWITCH_NO_VULKAN
+#define WD_RENUT_HOOK(subroutine, function)                                            \
+  extern "C" REX_FUNC(subroutine) {                                                    \
+    ::rex::ppc::HostToGuestFunction<function>(ctx, base);                              \
+  }
+#define WD_RENUT_HOOK_RAW(subroutine)                                                  \
+  REX_EXTERN(__imp__##subroutine);                                                     \
+  static void wd_renut_raw_##subroutine(PPCContext& __restrict ctx, uint8_t* base);    \
+  extern "C" REX_FUNC(subroutine) {                                                    \
+    wd_renut_raw_##subroutine(ctx, base);                                              \
+  }                                                                                    \
+  static void wd_renut_raw_##subroutine([[maybe_unused]] PPCContext& __restrict ctx, [[maybe_unused]] uint8_t* base)
+#else
 #define WD_RENUT_HOOK(subroutine, function)                                            \
   REX_EXTERN(__imp__##subroutine);                                                     \
   extern "C" REX_FUNC(subroutine) {                                                    \
@@ -142,6 +159,7 @@ static_assert(offsetof(PPCContext, f31) - offsetof(PPCContext, f14) == 17 * size
     __imp__##subroutine(ctx, base);                                                    \
   }                                                                                    \
   static void wd_renut_raw_##subroutine([[maybe_unused]] PPCContext& __restrict ctx, uint8_t* base)
+#endif
 #else
 #define WD_RENUT_HOOK(subroutine, function) \
   [[maybe_unused]] static constexpr auto wd_renut_unhooked_##subroutine = &function;
