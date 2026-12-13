@@ -59,9 +59,6 @@ sdmc:/switch/watchdogs-nx/
   dlc/                       <- Optional: place raw Watch Dogs Xbox 360 STFS DLC packages here
 ```
 
-> [!NOTE]
-> Release distributions **do not** need any `pgo/` folder or `.stream` files on your Switch SD card — PGO branch counts from real Switch gameplay are already compiled directly into `watchdogs_nx.nro`. You can toggle overlays, frame caps, or diagnostics anytime from the in-game menu (**`+` + `−`**).
-
 ---
 
 ## Sphaira 39-Bit NSP Forwarder & 4-Core Unlock
