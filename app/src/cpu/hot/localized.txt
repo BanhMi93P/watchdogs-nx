@@ -9,3 +9,4 @@
 8251FD50 # Lock-free pool push
 8398BAB8 # Audio planar->interleaved float transpose
 8398BB80 # Audio interleaved->planar float transpose
+8396EA28 # Audio biquad IIR filter

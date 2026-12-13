@@ -2353,3 +2353,159 @@ template <class S>
   return Compute(ctx, base, ctx.r3.u32, ctx.r4.u32, s, ctx.r3.u64);
 }
 }  // namespace n_8241F768
+
+// Wave 46: Multi-channel Direct Form I Biquad IIR audio filter (sub_8396EA28, 25% of XT@83939668).
+namespace n_8396EA28 {
+template <class S>
+[[gnu::always_inline]] inline bool Run(PPCContext& __restrict ctx, uint8_t* base, uint32_t filt_va,
+                                       uint32_t buf_va, S& s) {
+  if (!On(kWdAudioMix)) [[unlikely]] return false;
+  if (!detail::Straight(filt_va, 32u) || !detail::Straight(buf_va, 12u)) [[unlikely]] return false;
+  const uint32_t x_hist_va = wd_detail::Load32(base, filt_va + 4u);
+  const uint32_t y_hist_va = wd_detail::Load32(base, filt_va + 8u);
+  const uint32_t a_va = wd_detail::Load32(base, filt_va + 12u);
+  const uint32_t b_va = wd_detail::Load32(base, filt_va + 16u);
+  const uint32_t num_ch = wd_detail::Load32(base, filt_va + 28u);
+  const uint32_t samples_va = wd_detail::Load32(base, buf_va + 0u);
+  const uint32_t total_samples = wd_detail::Load32(base, buf_va + 8u);
+  if (num_ch == 0u || num_ch > 6u) [[unlikely]] return false;
+  const uint32_t num_frames = total_samples / num_ch;
+  if (num_frames == 0u) {
+    ctx.fpscr.disableFlushMode();
+    s.Hand(kWdAudioMix, 0u);
+    return true;
+  }
+  if (num_frames > 65536u) [[unlikely]] return false;
+  const uint32_t sample_bytes = num_frames * num_ch * 4u;
+  if (!detail::Straight(x_hist_va, 48u) || !detail::Straight(y_hist_va, 48u) ||
+      !detail::Straight(a_va, 12u) || !detail::Straight(b_va, 12u) ||
+      !detail::Straight(samples_va, sample_bytes)) [[unlikely]] {
+    return false;
+  }
+  if (wd_detail::Overlap(samples_va, sample_bytes, x_hist_va, 48u) ||
+      wd_detail::Overlap(samples_va, sample_bytes, y_hist_va, 48u) ||
+      wd_detail::Overlap(samples_va, sample_bytes, a_va, 12u) ||
+      wd_detail::Overlap(samples_va, sample_bytes, b_va, 12u) ||
+      wd_detail::Overlap(x_hist_va, 48u, y_hist_va, 48u)) [[unlikely]] {
+    return false;
+  }
+  const uint8_t* ap = ::banjo::hot::Raw(base, a_va);
+  const uint8_t* bp = ::banjo::hot::Raw(base, b_va);
+  const float b0 = wd_detail::LoadF32(bp + 0u);
+  const float b1 = wd_detail::LoadF32(bp + 4u);
+  const float b2 = wd_detail::LoadF32(bp + 8u);
+  const float a1 = wd_detail::LoadF32(ap + 4u);
+  const float a2 = wd_detail::LoadF32(ap + 8u);
+  if (!std::isfinite(b0) || !std::isfinite(b1) || !std::isfinite(b2) ||
+      !std::isfinite(a1) || !std::isfinite(a2)) [[unlikely]] {
+    return false;
+  }
+  uint8_t* xhp = ::banjo::hot::Raw(base, x_hist_va);
+  uint8_t* yhp = ::banjo::hot::Raw(base, y_hist_va);
+  float x1[6], x2[6], y1[6], y2[6];
+  for (uint32_t k = 0u; k < num_ch; ++k) {
+    const uint32_t off2 = 20u - k * 4u;
+    const uint32_t off1 = 44u - k * 4u;
+    x2[k] = wd_detail::LoadF32(xhp + off2);
+    x1[k] = wd_detail::LoadF32(xhp + off1);
+    y2[k] = wd_detail::LoadF32(yhp + off2);
+    y1[k] = wd_detail::LoadF32(yhp + off1);
+    if (!std::isfinite(x2[k]) || !std::isfinite(x1[k]) ||
+        !std::isfinite(y2[k]) || !std::isfinite(y1[k])) [[unlikely]] {
+      return false;
+    }
+  }
+  s.Hand(kWdAudioMix, num_frames * num_ch);
+  if (!s.Note(samples_va, sample_bytes) || !s.Note(x_hist_va, 48u) || !s.Note(y_hist_va, 48u)) [[unlikely]]
+    return true;
+  ::banjo::hot::Card(base, samples_va, sample_bytes);
+  ::banjo::hot::Card(base, x_hist_va, 48u);
+  ::banjo::hot::Card(base, y_hist_va, 48u);
+  ctx.fpscr.disableFlushMode();
+
+  float bias;
+  const uint32_t bias_bits = 0x1E3CE508u;
+  std::memcpy(&bias, &bias_bits, 4);
+  uint8_t* sp = ::banjo::hot::Raw(base, samples_va);
+
+#if defined(__aarch64__)
+  if (num_ch == 6u) {
+    const float32x4_t vb0 = vdupq_n_f32(b0), vb1 = vdupq_n_f32(b1), vb2 = vdupq_n_f32(b2);
+    const float32x4_t va1 = vdupq_n_f32(a1), va2 = vdupq_n_f32(a2), vbias = vdupq_n_f32(bias);
+    float32x4_t vx1 = vld1q_f32(x1), vx2 = vld1q_f32(x2);
+    float32x4_t vy1 = vld1q_f32(y1), vy2 = vld1q_f32(y2);
+    const float32x2_t vb0_2 = vdup_n_f32(b0), vb1_2 = vdup_n_f32(b1), vb2_2 = vdup_n_f32(b2);
+    const float32x2_t va1_2 = vdup_n_f32(a1), va2_2 = vdup_n_f32(a2), vbias_2 = vdup_n_f32(bias);
+    float32x2_t tx1 = vld1_f32(x1 + 4), tx2 = vld1_f32(x2 + 4);
+    float32x2_t ty1 = vld1_f32(y1 + 4), ty2 = vld1_f32(y2 + 4);
+    for (uint32_t f = 0u; f < num_frames; ++f, sp += 24u) {
+      const float32x4_t sin4 = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8(sp)));
+      const float32x4_t sx0 = vaddq_f32(sin4, vbias);
+      const float32x4_t st0 = vmulq_f32(vy2, va2);
+      const float32x4_t st1 = vfmaq_f32(vnegq_f32(st0), vx2, vb2);
+      const float32x4_t st2 = vfmaq_f32(st1, vx1, vb1);
+      const float32x4_t st3 = vnegq_f32(vfmaq_f32(vnegq_f32(st2), vy1, va1));
+      const float32x4_t sy0 = vfmaq_f32(st3, sx0, vb0);
+      vst1q_u8(sp, vrev32q_u8(vreinterpretq_u8_f32(sy0)));
+      vx2 = vx1; vx1 = sx0; vy2 = vy1; vy1 = sy0;
+
+      const float32x2_t sin2 = vreinterpret_f32_u8(vrev32_u8(vld1_u8(sp + 16u)));
+      const float32x2_t dx0 = vadd_f32(sin2, vbias_2);
+      const float32x2_t dt0 = vmul_f32(ty2, va2_2);
+      const float32x2_t dt1 = vfma_f32(vneg_f32(dt0), tx2, vb2_2);
+      const float32x2_t dt2 = vfma_f32(dt1, tx1, vb1_2);
+      const float32x2_t dt3 = vneg_f32(vfma_f32(vneg_f32(dt2), ty1, va1_2));
+      const float32x2_t dy0 = vfma_f32(dt3, dx0, vb0_2);
+      vst1_u8(sp + 16u, vrev32_u8(vreinterpret_u8_f32(dy0)));
+      tx2 = tx1; tx1 = dx0; ty2 = ty1; ty1 = dy0;
+    }
+    vst1q_f32(x1, vx1); vst1q_f32(x2, vx2); vst1q_f32(y1, vy1); vst1q_f32(y2, vy2);
+    vst1_f32(x1 + 4, tx1); vst1_f32(x2 + 4, tx2); vst1_f32(y1 + 4, ty1); vst1_f32(y2 + 4, ty2);
+  } else if (num_ch == 2u) {
+    const float32x2_t vb0_2 = vdup_n_f32(b0), vb1_2 = vdup_n_f32(b1), vb2_2 = vdup_n_f32(b2);
+    const float32x2_t va1_2 = vdup_n_f32(a1), va2_2 = vdup_n_f32(a2), vbias_2 = vdup_n_f32(bias);
+    float32x2_t tx1 = vld1_f32(x1), tx2 = vld1_f32(x2);
+    float32x2_t ty1 = vld1_f32(y1), ty2 = vld1_f32(y2);
+    for (uint32_t f = 0u; f < num_frames; ++f, sp += 8u) {
+      const float32x2_t sin2 = vreinterpret_f32_u8(vrev32_u8(vld1_u8(sp)));
+      const float32x2_t dx0 = vadd_f32(sin2, vbias_2);
+      const float32x2_t dt0 = vmul_f32(ty2, va2_2);
+      const float32x2_t dt1 = vfma_f32(vneg_f32(dt0), tx2, vb2_2);
+      const float32x2_t dt2 = vfma_f32(dt1, tx1, vb1_2);
+      const float32x2_t dt3 = vneg_f32(vfma_f32(vneg_f32(dt2), ty1, va1_2));
+      const float32x2_t dy0 = vfma_f32(dt3, dx0, vb0_2);
+      vst1_u8(sp, vrev32_u8(vreinterpret_u8_f32(dy0)));
+      tx2 = tx1; tx1 = dx0; ty2 = ty1; ty1 = dy0;
+    }
+    vst1_f32(x1, tx1); vst1_f32(x2, tx2); vst1_f32(y1, ty1); vst1_f32(y2, ty2);
+  } else
+#endif
+  {
+    const uint32_t stride = num_ch * 4u;
+    for (uint32_t f = 0u; f < num_frames; ++f, sp += stride) {
+      for (uint32_t k = 0u; k < num_ch; ++k) {
+        const float x0 = wd_detail::LoadF32(sp + k * 4u) + bias;
+        const float t0 = y2[k] * a2;
+        const float t1 = std::fmaf(x2[k], b2, -t0);
+        const float t2 = std::fmaf(x1[k], b1, t1);
+        const float t3 = -std::fmaf(y1[k], a1, -t2);
+        const float y0 = std::fmaf(x0, b0, t3);
+        wd_detail::StoreF32(sp + k * 4u, y0);
+        x2[k] = x1[k]; x1[k] = x0; y2[k] = y1[k]; y1[k] = y0;
+      }
+    }
+  }
+  for (uint32_t k = 0u; k < num_ch; ++k) {
+    wd_detail::StoreF32(xhp + 20u - k * 4u, x2[k]);
+    wd_detail::StoreF32(xhp + 44u - k * 4u, x1[k]);
+    wd_detail::StoreF32(yhp + 20u - k * 4u, y2[k]);
+    wd_detail::StoreF32(yhp + 44u - k * 4u, y1[k]);
+  }
+  return true;
+}
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  return Run(ctx, base, ctx.r3.u32, ctx.r4.u32, s);
+}
+}  // namespace n_8396EA28

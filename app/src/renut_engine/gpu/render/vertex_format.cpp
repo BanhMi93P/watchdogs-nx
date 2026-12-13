@@ -274,9 +274,20 @@ inline u32 TableIndex(const DeclType &type) { return (type.is_signed ? 1u : 0u) 
 // half first) to floats in one of the four modes (TableIndex: bit 0 signed, bit 1 integer). The same values as
 // DecodeComponent: the integers are exact in a float, the divisions are the same IEEE divisions (lane by lane, the
 // same rounding mode), and max(x, -1) is std::max's for a quotient that is never NaN.
+template <u32 kEndian>
+inline uint8x8_t SwapBytes64(uint8x8_t v) {
+  if constexpr (kEndian == 1)
+    return vrev16_u8(v);
+  else if constexpr (kEndian == 2)
+    return vrev32_u8(v);
+  else if constexpr (kEndian == 3)
+    return vreinterpret_u8_u16(vrev32_u16(vreinterpret_u16_u8(v)));
+  else
+    return v;
+}
+
 template <u32 kMode>
-inline float32x4_t Decode16x4(u32 w0, u32 w1) {
-  const uint16x4_t h = vreinterpret_u16_u32(vset_lane_u32(w1, vdup_n_u32(w0), 1));
+inline float32x4_t Decode16x4H(uint16x4_t h) {
   if constexpr ((kMode & 1) != 0) {
     const float32x4_t v = vcvtq_f32_s32(vmovl_s16(vreinterpret_s16_u16(h)));
     if constexpr ((kMode & 2) != 0)
@@ -288,6 +299,12 @@ inline float32x4_t Decode16x4(u32 w0, u32 w1) {
       return v;
     return vdivq_f32(v, vdupq_n_f32(65535.0f));
   }
+}
+
+template <u32 kMode>
+inline float32x4_t Decode16x4(u32 w0, u32 w1) {
+  const uint16x4_t h = vreinterpret_u16_u32(vset_lane_u32(w1, vdup_n_u32(w0), 1));
+  return Decode16x4H<kMode>(h);
 }
 // Every 16-bit value in every mode against DecodeComponent, once (the console's FPCR is the one this runs with).
 template <u32 kMode>
@@ -419,6 +436,34 @@ void ExpandElement(const HostVertexElement &e, const u8 *src, u32 src_stride, u8
 #if defined(__aarch64__)
     // banjo-nx (2026-10-28, per-draw night): Decode16x4 (the mode chosen once for the loop, not per component).
     if (Neon16Exact()) {
+      const bool tail_01 = ((type.swizzle[2] == 2 || type.swizzle[2] == 4) &&
+                            (type.swizzle[3] == 3 || type.swizzle[3] == 5));
+      const bool id = tail_01 && type.swizzle[0] == 0 && type.swizzle[1] == 1;
+      const bool sh = tail_01 && type.swizzle[0] == 1 && type.swizzle[1] == 0;
+      if (id || sh) {
+        const float32x2_t v01 = vset_lane_f32(1.0f, vdup_n_f32(0.0f), 1);
+        const auto direct2 = [&]<u32 kMode, bool kSwapHalves>() {
+          constexpr u32 kEff = kSwapHalves ? (kEndian ^ 3u) : kEndian;
+          for (u32 v = 0; v < count; ++v, src += src_stride, dst += dst_stride) {
+            const u32 w = LoadGuestWord<kEff>(src);
+            const float32x2_t xy = vget_low_f32(Decode16x4<kMode>(w, w));
+            vst1q_u8(dst, vreinterpretq_u8_f32(vcombine_f32(xy, v01)));
+          }
+        };
+        const auto dispatch2 = [&]<u32 kMode>() {
+          if (sh)
+            direct2.template operator()<kMode, true>();
+          else
+            direct2.template operator()<kMode, false>();
+        };
+        switch (TableIndex(type)) {
+        case 0: dispatch2.template operator()<0>(); break;
+        case 1: dispatch2.template operator()<1>(); break;
+        case 2: dispatch2.template operator()<2>(); break;
+        default: dispatch2.template operator()<3>(); break;
+        }
+        break;
+      }
       const auto two = [&]<u32 kMode>() {
         expand([&](const u8 *p, float c[6]) {
           const u32 w = word(p, 0);
@@ -443,6 +488,33 @@ void ExpandElement(const HostVertexElement &e, const u8 *src, u32 src_stride, u8
   case k16_16_16_16:
 #if defined(__aarch64__)
     if (Neon16Exact()) {  // banjo-nx (2026-10-28, per-draw night)
+      const bool id = (type.swizzle[0] == 0 && type.swizzle[1] == 1 &&
+                       type.swizzle[2] == 2 && type.swizzle[3] == 3);
+      const bool sh = (type.swizzle[0] == 1 && type.swizzle[1] == 0 &&
+                       type.swizzle[2] == 3 && type.swizzle[3] == 2);
+      if (id || sh) {
+        const auto direct4 = [&]<u32 kMode, bool kSwapHalves>() {
+          constexpr u32 kEff = kSwapHalves ? (kEndian ^ 3u) : kEndian;
+          for (u32 v = 0; v < count; ++v, src += src_stride, dst += dst_stride) {
+            const uint8x8_t raw = vld1_u8(src);
+            const uint16x4_t h = vreinterpret_u16_u8(SwapBytes64<kEff>(raw));
+            vst1q_u8(dst, vreinterpretq_u8_f32(Decode16x4H<kMode>(h)));
+          }
+        };
+        const auto dispatch4 = [&]<u32 kMode>() {
+          if (sh)
+            direct4.template operator()<kMode, true>();
+          else
+            direct4.template operator()<kMode, false>();
+        };
+        switch (TableIndex(type)) {
+        case 0: dispatch4.template operator()<0>(); break;
+        case 1: dispatch4.template operator()<1>(); break;
+        case 2: dispatch4.template operator()<2>(); break;
+        default: dispatch4.template operator()<3>(); break;
+        }
+        break;
+      }
       const auto four = [&]<u32 kMode>() {
         expand([&](const u8 *p, float c[6]) { vst1q_f32(c, Decode16x4<kMode>(word(p, 0), word(p, 1))); });
       };
@@ -464,6 +536,35 @@ void ExpandElement(const HostVertexElement &e, const u8 *src, u32 src_stride, u8
     });
     break;
   case k16_16_Float:
+#if defined(__aarch64__)
+    {
+      const bool tail_01 = ((type.swizzle[2] == 2 || type.swizzle[2] == 4) &&
+                            (type.swizzle[3] == 3 || type.swizzle[3] == 5));
+      const bool id = tail_01 && type.swizzle[0] == 0 && type.swizzle[1] == 1;
+      const bool sh = tail_01 && type.swizzle[0] == 1 && type.swizzle[1] == 0;
+      if (id || sh) {
+        const float32x2_t v01 = vset_lane_f32(1.0f, vdup_n_f32(0.0f), 1);
+        const auto direct_h2 = [&]<bool kSwapHalves>() {
+          constexpr u32 kEff = kSwapHalves ? (kEndian ^ 3u) : kEndian;
+          for (u32 v = 0; v < count; ++v, src += src_stride, dst += dst_stride) {
+            const u32 w = LoadGuestWord<kEff>(src);
+            if (HalvesFinite(w)) [[likely]] {
+              const float32x4_t f = vcvt_f32_f16(vreinterpret_f16_u32(vdup_n_u32(w)));
+              vst1q_u8(dst, vreinterpretq_u8_f32(vcombine_f32(vget_low_f32(f), v01)));
+            } else {
+              const float out[4] = {HalfToFloat(u16(w)), HalfToFloat(u16(w >> 16)), 0.0f, 1.0f};
+              std::memcpy(dst, out, 16);
+            }
+          }
+        };
+        if (sh)
+          direct_h2.template operator()<true>();
+        else
+          direct_h2.template operator()<false>();
+        break;
+      }
+    }
+#endif
     expand([&](const u8 *p, float c[6]) {
       const u32 w = word(p, 0);
 #if defined(__aarch64__)
@@ -480,6 +581,36 @@ void ExpandElement(const HostVertexElement &e, const u8 *src, u32 src_stride, u8
     });
     break;
   case k16_16_16_16_Float:
+#if defined(__aarch64__)
+    {
+      const bool id = (type.swizzle[0] == 0 && type.swizzle[1] == 1 &&
+                       type.swizzle[2] == 2 && type.swizzle[3] == 3);
+      const bool sh = (type.swizzle[0] == 1 && type.swizzle[1] == 0 &&
+                       type.swizzle[2] == 3 && type.swizzle[3] == 2);
+      if (id || sh) {
+        const auto direct_h4 = [&]<bool kSwapHalves>() {
+          constexpr u32 kEff = kSwapHalves ? (kEndian ^ 3u) : kEndian;
+          for (u32 v = 0; v < count; ++v, src += src_stride, dst += dst_stride) {
+            const u32 w0 = LoadGuestWord<kEff>(src);
+            const u32 w1 = LoadGuestWord<kEff>(src + 4);
+            if (HalvesFinite(w0) && HalvesFinite(w1)) [[likely]] {
+              const uint32x2_t words = vset_lane_u32(w1, vdup_n_u32(w0), 1);
+              vst1q_u8(dst, vreinterpretq_u8_f32(vcvt_f32_f16(vreinterpret_f16_u32(words))));
+            } else {
+              const float out[4] = {HalfToFloat(u16(w0)), HalfToFloat(u16(w0 >> 16)),
+                                    HalfToFloat(u16(w1)), HalfToFloat(u16(w1 >> 16))};
+              std::memcpy(dst, out, 16);
+            }
+          }
+        };
+        if (sh)
+          direct_h4.template operator()<true>();
+        else
+          direct_h4.template operator()<false>();
+        break;
+      }
+    }
+#endif
     expand([&](const u8 *p, float c[6]) {
       const u32 w0 = word(p, 0), w1 = word(p, 1);
 #if defined(__aarch64__)
@@ -860,12 +991,16 @@ void ConvertVertices(const HostVertexElement *elements, u32 element_count, u32 h
   bool copy_only = true, same_layout = host_stride_in == guest_stride && guest_stride % 4 == 0;
   bool finite_elements = false;  // renut-ultimate (audit, 2026-11-07)
   bool all_halves = element_count != 0;  // Port 642: every element a Copy32 swapping its halves
+  bool mixed_copy32 = element_count != 0 && guest_stride > 0 && guest_stride <= 128;
   for (const HostVertexElement &element : stream_elements) {
     const bool finite = element.conversion == ElementConversion::Copy32Finite;
+    const bool copy_word = element.conversion == ElementConversion::Copy32 || finite;
     finite_elements |= finite;
-    copy_only &= (element.conversion == ElementConversion::Copy32 || finite) && !element.swap_halves;
+    copy_only &= copy_word && !element.swap_halves;
     same_layout &= element.host_offset == element.guest_offset;
     all_halves &= element.conversion == ElementConversion::Copy32 && element.swap_halves;
+    mixed_copy32 &= copy_word && (element.host_offset % 4 == 0) && (element.host_size % 4 == 0) &&
+                    (element.host_offset + element.host_size <= host_stride_in);
   }
   if (all_halves && same_layout && banjo::renut_gpu::VertexHalvesOnePassOn()) {
     SwapWords(guest, host, size_t(vertex_count) * guest_stride / 4, endian ^ 3u);
@@ -888,16 +1023,18 @@ void ConvertVertices(const HostVertexElement *elements, u32 element_count, u32 h
   }
   // renut-ultimate (audit, 2026-11-07): port 15's finite single floats leave the stream the one-pass swap below when none of
   // the draw's vertices has a word FiniteWords would change (the chunked path otherwise, which applies it).
-  if (copy_only && same_layout && finite_elements) {
+  if ((copy_only || mixed_copy32) && same_layout && finite_elements) {
     for (const HostVertexElement &element : stream_elements) {
       if (element.conversion == ElementConversion::Copy32Finite &&
           !ElementAllFinite(guest + element.guest_offset, guest_stride, vertex_count, endian)) {
         copy_only = false;
+        mixed_copy32 = false;
         break;
       }
     }
   } else if (finite_elements) {
     copy_only = false;
+    mixed_copy32 = false;
   }
   // Swapping the halves after any endian swap is the endian mode ^ 3
   // (8in32 <-> 8in16, none <-> 16in32).
@@ -909,6 +1046,79 @@ void ConvertVertices(const HostVertexElement *elements, u32 element_count, u32 h
     SwapWords(guest, host, size_t(vertex_count) * guest_stride / 4, endian);
     return;
   }
+#if defined(__aarch64__)
+  // Wave 46: 1-pass NEON table permute for same-layout Copy32 streams mixing swap_halves elements.
+  // Eliminates 5-8 element passes in CopyElementWords and the intermediate 16KB chunk memcpy.
+  if (mixed_copy32 && same_layout && banjo::renut_gpu::NeonSwapOn()) {
+    u32 swap_halves_mask = 0;
+    for (const HostVertexElement &element : stream_elements) {
+      if (element.swap_halves) {
+        const u32 start_dw = element.host_offset / 4u;
+        const u32 count_dw = element.host_size / 4u;
+        for (u32 d = 0; d < count_dw; ++d)
+          swap_halves_mask |= (1u << (start_dw + d));
+      }
+    }
+    const u32 dwords = guest_stride / 4u;
+    const u32 period = (guest_stride % 16u == 0u) ? 1u : ((guest_stride % 8u == 0u) ? 2u : 4u);
+    const u32 block_bytes = period * guest_stride;
+    const u32 num_q = block_bytes / 16u;
+    const u32 base_endian = endian & 3u;
+    uint8x16_t tbl[32];
+    for (u32 q = 0; q < num_q; ++q) {
+      alignas(16) u8 idx[16];
+      for (u32 j = 0; j < 4u; ++j) {
+        const u32 d = (q * 4u + j) % dwords;
+        const u32 mode = ((swap_halves_mask >> d) & 1u) ? (base_endian ^ kSwapHalves) : base_endian;
+        const u8 b = u8(j * 4u);
+        if (mode == 1u) {
+          idx[b + 0] = b + 1; idx[b + 1] = b + 0; idx[b + 2] = b + 3; idx[b + 3] = b + 2;
+        } else if (mode == 2u) {
+          idx[b + 0] = b + 3; idx[b + 1] = b + 2; idx[b + 2] = b + 1; idx[b + 3] = b + 0;
+        } else if (mode == 3u) {
+          idx[b + 0] = b + 2; idx[b + 1] = b + 3; idx[b + 2] = b + 0; idx[b + 3] = b + 1;
+        } else {
+          idx[b + 0] = b + 0; idx[b + 1] = b + 1; idx[b + 2] = b + 2; idx[b + 3] = b + 3;
+        }
+      }
+      tbl[q] = vld1q_u8(idx);
+    }
+    const u32 full_blocks = vertex_count / period;
+    const u8 *s = guest;
+    u8 *d = host;
+    for (u32 b = 0; b < full_blocks; ++b, s += block_bytes, d += block_bytes) {
+      for (u32 q = 0; q < num_q; ++q)
+        vst1q_u8(d + q * 16u, vqtbl1q_u8(vld1q_u8(s + q * 16u), tbl[q]));
+    }
+    const u32 tail_verts = vertex_count % period;
+    for (u32 v = 0; v < tail_verts; ++v, s += guest_stride, d += host_stride_in) {
+      for (u32 dw = 0; dw < dwords; ++dw) {
+        const u32 mode = ((swap_halves_mask >> dw) & 1u) ? (base_endian ^ kSwapHalves) : base_endian;
+        u32 val;
+        std::memcpy(&val, s + dw * 4u, 4);
+        val = SwapDword(val, mode);
+        std::memcpy(d + dw * 4u, &val, 4);
+      }
+    }
+    if (banjo::renut_gpu::StoreCardsVerifyOn()) [[unlikely]] {
+      static std::vector<u8> scratch;
+      scratch.assign(size_t(vertex_count) * host_stride_in, 0);
+      bool same = true;
+      for (const HostVertexElement &element : stream_elements) {
+        CopyElementWords(guest + element.guest_offset, guest_stride, scratch.data() + element.host_offset,
+                         host_stride_in, vertex_count, element.host_size / 4,
+                         element.swap_halves ? (endian ^ kSwapHalves) : endian);
+        for (u32 v = 0; v < vertex_count && same; ++v)
+          same = std::memcmp(scratch.data() + size_t(v) * host_stride_in + element.host_offset,
+                             host + size_t(v) * host_stride_in + element.host_offset, element.host_size) == 0;
+      }
+      static uint32_t logged = 0;
+      if (!same && logged++ < 8)
+        RGPU_WARN("mixed_copy32: one pass differs from chunked element conversion");
+    }
+    return;
+  }
+#endif
   // One element of every vertex at a time, each in a loop with its format and
   // endian mode fixed: deciding them per vertex cost more than the conversion.
   // A chunk of vertices is built in cache and then copied out in one go: the
