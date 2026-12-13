@@ -44,7 +44,7 @@
 >
 > Verify your files against [Verified File Sizes & Checksums](#verified-file-sizes--checksums) below.
 
-Copy the release package contents to `sdmc:/switch/watchdogs-nx/`, then copy your extracted Xbox 360 **Watch Dogs** game files (Disc 2 play disc + Disc 1 installation data) and Title Update 1 into `sdmc:/switch/watchdogs-nx/`:
+Copy the release package contents to `sdmc:/switch/watchdogs-nx/`, then copy your extracted Xbox 360 **Watch Dogs** game discs into `disc1/` (install disc) and `disc2/` (play disc) directly beside `watchdogs_nx.nro`, along with Title Update 1 (`Update/`):
 
 ```text
 sdmc:/switch/watchdogs-nx/
@@ -53,8 +53,8 @@ sdmc:/switch/watchdogs-nx/
   deko3d_glsl.bin            <- Pre-translated GLSL shader package (13,964 shaders)
   deko3d_shaders.bin         <- Precompiled Maxwell DKSH shader cache
   deko3d_shaders.bin.idx     <- Precompiled shader cache index
-  game/                      <- Xbox 360 Disc 2 play disc (game.xex, default.xex, early_loc.xml, ...)
-  disc1/                     <- Xbox 360 Disc 1 install disc (installation1/, installation2/)
+  disc1/                     <- Xbox 360 Disc 1 install disc (installation1/, installation2/, default.xex)
+  disc2/                     <- Xbox 360 Disc 2 play disc (game.xex, default.xex, early_loc.xml, ...)
   Update/                    <- Place raw TU1 STFS package (tu00000003_00000000) or extracted TU1 files (disc001/game.xex)
   dlc/                       <- Optional: place raw Watch Dogs Xbox 360 STFS DLC packages here
 ```
@@ -85,7 +85,7 @@ sdmc:/switch/watchdogs-nx/
 
 Watch Dogs on Xbox 360 ships across two discs plus Title Update 1 (`555308B7`):
 
-- **Multi-Disc Mounting (`disc1` + `game`):** Place Disc 2 (the play disc containing `game.xex` and `early_loc.xml`) in `sdmc:/switch/watchdogs-nx/game/`, and Disc 1's `installation1/` and `installation2/` folders under `sdmc:/switch/watchdogs-nx/disc1/` (or directly inside `game/`). On startup, the runtime automatically mounts `installation1/` and `installation2/` to `\Device\Harddisk0\Partition1`.
+- **Multi-Disc Mounting (`disc1/` + `disc2/`):** Place Disc 1's install data (`installation1/`, `installation2/`) in `sdmc:/switch/watchdogs-nx/disc1/` and Disc 2 (the play disc containing `game.xex` and `early_loc.xml`) in `sdmc:/switch/watchdogs-nx/disc2/` right beside `watchdogs_nx.nro`. On startup, the runtime automatically mounts `installation1/` and `installation2/` to `\Device\Harddisk0\Partition1`.
 - **Required Title Update (`Update/`):** **Title Update 1 (TU1 — `tu00000003_00000000`, `17.14 MiB`, Title ID `555308B7` / Media ID `3547CA94`)**. Copy either the raw TU1 STFS package (`tu00000003_00000000`) or extracted TU1 files (`disc001/game.xex`) into `sdmc:/switch/watchdogs-nx/Update/`.
 - **Supported Optional DLC (`dlc/`):** Copy any raw Xbox 360 STFS DLC packages (**`Watch Dogs - Bad Blood [Part 1]`**, **`Watch Dogs - Bad Blood [Part 2]`**, **`Watch Dogs - Digital Trip Conspiracy!`**, **`Watch Dogs - Season pass`**, **`Watch Dogs - ULC Pack`**) into `sdmc:/switch/watchdogs-nx/dlc/`.
 - **Automatic First-Boot Installer:** On launch, the built-in startup installer (`watchdogs_startup_overlay.cpp`) scans `Update/` and `dlc/`, extracts and verifies all packages, writes the required content headers under `555308B7`, and deletes processed raw STFS files once verified to save SD space (set `watchdogs_keep_stfs = true` to keep source packages).
@@ -102,7 +102,7 @@ Use the tables below to verify that your release files and patched Xbox 360 exec
 
 | File | Size | SHA-256 | MD5 |
 | --- | --- | --- | --- |
-| `watchdogs-nx-v1.0.0.zip` | `308,361,267 B` (`294.08 MiB`) | `19a20a6cbdfb3f997e0ccfeba616637e618c9315ba29a39006187228919ba7ed` | `704f918a64b77e8e8ec2aa18e1121901` |
+| `watchdogs-nx-v1.0.0.zip` | `308,361,777 B` (`294.08 MiB`) | `c858fac787c68c9641731a1fb0ee467be2de5bf35834aa1586dfeec2044bdab1` | `c898e316ab183e356dd717c1e3f54f61` |
 | `watchdogs_nx.nro` (PGO + LTO) | `185,106,485 B` (`176.53 MiB`) | `6cbe25067bc3ccf4f7690238dec3a36dd28a8d4e7eda8d099f6936edbc05ff93` | `4a752116fec00b020c7ff7d280123d16` |
 | `watchdogs_nx.toml` | `5,725 B` | `8c08c7d27f24a7a28dfeed01b081cafd49c4e5f2bb4312734dcf8b0f09dbefa6` | `42aac9d22e0b09d201bbf0bf4bd0ce16` |
 | `deko3d_glsl.bin` (`13,964` shaders) | `59,325,792 B` (`56.58 MiB`) | `549e5c67e3211c3f5c06be889c2a9615f7330ab21efa0754006883e18bf78bb2` | `0cfe1c84cc8860120b5766b1c64bbccf` |
@@ -111,14 +111,14 @@ Use the tables below to verify that your release files and patched Xbox 360 exec
 
 </div>
 
-### Tested Base Executables (`disc1/`, `game/`) & Required Title Update (`Update/`)
+### Tested Base Executables (`disc1/`, `disc2/`) & Required Title Update (`Update/`)
 
 <div align="center">
 
 | File | Version / ID | Size | SHA-256 | MD5 |
 | --- | --- | --- | --- | --- |
-| `game/game.xex` | Base Disc 2 (`555308B7` / `3547CA94`) | `13,598,720 B` (`12.97 MiB`) | `2a003e7cd7e06b2da2d8faf371dff24e404c37ca5705cc196a61c03f242cd0c9` | `10ae5e367d124ba68ae89b1828519457` |
-| `game/default.xex` | Base Disc 2 Launcher (`555308B7`) | `2,007,040 B` (`1.91 MiB`) | `a0e77d0a69f76ba2150777a3834f04e08c4f78285a48c9384b5a53353d91dc83` | `09bc76475f03b771c838a033d0957c62` |
+| `disc2/game.xex` | Base Disc 2 (`555308B7` / `3547CA94`) | `13,598,720 B` (`12.97 MiB`) | `2a003e7cd7e06b2da2d8faf371dff24e404c37ca5705cc196a61c03f242cd0c9` | `10ae5e367d124ba68ae89b1828519457` |
+| `disc2/default.xex` | Base Disc 2 Launcher (`555308B7`) | `2,007,040 B` (`1.91 MiB`) | `a0e77d0a69f76ba2150777a3834f04e08c4f78285a48c9384b5a53353d91dc83` | `09bc76475f03b771c838a033d0957c62` |
 | `disc1/default.xex` | Base Disc 1 Installer (`555308B7`) | `2,007,040 B` (`1.91 MiB`) | `ec2a2e0507d1bd882625150dce0b4ab13fcfc6647ef5a48f7f37deb4acd34d81` | `e51379f2c3c9a99994b7f9e21a836f2f` |
 | `Update/tu00000003_00000000` | Title Update 1 (`555308B7` / `3547CA94`) | `17,977,344 B` (`17.14 MiB`) | `5ac790737c6f34520ad04eeaa796d76f5f1a927c2a76e88fbd82dcd449ca8efe` | `5875a90eceaff42271def4f8ab25c055` |
 | `Update/disc001/game.xex` | Extracted TU1 Patched Executable (`555308B7`) | `13,619,200 B` (`12.99 MiB`) | `10317dbc0ef008f29fd820ed4e5a16442922848efc1257c6d4f8f7fd6a064c59` | `1da53e68583be32d10ad92a677cc2d8d` |
