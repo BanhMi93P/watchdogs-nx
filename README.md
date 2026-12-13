@@ -102,6 +102,7 @@ Use the tables below to verify that your release files and patched Xbox 360 exec
 
 | File | Size | SHA-256 | MD5 |
 | --- | --- | --- | --- |
+| `watchdogs-nx-v1.0.0.zip` | `308,361,267 B` (`294.08 MiB`) | `19a20a6cbdfb3f997e0ccfeba616637e618c9315ba29a39006187228919ba7ed` | `704f918a64b77e8e8ec2aa18e1121901` |
 | `watchdogs_nx.nro` (PGO + LTO) | `185,106,485 B` (`176.53 MiB`) | `6cbe25067bc3ccf4f7690238dec3a36dd28a8d4e7eda8d099f6936edbc05ff93` | `4a752116fec00b020c7ff7d280123d16` |
 | `watchdogs_nx.toml` | `5,725 B` | `8c08c7d27f24a7a28dfeed01b081cafd49c4e5f2bb4312734dcf8b0f09dbefa6` | `42aac9d22e0b09d201bbf0bf4bd0ce16` |
 | `deko3d_glsl.bin` (`13,964` shaders) | `59,325,792 B` (`56.58 MiB`) | `549e5c67e3211c3f5c06be889c2a9615f7330ab21efa0754006883e18bf78bb2` | `0cfe1c84cc8860120b5766b1c64bbccf` |
