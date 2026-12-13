@@ -1,157 +1,232 @@
-<h1 align=center>renut_nx_ultimate_base</h1>
+<p align="center">
+  <a href="https://ko-fi.com/banhmi93p"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support me on Ko-fi"></a>
+</p>
 
-<p align=center>The Renut renderer for Nintendo Switch ports of Xbox 360 games, with every universal fix and optimisation of the ports so far in one place.</p>
+<div align=center>
 
-Each Switch port of an Xbox 360 game here (Banjo-Kazooie: Nuts & Bolts, Kameo, Halo 3, Viva Piñata, Ridge Racer 6, Sonic &
-All-Stars Racing Transformed, Blur, Pac-Man CE DX, Bangai-O HD and the others) carries its own copy of
-[reNut](https://github.com/masterspike52/reNut)'s Direct3D-level renderer on deko3d, and each copy fixed things the others
-never met. This repository puts them together: [katamari-nx](https://github.com/ChanseyIsTheBest/katamari-nx) 1.0.1 with
-the universal fixes and optimisations of the other ports applied to it, port by port, each with its source, its tests and
-its switch. A new port starts from here instead of from one game's copy.
-
-> [!NOTE]
-> As checked in, this builds **Beautiful Katamari**: the game layer (code generation manifest, hooks, keys, hand-written
-> functions) is katamari-nx's. The renderer, the shader translator, plume, the SDK and the tools are the shared part. You
-> need your own copy of a game to build anything; this repository holds no game files and no code generated from a game.
-
-## What's in it
-
-Every fix, with its source port and commit, the evidence for it, how it was tested here and its switch, is in
-[docs/ultimate-fixes.md](docs/ultimate-fixes.md); [docs/changelog.md](docs/changelog.md) has one line per port. In short:
-
-<div align="center">
-
-| Area | What the base has | From |
-| --- | --- | --- |
-| Clipping, geometry, depth | the user clip enable at every command list, the game's clip plane for every vertex shader, both cull bits, vertex kill only when every vertex is killed; strip restarts, export-only shaders, finite vertex floats, missing inputs; the game's depth bias, compressed depth decompressed before a read, the EDRAM depth restore; `invariant gl_Position` so depth-equal passes cover the same pixels | rr6-nx, kameo-nx, vivapinata-nx, keflings-nx, halo3-nx, sasrt-nx, dishonored-nx |
-| Textures, targets, resolves | the fetch constant over SetTexture's pointer, fetch signs, exponents and integer formats, volumes, DXT3A; Kameo's hand-overs, gamma targets, 16-bit fixed targets, one EDRAM view through another, resolves that keep their target, occlusion queries; the 7e3 clamp; zero-level textures watched until their data comes | rr6-nx, kameo-nx, halo3-nx, sasrt-nx, vivapinata-nx, blur-nx, dishonored-nx |
-| Command buffers, memexport | replays inheriting the running device, recorded shader binds, memexport in place, tiles run once for every predicated tile | halo3-nx, sasrt-nx, vivapinata-nx |
-| Shader translator and passes | each fetch's own filters and LOD bias, the cube op, tessellation, indexed literals, raw vertex fetch; the fetch spec, plain fetches, the shader rounds (GPU items with in-run A/B targets), early alpha kill, the vertex fetch types | vivapinata-nx, kameo-nx, sasrt-nx, banjo-nx, feedingfrenzy-nx, dishonored-nx |
-| Renderer speed | small captures, the stream cache, NEON delta masks, the texture memo, specialised pipelines, resolves skipped or copied, the render queue as a lock-free ring, dynamic resolution, SMAA | bangaio-nx, kameo-nx, sasrt-nx, vivapinata-nx, sa2-nx, dishonored-nx |
-| Generated code and machine copies | the post-codegen passes (flush-mode flow, single floats, vector forms, dcbz as DC ZVA, stack forwarding); machine copies of hot functions in place, with whole-program register liveness and a guard that compares them with the original | banjo-nx, sa2-nx, sasrt-nx, blur-nx, katamari-nx |
-| Memory, threads, audio, SDK | a memory governor, guest thread stacks pooled (8 MB each), the SDK in the Switch's LTO and PGO, event waits on an address, lock-free XMA kicks (off), the XMA frame cache, rumble, guest sign-in for players 2-4, the time asleep not reaching the game, multi-disc games, LZ4-packed game files | sasrt-nx, blur-nx, feedingfrenzy2-nx, mk9-nx, ds3-nx, LostOdysseyRecomp |
+<img src="tools/switch/icon/watchdogs_icon.jpg" alt="Watch Dogs" width="30%">
 
 </div>
 
-Each fix keeps its source port's switch name. Nearly all are on by default; [docs/off-by-default.md](docs/off-by-default.md)
-lists the ones that are not and why (a fix one game needs that breaks another's picture, a faster form that is not exact,
-a speed-up the console measured as slower, a trial). Any of them can be set from a game's toml.
+<h1 align=center>Watch Dogs — Nintendo Switch (deko3d)</h1>
 
-## Defaults a new port settles
+<p align=center>Static recompilation of <b>Watch Dogs (Xbox 360, TU1, Title ID <code>555308B7</code>)</b> running natively on Nintendo Switch via <b>ReXGlue</b> and <b>reNut's deko3d backend</b> (<code>watchdogs_nx.nro</code>), built with <b>ARM64 LTO</b> and real <b>on-console Switch PGO</b>.</p>
 
-- **SMAA is on** (`banjo_renut_smaa`) but runs only right after the draw whose pixel shader is listed in
-  `banjo_renut_smaa_after_ps`: until a game lists its own final composite (the last full-screen draw before the HUD), the
-  10 s log line says "SMAA ... 0 frames". `banjo_renut_diag_draw_log_s` logs a frame's draws to find it.
-- **MSAA is off** (`msaa_level` 1). A game's own sample count changes its picture: the port's decision.
-- **The keys of off-by-default.md section 1** fix one game's picture and break another's: a game turns one on only after
-  its own comparison shows the same fault.
-- **The machine copies' register liveness** relies on the 360 calling convention: check it on the game with
-  `tools/cc_entry_census.py` and `tools/cc_exit_census.py` ([docs/building.md](docs/building.md)).
-- **Guest thread stacks are 8 MB** (`switch_guest_stack_mb`); a game with deep recursion sets 16.
-- **Translator and pass changes** take effect when the game's shader package is made again; before a console
-  measurement, build its DKSH cache (`tools/deko3d_variant_cache.py`) so a first run does not compile while it draws.
+> [!NOTE]
+> **You need your own copy of the game.** This repository contains no game files, no shaders, and no recompiled code generated from the game. Everything derived from your copy is generated on your own PC when building.
 
-## State
+---
 
-> [!WARNING]
-> **The base itself (Beautiful Katamari) has not run on a real console.** Ridge Racer 6 has, on the base
-> (2026-11-08: [docs/ultimate-fixes.md](docs/ultimate-fixes.md), "Ridge Racer 6 on the console"), and most later
-> ports carry their source port's console measurements.
+## Table of Contents
 
-- Every port builds for the Switch (the everyday NRO, a guard NRO and an LTO + PGO NRO) and for the PC.
-- Each was tested here with Beautiful Katamari: the PC verify (the CPU verify and the guard on every machine copy:
-  0 differences), Ryujinx runs, the shader difftests for the shader passes, as its row in ultimate-fixes.md says. Menus,
-  the hub and a new game through to the practice room run with no errors logged, and the Switch build's picture matches
-  the PC's.
-- Katamari does not record command buffers, use memexport, draw 7e3 targets or bind textures by fetch constant alone, so
-  the fixes for those are only build-tested here; their source ports tested them.
-- The PGO profile in `pgo/` is katamari-nx 1.0.0's (the hooked form, no SDK counts); `pgo-inplace/` (the in-place copies'
-  profile) is empty: a port trains its own.
+1. [How to Install](#how-to-install)
+2. [Sphaira 39-Bit NSP Forwarder & 4-Core Unlock](#sphaira-39-bit-nsp-forwarder--4-core-unlock)
+3. [Multi-Disc Setup, Title Update (TU1) & Optional DLC Installer](#multi-disc-setup-title-update-tu1--optional-dlc-installer)
+4. [Verified File Sizes & Checksums](#verified-file-sizes--checksums)
+5. [Controls (Nintendo Switch)](#controls-nintendo-switch)
+6. [In-Game Settings Menu & Graphics Tuning](#in-game-settings-menu--graphics-tuning)
+7. [Performance, Clocks & Recommended Overclock](#performance-clocks--recommended-overclock)
+8. [How It Works](#how-it-works)
+9. [Build](#build)
+10. [Contributors](#contributors)
+11. [Legal](#legal)
 
-## Starting a port from it
+---
 
-[docs/porting-a-360-game-prompt.md](docs/porting-a-360-game-prompt.md) is the whole order of work, as a prompt for a
-coding-agent session. In short:
+## How to Install
 
-1. Swap the game layer: `app/renut_manifest.toml` (the code generation config), the game's keys and fixes
-   (`app/src/katamari_*`, `app/src/cpu/hot`), its tomls (`app/katamari_switch*.toml`, `tools/make_katamari_tomls.py`,
-   `dist/switch/katamari-nx`) and its icon.
-2. Bind the D3D hooks to your game's own functions. They are bound to Katamari's addresses (XDK 2.0.5632); a game on
-   another XDK needs its own device layout ([docs/xdk-notes.md](docs/xdk-notes.md) has what ports at XDK 2.0.11164 met).
-   Some hook bodies wait for a game's own function ([docs/ultimate-fixes.md](docs/ultimate-fixes.md), "Needs the game's
-   own function address").
-3. Build as [docs/building.md](docs/building.md) describes: the PC build first (it runs the code generator and the
-   post-codegen steps, and builds the shader translator), then the shaders, then the NRO; then the tests.
-4. Settle the defaults above, then make its web installer from
-   [renut_nx_ultimate_installer](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_installer).
+> [!IMPORTANT]
+> **Required Xbox 360 Game Version:** You must use a retail Xbox 360 copy of **Watch Dogs (Title ID `555308B7`)** with **Title Update 1 (TU1)** applied / extracted (`game.xex` patched to TU1). Verify your files against [Verified File Sizes & Checksums](#verified-file-sizes--checksums) below.
+
+Copy the release package contents to `sdmc:/switch/watchdogs-nx/`, then copy your extracted Xbox 360 **Watch Dogs** game files (Disc 2 play disc + Disc 1 installation data) into `sdmc:/switch/watchdogs-nx/`:
+
+```text
+sdmc:/switch/watchdogs-nx/
+  watchdogs_nx.nro           <- Main Switch executable (ARM64 LTO + on-console PGO)
+  watchdogs_nx.toml          <- Tuned Nintendo Switch configuration
+  deko3d_glsl.bin            <- Pre-translated GLSL shader package (13,964 shaders)
+  deko3d_shaders.bin         <- Precompiled Maxwell DKSH shader cache
+  deko3d_shaders.bin.idx     <- Precompiled shader cache index
+  game/                      <- Xbox 360 Disc 2 play disc (game.xex, early_loc.xml, worlds/, ...)
+  disc1/                     <- Xbox 360 Disc 1 install disc (installation1/, installation2/)
+  Update/                    <- Optional: raw TU1 STFS package or extracted TU1 files (disc001/game.xex)
+  dlc/                       <- Optional: raw Watch Dogs Xbox 360 STFS DLC packages
+```
+
+> [!NOTE]
+> Release distributions **do not** need any `pgo/` folder or `.stream` files on your Switch SD card — PGO branch counts from real Switch gameplay are already compiled directly into `watchdogs_nx.nro`. You can toggle overlays, frame caps, or diagnostics anytime from the in-game menu (**`+` + `−`**).
+
+---
+
+## Sphaira 39-Bit NSP Forwarder & 4-Core Unlock
+
+**Album applet mode does not have enough memory.** Launch the port via a **39-bit NSP forwarder created with Sphaira** (recommended — unlocks 4-core CPU mode) or full-RAM Title Takeover (`R` + launch any installed game -> hbmenu, 3 cores).
+
+### Step-by-Step Sphaira Setup (39-Bit + 4-Core Unlock)
+
+1. Open **Sphaira** on your Nintendo Switch (via Title Takeover or Homebrew Menu).
+2. Navigate to `sdmc:/switch/watchdogs-nx/` and select `watchdogs_nx.nro`.
+3. Open **Options -> Install Forwarder** (NSP forwarder creator):
+   - Make sure **39-bit address space** is enabled (required for Xbox 360 guest memory mapping).
+   - Set the title name (e.g. `Watch Dogs`) and install to your Home Menu.
+4. **Activate 4-Core Mode (Two-Launch Flow):**
+   - `watchdogs_nx.toml` ships with `four_core_mode = true` and `banjo_system_core = 1`.
+   - **1st launch:** Start the forwarder from the Home Menu. The runtime detects its forwarder Title ID and automatically writes `sdmc:/atmosphere/contents/<ForwarderTitleID>/exefs/main.npdm` granting access to CPU Cores `0–3`.
+   - **Close and relaunch once:** Exit the app and launch the forwarder a **2nd time** so Atmosphère loads the newly written `main.npdm`.
+   - All launches from the 2nd launch onward run across **4 CPU cores** (`Main XThread` on Core `0`, `renut render` on Core `1`, Disrupt worker threads across Cores `0–3` via `0xF@2` / `0xE@3`, and `rnbg ring cleaner` / XMA / system threads balanced without starving the main threads).
+   - *Note:* If you launch through standard hbmenu / Title Takeover instead of a Sphaira forwarder, the port still runs in 3-core mode.
+
+---
+
+## Multi-Disc Setup, Title Update (TU1) & Optional DLC Installer
+
+Watch Dogs on Xbox 360 ships across two discs plus Title Update 1 (`555308B7`):
+
+- **Multi-Disc Mounting (`disc1` + `game`):** Place Disc 2 (the play disc containing `game.xex` and `early_loc.xml`) in `sdmc:/switch/watchdogs-nx/game/`, and Disc 1's `installation1/` and `installation2/` folders under `sdmc:/switch/watchdogs-nx/disc1/` (or directly inside `game/`). On startup, the runtime automatically mounts `installation1/` and `installation2/` to `\Device\Harddisk0\Partition1`.
+- **Title Update (TU1) & Optional DLC Installer:** Copy raw Xbox 360 STFS Title Update (`Update/`) or Marketplace DLC (`dlc/`) packages into `sdmc:/switch/watchdogs-nx/Update/` and `sdmc:/switch/watchdogs-nx/dlc/`. On boot, the built-in startup installer (`watchdogs_startup_overlay.cpp`) automatically extracts and verifies packages, writes the required content headers under `555308B7`, and removes processed raw STFS files once verified (set `watchdogs_keep_stfs = true` to keep source packages).
+
+---
+
+## Verified File Sizes & Checksums
+
+Use the tables below to verify that your release files and patched Xbox 360 executable match the tested build.
+
+### Release Distribution Files (`switch/watchdogs-nx/`)
+
+<div align="center">
+
+| File | Size | SHA-256 | MD5 |
+| --- | --- | --- | --- |
+| `watchdogs_nx.nro` (PGO + LTO) | `185,106,485 B` (`176.53 MiB`) | `6cbe25067bc3ccf4f7690238dec3a36dd28a8d4e7eda8d099f6936edbc05ff93` | `4a752116fec00b020c7ff7d280123d16` |
+| `watchdogs_nx.toml` | `5,650 B` | `be54d6411d50880f1bca36665121eb7e1330c6181070649c9683f1c8d6a443b8` | `74a75ab1b7c1520e2c2ca378d93839f3` |
+| `deko3d_glsl.bin` (`13,964` shaders) | `59,325,792 B` (`56.58 MiB`) | `549e5c67e3211c3f5c06be889c2a9615f7330ab21efa0754006883e18bf78bb2` | `0cfe1c84cc8860120b5766b1c64bbccf` |
+| `deko3d_shaders.bin` (Maxwell DKSH) | `556,632,888 B` (`530.85 MiB`) | `81240b2bb22b07d83d3b0f3817116f116d40b91032933f499a8b357df15b5a24` | `b68eed2e1ee8a84ef64379bece21a590` |
+| `deko3d_shaders.bin.idx` | `778,704 B` (`0.74 MiB`) | `a608fcb8d214109f1b4f9a4f340164bb39b17370557deeb650acc777c4754fd8` | `1d18bed77aefbd22c6d4ab29f393f375` |
+
+</div>
+
+### Tested Xbox 360 Executable (`game/game.xex`)
+
+<div align="center">
+
+| File | Version / Title ID | Size | SHA-256 | MD5 |
+| --- | --- | --- | --- | --- |
+| `game/game.xex` | Title Update 1 (`555308B7`) | `13,619,200 B` (`12.99 MiB`) | `10317dbc0ef008f29fd820ed4e5a16442922848efc1257c6d4f8f7fd6a064c59` | `1da53e68583be32d10ad92a677cc2d8d` |
+
+</div>
+
+---
+
+## Controls (Nintendo Switch)
+
+Controls default to Nintendo Switch button lettering in menus (`input_xbox_layout = false`) while preserving ergonomic Xbox 360 trigger/stick gameplay mapping, and every button can be customized live in `+` + `−` -> `P1`.
+
+<div align="center">
+
+| Switch Input | Menu / Pause Screen | In-Game Action (On Foot / Driving) |
+| --- | --- | --- |
+| **`A`** *(Right)* | Confirm / Select | Take Cover / Handbrake |
+| **`B`** *(Bottom)* | Back / Cancel | Vault / Climb / Interact |
+| **`Y`** *(Left)* | `X`-slot prompt | Reload / Enter-Exit Vehicle |
+| **`X`** *(Top)* | `Y`-slot prompt | **Profiler / Hack / Blackout** |
+| **`ZL`** / **`ZR`** | Page / Trigger | Aim Down Sights / Reverse & Brake — Fire / Accelerate |
+| **`L`** / **`R`** | Tab / Bumper | Weapon Wheel / Focus / Look Back & Throw Gadget |
+| **Left Stick (`LS` click)** | — | Sprint / Horn |
+| **Right Stick (`RS` click)** | — | Takedown / Camera Center |
+| **D-Pad** | Navigation | Smartphone / Car-on-Demand / Songs / Gadgets |
+| **`+` (Plus)** | Pause / Confirm | Pause Menu |
+| **`−` (Minus)** | — | Chicago Map |
+| **`+` + `−`** *(Hold together)* | **Open / Close In-Game Settings Menu** | **Open / Close In-Game Settings Menu** |
+
+</div>
+
+> [!TIP]
+> You can switch between **Switch** and **Xbox** face labels, enable **Sideways Joy-Con**, or change the menu combo anytime under **`+` + `−`** -> **`Settings`**.
+
+---
+
+## In-Game Settings Menu & Graphics Tuning
+
+Hold **`+` + `−`** at any time to open the live overlay menu (saved automatically to `watchdogs_nx.toml`).
+
+- **Display & Scaling (`960x540` 3D + Native `720p` UI):** Release `watchdogs_nx.toml` renders the 3D scene at **`960x540`** (`banjo_renut_render_height_handheld = 540`, `banjo_renut_render_height_docked = 540`) while keeping all HUD/UI/map crisp at native **`1280x720`** (`watchdogs_renut_keep_720p_ui = true`, `asura_renut_scale_without_composite_list = true`).
+- **Performance Preset & Full GI Preservation (`watchdogs_perf_preset = "performance"`):** Tunes Disrupt Engine render distances, LOD scales (`CRenderConfig`), vegetation budgets (`CRealtreeConfig`), traffic/civilian pooling (`CTrafficConfig`, `CCivilianOptimizationSettings`), and physics caps while preserving Watch Dogs' full GI clipmap lighting and real GPU occlusion queries (`renut_occlusion_real = true`).
+- **Framerate Cap & Telemetry:** Choose `Game` / `30 fps` / `60 fps` / `Off`, toggle `Show FPS Counter` / `Show Profiler Overlay`, or adjust live brightness (`ssasr_brightness`).
+
+---
+
+## Performance, Clocks & Recommended Overclock
+
+Measured on Nintendo Switch hardware with the **4-core Sphaira forwarder** and release `watchdogs_nx.nro` (`PGO + LTO`):
+
+<div align="center">
+
+| OC Profile (CPU / GPU / RAM) | Indoors / Interiors | Outdoors (Wide Streets / Crowded City) |
+| --- | --- | --- |
+| **Mild OC (`1224 / 460 / 1300 MHz`)** | **30 FPS** (locked/smooth) | **22–25 FPS** |
+| **Recommended CPU OC (`1428 / 460 / 1300 MHz`)** | **30 FPS** (locked/smooth) | **25–28 FPS** |
+
+</div>
+
+- **Recommended daily clocks:** **`1428 MHz` CPU / `460 MHz` GPU / `1300 MHz` RAM** brings outdoor downtown Chicago driving and wide-view streets up to **25–28 FPS** while maintaining **30 FPS** indoors.
+
+<details>
+<summary>Nintendo Switch Overclocking & Voltage Safety Guide (from switch-oc-suite / EOS)</summary>
+
+Higher GPU and RAM clocks on Switch often require **Nintendo Switch OC Suite / EOS** or **`sys-clk`**:
+- **switch-oc-suite / EOS** (includes undervolt & `1330+ MHz` / `1600 MHz+` RAM & Mariko/Erista tables): [switch-oc-suite](https://github.com/hanai3Bi/Switch-OC-Suite) / [EOS Overclocking Guide](https://www.switch-eos.org/Guide/Overclocking/)
+- **sys-clk:** [RetroNX/sys-clk](https://github.com/retronx-team/sys-clk)
+
+> [!CAUTION]
+> **Overclock at your own risk.** Never exceed safe voltage/frequency limits for your Switch revision (Erista vs Mariko / OLED), monitor battery/SoC temperatures, and remember modded consoles risk bans if connected online without protection.
+
+</details>
+
+---
+
+## How It Works
+
+- **Static Recompilation with ARM64 LTO + On-Console Switch PGO:** [ReXGlue](https://github.com/rexglue/rexglue-sdk) statically recompiles **Watch Dogs TU1 (`game.xex`)** into C++ compiled with **ARM64 LTO**, **`359`** register-localized hot functions (`10` curated + `349` bulk in-place), **Port 755 Game-Code Batch 3** (`dot_merge.py` matrix/dot-product NEON merges, `vec_unaligned_loads.py`, 8-byte `byte_loops.py`, single-pair `ldxr`/`stxr` `interlocked.py`, and `card_groups.py`), and **profile-guided optimization trained directly on Switch hardware** (`894` merged `.gcda` files covering game code, GPU backend, and SDK with `0` coverage mismatches).
+- **Disrupt Engine Native Hooks & Kernels:** Hand-written ARM64/NEON kernels (`watchdogs_hand_natives.h`, `watchdogs_wave38_natives.cpp`) for LZX decompression and hot inner loops, paired with native `CRenderConfig`, `CRealtreeConfig`, `CEngineConfig::CPhysicConfig`, `CTrafficConfig`, and `CCivilianOptimizationSettings` tuning (`device.cpp`).
+- **deko3d GPU Backend & Real Occlusion Queries:** Ships with `13,964` pre-translated GLSL shaders (`deko3d_glsl.bin`) and precompiled Maxwell microcode (`deko3d_shaders.bin`) with `0` runtime `uam` stalls, hardware GPU occlusion queries timed via direct `cntpct_el0` reads (`OcclusionNowNs`), `rr6_frames_ahead = 2` render pipelining, and zero-overhead `< 8 KB` stream checks in `SameAsProven`.
+- **4-Core Horizon Scheduling:** Pins `Main XThread` to Core `0` and `renut render` to Core `1`, while unlocking Disrupt worker threads (`@838CA2A8=0xF@2`), streaming (`@83939668`/`@839396C8=0xE@3`), and `rnbg ring cleaner=0xE@2` across free CPU headroom without stealing priority from Main/Render.
+
+---
 
 ## Build
 
-Windows, LLVM clang and the VS Build Tools for the PC build; devkitA64, libnx and deko3d from
-[devkitPro](https://devkitpro.org) for the Switch; Python; and your own copy of the game. The whole process is in
-[docs/building.md](docs/building.md).
+Requires Windows with LLVM Clang, Visual Studio Build Tools, [devkitPro](https://devkitpro.org) (`devkitA64`, `libnx`, `deko3d`), Python 3.11+, and your own legally obtained Xbox 360 copy of Watch Dogs (TU1). See [docs/building.md](docs/building.md) and [tools/build_switch_watchdogs.ps1](tools/build_switch_watchdogs.ps1) for full build details.
 
 <div align="center">
 
 | Folder | Contents |
 | --- | --- |
-| `app/` | The game layer and the renderer (`app/src/renut_engine/gpu`), the shader translator (`app/thirdparty/reblue-XenosRecomp`), plume, the CMake project ([app/README.md](app/README.md)) |
-| `sdk/` | ReXGlue SDK with the Horizon layer and the code generator changes |
-| `tools/` | Code generation steps, build and test scripts, shader tools, the difftests (`tools/difftest`) |
-| `pgo/` | katamari-nx's PGO profile (counts of which code ran, no game code or data) |
-| `dist/` | The settings of the test builds |
-| `docs/` | The documentation (below; [docs/README.md](docs/README.md) is its index) |
-| `shaders/` | masseffect-nx's old shader tools, not used by Renut's build ([shaders/README.md](shaders/README.md)) |
+| `app/` | Watch Dogs runtime hooks, Disrupt Engine config & native kernels, multi-disc / TU1 / DLC startup installer, game menu, reNut deko3d renderer, and codegen configs |
+| `sdk/` | ReXGlue SDK with the Nintendo Switch (Horizon OS) layer, PPC intrinsics (`byte_loops.h`, `interlocked.h`, `vec_matrix.h`, `vec_unaligned_loads.h`), and codegen |
+| `tools/` | Switch LTO/PGO build script (`build_switch_watchdogs.ps1`), post-codegen optimization passes (`post_codegen.py`), `pgo_merge.py`, and shader tools |
+| `docs/` | Porting notes, build guide, and renderer references |
 
 </div>
 
-## Documentation
+---
 
-| Page | What it is |
-| --- | --- |
-| [docs/README.md](docs/README.md) | The index: where to start for each task, and what each page is |
-| [docs/building.md](docs/building.md) | Building, code generation, the shaders, the Switch builds, PGO, the installer, tests |
-| [docs/porting-a-360-game-prompt.md](docs/porting-a-360-game-prompt.md) | Starting a new port from the base: the order of work and the rules |
-| [docs/ultimate-fixes.md](docs/ultimate-fixes.md) | Every fix the base took, with its source, evidence, tests and switch |
-| [docs/changelog.md](docs/changelog.md) | One line per port |
-| [docs/off-by-default.md](docs/off-by-default.md) | The switches that are off by default, and why |
-| [docs/optimising-functions.md](docs/optimising-functions.md) | The hot-function method: machine copies and hand-written natives (Katamari's numbers) |
-| [docs/hand-and-machine-optimising-guide.md](docs/hand-and-machine-optimising-guide.md) | sasrt-nx's guide to the same, with its later tools |
-| [docs/sasrt-batch-cc2.md](docs/sasrt-batch-cc2.md) | The machine copies' register liveness and stack forwarding, and the calling-convention traps |
-| [docs/xdk-notes.md](docs/xdk-notes.md) | What ports at later XDKs met |
-| [docs/katamari-notes.md](docs/katamari-notes.md), [docs/codegen-crash-fixes.md](docs/codegen-crash-fixes.md) | katamari-nx's notes and crash fixes: the worked example |
-| [renut-nx's docs](https://github.com/ChanseyIsTheBest/renut-nx/tree/master/docs) | The method docs the base was built on: the renderer guide, the enhancements reference, deko3d, PGO and LTO |
+## Contributors
 
-## Credits
+- **[BanhMi93P](https://github.com/BanhMi93P)** — Watch Dogs Nintendo Switch port, Disrupt Engine tuning & native hooks, multi-disc / TU1 / DLC installer, Switch LTO/PGO builds, and console benchmarking.
+- **[ChanseyIsTheBest](https://github.com/ChanseyIsTheBest)** — [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base) (Renut deko3d renderer, universal Xbox 360/Switch fixes, post-codegen & Port 755 game-code optimizations, and Switch PGO/LTO pipeline).
+- **[StevensND](https://github.com/StevensND)** — Switch CPU/GPU performance optimizations adapted from [nfsmw-nx](https://github.com/StevensND/nfsmw-nx) (4-core thread mask scheduling, direct small-range `SameAsProven` hashing, direct `cntpct_el0` timing, and on-console PGO tuning workflow).
 
-- **ChanseyIsTheBest** — the ports and this base.
-- **[Tom Clay](https://github.com/rexglue/rexglue-sdk)** — the ReXGlue SDK, built on the work of the
-  **[Xenia](https://xenia.jp)** team.
-- **reNut and [masterspike52](https://github.com/masterspike52/reNut)** — reNut's Direct3D-level renderer (reused with its
-  author's permission); reNut's own contributors are credited in [app/README.md](app/README.md).
-- **[StevensND](https://github.com/StevensND/nfsmw-nx)** — nfsmw-nx: the Switch layer of the SDK and much of the method.
-- **[nebadasSwifty](https://github.com/nebadasSwifty/masseffect-nx)** — masseffect-nx.
-- **[hedge-dev](https://github.com/hedge-dev/XenosRecomp)** — XenosRecomp, the Xenos shader translator.
-- **[plume](https://github.com/renderbag/plume)** (from UnleashedRecomp), **[deko3d](https://github.com/devkitPro/deko3d)**
-  and **[uam](https://github.com/devkitPro/uam)** by fincs, with SwitchWakerHD's uam patches.
-- **[devkitPro](https://devkitpro.org) and [switchbrew](https://github.com/switchbrew/libnx)** — devkitA64 and libnx.
-- **[KhronosGroup](https://github.com/KhronosGroup/SPIRV-Cross)** — SPIRV-Cross.
-- The ports whose fixes are here: [renut-nx](https://github.com/ChanseyIsTheBest/renut-nx),
-  [katamari-nx](https://github.com/ChanseyIsTheBest/katamari-nx), [kameo-nx](https://github.com/ChanseyIsTheBest/kameo-nx),
-  [bangaio-nx](https://github.com/ChanseyIsTheBest/bangaio-nx), [pacman-nx](https://github.com/ChanseyIsTheBest/pacman-nx),
-  [keflings-nx](https://github.com/ChanseyIsTheBest/keflings-nx), [sa2-nx](https://github.com/ChanseyIsTheBest/sa2-nx),
-  [futari-nx](https://github.com/ChanseyIsTheBest/futari-nx),
-  [feedingfrenzy-nx](https://github.com/ChanseyIsTheBest/feedingfrenzy-nx), the Halo 3, Viva Piñata, Ridge Racer 6, Sonic &
-  All-Stars Racing Transformed, Blur and Feeding Frenzy 2 ports, [dishonored-nx](https://github.com/cznn999/dishonored-nx)
-  (cznn999), mk9-nx (Thorhax), ds3-nx (VasilkovND) and LostOdysseyRecomp.
-- The other libraries listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+### Upstream Projects & Libraries
+
+- **[ReXGlue SDK](https://github.com/rexglue/rexglue-sdk)** (Tom Clay) & **[Xenia](https://xenia.jp)** — Xbox 360 static recompilation SDK & OS emulation foundation.
+- **[reNut](https://github.com/masterspike52/reNut)** (masterspike52), **[plume](https://github.com/renderbag/plume)**, **[XenosRecomp](https://github.com/hedge-dev/XenosRecomp)** — Direct3D9/Xenos renderer & shader translation.
+- **[devkitPro](https://devkitpro.org)**, **[deko3d](https://github.com/devkitPro/deko3d)**, **[uam](https://github.com/devkitPro/uam)**, **[libnx](https://github.com/switchbrew/libnx)** — Nintendo Switch toolchain & Maxwell GPU libraries.
+- See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for complete license notices.
+
+---
 
 ## Legal
 
-No affiliation with Microsoft, Nintendo or any game's publisher. This repository contains no game files and no code
-generated from a game. Users must provide their own legally obtained copy, and everything made from it (`app/generated/`,
-the shaders) is made on their own computer. Running homebrew requires custom firmware, which violates Nintendo's ToS and can
-get a console banned — your call.
+This project has no affiliation with Ubisoft, Microsoft, or Nintendo. This repository contains **no game files, no decrypted executables, no copyrighted assets, and no recompiled game code**. Users must supply their own legally obtained copy of Watch Dogs for Xbox 360 (plus TU1). Running homebrew on Nintendo Switch requires custom firmware; you are solely responsible for how you use it.
 
-Source code is provided under the GPL-3.0 License (see [LICENSE](LICENSE)), like the ports it builds on. The SDK keeps its
-BSD-3-Clause license (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+Source code is licensed under **GPL-3.0** ([LICENSE](LICENSE)); the SDK retains its **BSD-3-Clause** license and shader tools keep **MIT** licensing (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
