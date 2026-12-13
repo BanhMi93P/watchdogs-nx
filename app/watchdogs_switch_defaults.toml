@@ -60,7 +60,7 @@ banjo_system_core = 1
 banjo_system_core_xma = true
 system_core_duty_cap_pct = 0
 switch_thread_priorities = "Main XThread=0x2F,@83939668=0x2F,@839396C8=0x2F,Dare::AudioRend=0x30,Dare::XAudio2Vo=0x32,@838CA2A8=0x30"
-switch_thread_cores = "Main XThread=0x1,Dare::CommandEx=0x4,@83939668=0x8,@839396C8=0x8,@838CA2A8=0xC@2"
+switch_thread_cores = "Main XThread=0x1,Dare::CommandEx=0x4,@83939668=0xE@3,@839396C8=0xE@3,@838CA2A8=0xF@2,rnbg ring cleaner=0xE@2"
 audio_xma_in_worker = 3
 audio_maxqframes = 16
 audio_switch_frames_in_queue = 16
@@ -144,7 +144,7 @@ sasrt_gpu_tiled_cache = false
 # Loading-screen / EDRAM overlap flicker fixes
 blur_renut_wipe_overwritten = true
 banjo_renut_kick_reuse = true
-rr6_frames_ahead = 1
+rr6_frames_ahead = 2
 banjo_deko3d_scanout_handover = false
 
 # Watch Dogs (Disrupt Engine) exact rendering fixes & GPU fast paths

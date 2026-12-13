@@ -2542,7 +2542,9 @@ bool SameAsProven(const u8 *data, size_t size, uint64_t proven, uint64_t hash) {
   const u32 offset = on && size && proven != UINT64_MAX && banjo::renut_gpu::StoreCardsOn() ? PhysicalOf(data)
                                                                                             : UINT32_MAX;
   if (offset == UINT32_MAX || size > 0x20000000u - offset || size < 8192)
-    return ExactHash(data, size) == hash;
+    // Wave 44 (NFSMW 1-0018): small stream checks (< 8 KB) missed the 128 KB interval memo 99.3% of the time in
+    // Watch Dogs (135/17535 hits, 0.0 MB saved); hash directly to avoid table misses and stores. Exact.
+    return banjo::renut_gpu::ContentHash64(data, size) == hash;
   const uintptr_t k = (reinterpret_cast<uintptr_t>(data) >> 4) ^ (uintptr_t(size) * 0x9E3779B1u);
   PageHashed &e = g_page_hashed[(k ^ (k >> 13)) & 8191];
   const u32 first = offset >> 12, last = u32((uint64_t(offset) + size - 1) >> 12);

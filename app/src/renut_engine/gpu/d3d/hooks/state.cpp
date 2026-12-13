@@ -526,6 +526,19 @@ REXCVAR_DEFINE_BOOL(renut_occlusion_real, false, "Banjo/Renut",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace {
+// Wave 44 (NFSMW 2-0013/14): direct cntpct_el0 tick read on Switch (19.2 MHz -> 625/12 ns/tick) instead of
+// steady_clock::now() syscall on every occlusion BEGIN and pending poll (~2.4k-6k calls per 10 s).
+inline uint64_t OcclusionNowNs() {
+#if defined(__aarch64__) && defined(PLUME_DEKO3D)
+  uint64_t ticks;
+  __asm__ volatile("mrs %0, cntpct_el0" : "=r"(ticks));
+  return (ticks * 625ull) / 12ull;
+#else
+  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count());
+#endif
+}
 constexpr u32 kOcclusionPairs = 8192;  // Wave 35: 8192 pairs so in-flight GPU bursts never wrap before readback
 std::unique_ptr<plume::RenderQueryPool> g_occlusion_pool;           // render thread
 std::atomic<const volatile uint64_t *> g_occlusion_words{nullptr};  // its memory (CPU uncached), 2 words a report
@@ -618,8 +631,7 @@ void NoteOcclusionIssue(u32 query, u32 flags) {
       auto *w = const_cast<uint64_t *>(words) + size_t(pair) * 4;  // both reports' value and timestamp words
       w[0] = w[1] = w[2] = w[3] = 0;
       OcclusionPair next{pair, false, seq};
-      next.begun_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                   std::chrono::steady_clock::now().time_since_epoch()).count());
+      next.begun_ns = OcclusionNowNs();
       // pgr3-nx (2026-12-01): the query's earlier pairs kept, newest first (OcclusionLatest); OcclusionSamples (Gears)
       // reads only the newest, as before.
       if (const auto it = g_occlusion_queries.find(query); it != g_occlusion_queries.end()) {
@@ -701,8 +713,7 @@ int OcclusionLatest(u32 query, u32 &samples) {
   }
   int answer = kOcclusionIn;
   if (!in) {
-    const uint64_t now_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                         std::chrono::steady_clock::now().time_since_epoch()).count());
+    const uint64_t now_ns = OcclusionNowNs();
     answer = !known ? kOcclusionNever : now_ns - begun_ns < 1'000'000'000ull ? kOcclusionPending : kOcclusionStale;
     g_occlusion_counts[answer == kOcclusionPending ? 2 : 3].fetch_add(1, std::memory_order_relaxed);
   }
@@ -843,8 +854,7 @@ bool PollWatchdogsOcclusionQuery(u32 query) {
   static std::atomic<uint32_t> wd_calls{0};
   const uint32_t call_n = wd_calls.fetch_add(1, std::memory_order_relaxed) + 1;
   if (!have_gpu && fresh) {
-    const uint64_t now_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                         std::chrono::steady_clock::now().time_since_epoch()).count());
+    const uint64_t now_ns = OcclusionNowNs();
     if (now_ns - begun_ns < 1'000'000'000ull) {
       thread_local u32 last_pending_q = 0;
       thread_local uint64_t last_pending_ns = 0;
