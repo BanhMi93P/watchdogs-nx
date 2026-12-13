@@ -144,6 +144,7 @@ watchdogs_renut_cube_resolve_mips = true
 asura_renut_stacked_resolve_alias = true
 asura_renut_clear_aliases_32bpp = true
 watchdogs_perf_preset = "performance"
+watchdogs_trim_far_traffic = true
 watchdogs_disable_paraboloid_reflections = true
 watchdogs_disable_depth_prepass = true
 watchdogs_spots_cast_shadows = false

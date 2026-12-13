@@ -128,6 +128,10 @@ REXCVAR_DEFINE_BOOL(watchdogs_spots_cast_shadows, true, "WatchDogs/Performance",
                     "Keep CRenderShadowConfig::SpotsCastShadows (+2076) enabled. false: skip dynamic spotlight shadow "
                     "map passes while preserving 100% of deferred spotlight lighting.")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(watchdogs_trim_far_traffic, true, "WatchDogs/Performance",
+                    "Trim distant ambient CTrafficConfig vehicle/pedestrian spawn/despawn radii and "
+                    "CCivilianOptimizationSettings slicing when watchdogs_perf_preset != off (preserves mission overrides).")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace {
 
@@ -239,11 +243,22 @@ void StoreCfgF32(u8 *p, u32 off, float v) {
   *reinterpret_cast<be_u32 *>(p + off) = std::bit_cast<u32>(v);
 }
 
+u32 LoadCfgU32(const u8 *p, u32 off) {
+  return u32(*reinterpret_cast<const be_u32 *>(p + off));
+}
+
+u16 LoadCfgU16(const u8 *p, u32 off) {
+  return u16(*reinterpret_cast<const be_u16 *>(p + off));
+}
+
 constexpr u32 kGuestRenderConfigGlobalVa = 0x840AB330u;
 constexpr u32 kGuestRendererGlobalVa = 0x840AAC80u;
 constexpr u32 kGuestEngineConfigGlobalVa = 0x84093DD8u;
 constexpr u32 kGuestRealtreeConfigGlobalVa = 0x84096964u;
+constexpr u32 kGuestTrafficConfigGlobalVa = 0x84080C4Cu;
 constexpr u32 kVtEngineConfig = 0x82157E68u;
+constexpr u32 kVtEngineServicesConfig = 0x82179F58u;
+constexpr u32 kVtHiResResourceLoaderConfig = 0x82179CC4u;
 constexpr u32 kVtPhysicConfig = 0x82157E24u;
 constexpr u32 kVtPhysicQuality = 0x82156E14u;
 constexpr u32 kVtRealtreeConfig = 0x8216581Cu;
@@ -254,6 +269,7 @@ constexpr u32 kVtRainSplashes = 0x821F5454u;
 constexpr u32 kVtQuality = 0x821F54A4u;
 constexpr u32 kVtPostFx = 0x821F4E98u;
 constexpr u32 kVtDepthPass = 0x821F4EE4u;
+constexpr u32 kVtTextureConfig = 0x821F4F34u;
 constexpr u32 kVtWater = 0x821F4FDCu;
 constexpr u32 kVtParaboloid = 0x821F51E0u;
 constexpr u32 kVtVegetation = 0x821F5028u;
@@ -264,16 +280,24 @@ constexpr u32 kVtShadow = 0x821F5548u;
 constexpr u32 kVtRoad = 0x821F5408u;
 constexpr u32 kVtParticles = 0x821F52D4u;
 constexpr u32 kVtDeferredFX = 0x821F5320u;
+constexpr u32 kVtTrafficConfig = 0x8203DE7Cu;
+constexpr u32 kVtLaneBrowser = 0x82038610u;
+constexpr u32 kVtSpawnBlob = 0x820386B0u;
+constexpr u32 kVtCivilianOptSettings = 0x82192854u;
 
 std::mutex g_wd_preset_mutex;
 std::atomic<int8_t> g_wd_preset_mode{-1};  // -1 uninit, 0 off, 1 balanced, 2 performance
 std::atomic<int8_t> g_wd_disable_para{-1};
 std::atomic<int8_t> g_wd_disable_depth_prepass{-1};
 std::atomic<int8_t> g_wd_spots_cast_shadows{-1};
+std::atomic<int8_t> g_wd_trim_far_traffic{-1};
 u32 g_wd_patched_cfg = 0;
 u32 g_wd_patched_copy = 0;
 u32 g_wd_patched_engine_cfg = 0;
 u32 g_wd_patched_realtree_cfg = 0;
+u32 g_wd_patched_services_cfg = 0;
+u32 g_wd_patched_traffic_cfg = 0;
+u32 g_wd_patched_civ_opt = 0;
 float g_wd_expected_lod_scale = -1.0f;
 bool g_wd_sizes_locked = false;
 
@@ -314,6 +338,15 @@ bool WatchdogsSpotsCastShadows() {
   if (v < 0) {
     v = REXCVAR_GET(watchdogs_spots_cast_shadows) ? 1 : 0;
     g_wd_spots_cast_shadows.store(v, std::memory_order_relaxed);
+  }
+  return v != 0;
+}
+
+bool WatchdogsTrimFarTraffic() {
+  int8_t v = g_wd_trim_far_traffic.load(std::memory_order_relaxed);
+  if (v < 0) {
+    v = REXCVAR_GET(watchdogs_trim_far_traffic) ? 1 : 0;
+    g_wd_trim_far_traffic.store(v, std::memory_order_relaxed);
   }
   return v != 0;
 }
@@ -403,6 +436,11 @@ bool PatchWatchdogsRealtreeConfig(u8 *cfg, u32 va, const char *tag, bool perf) {
       continue;
     if (copy_low && off != 348u)
       std::memcpy(cfg + off + 8u, cfg + 348u + 8u, 76u);
+    if (perf) {
+      const i32 budget = LoadCfgI32(cfg, off + 24u);
+      if (budget > 125000)
+        StoreCfgI32(cfg, off + 24u, 125000);  // BudgetSimulation
+    }
     const float r_s = LoadCfgF32(cfg, off + 28u);
     const float r_m = LoadCfgF32(cfg, off + 32u);
     const float r_l = LoadCfgF32(cfg, off + 36u);
@@ -421,9 +459,27 @@ bool PatchWatchdogsRealtreeConfig(u8 *cfg, u32 va, const char *tag, bool perf) {
             tag, va, patched_slots, copy_low ? 1 : 0,
             LoadCfgF32(cfg, 348u + 12u), LoadCfgF32(cfg, 432u + 12u),
             LoadCfgF32(cfg, 348u + 16u), LoadCfgF32(cfg, 432u + 16u),
-            low_budget, act_budget, act_leaves, LoadCfgF32(cfg, 432u + 72u),
+            low_budget, LoadCfgI32(cfg, 432u + 24u), act_leaves, LoadCfgF32(cfg, 432u + 72u),
             act_sh_leaves, LoadCfgF32(cfg, 432u + 76u));
   return patched_slots > 0;
+}
+
+bool PatchWatchdogsEngineServicesConfig(u8 *cfg, u32 va, const char *tag, bool perf) {
+  if (!cfg || u32(LoadCfgI32(cfg, 0)) != kVtEngineServicesConfig ||
+      u32(LoadCfgI32(cfg, 96)) != kVtHiResResourceLoaderConfig)
+    return false;
+  const float o_rad = LoadCfgF32(cfg, 104);
+  const float o_int = LoadCfgF32(cfg, 108);
+  const float n_rad = perf && o_rad > 10.0f && std::isfinite(o_rad) ? std::min(o_rad, 40.0f) : o_rad;
+  const float n_int = perf && o_int > 0.05f && std::isfinite(o_int) ? std::max(o_int, 1.5f) : o_int;
+  StoreCfgF32(cfg, 104, n_rad);  // CHiResResourceLoaderConfig::DefaultRadius
+  StoreCfgF32(cfg, 108, n_int);  // CHiResResourceLoaderConfig::UpdateInterval
+  if (n_rad != o_rad || n_int != o_int || g_wd_patched_services_cfg != va) {
+    RGPU_INFO("[renut] WatchDogs CEngineServicesConfig::HiResLoader {} ({:#010x}): "
+              "DefaultRadius {:.1f}->{:.1f} UpdateInterval {:.2f}->{:.2f}",
+              tag, va, o_rad, n_rad, o_int, n_int);
+  }
+  return true;
 }
 
 bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, bool disable_paraboloid,
@@ -474,6 +530,8 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   const float o_trees = LoadCfgF32(cfg, 1408 + 52);
   const float o_leaves = LoadCfgF32(cfg, 1408 + 44);
   const float o_scene_min = LoadCfgF32(cfg, 1408 + 132);
+  const float o_bld_kill = LoadCfgF32(cfg, 1408 + 172);
+  const float o_bld_world_kill = LoadCfgF32(cfg, 1408 + 176);
   const float o_bld_sw = LoadCfgF32(cfg, 1408 + 180);
   const i32 o_casc = LoadCfgI32(cfg, 1744 + 52);
   const i32 o_sh_sz = LoadCfgI32(cfg, 1744 + 280);
@@ -514,8 +572,11 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
     StoreCfgI32(cfg, 620 + 28, 0);  // RainNumSplashesPerSecond
     StoreCfgI32(cfg, 620 + 36, 1);  // DisableGodRayCloudMasking
     StoreCfgI32(cfg, 620 + 56, std::min(LoadCfgI32(cfg, 620 + 56), 1));  // HairMaxNumLights
+    StoreCfgF32(cfg, 620 + 60, std::min(LoadCfgF32(cfg, 620 + 60), 10.0f));  // HairSpecularFadeDistance
     StoreCfgI32(cfg, 620 + 68, std::min(LoadCfgI32(cfg, 620 + 68), 1));  // SkinMaxNumLights
+    StoreCfgF32(cfg, 620 + 72, std::min(LoadCfgF32(cfg, 620 + 72), 6.0f));   // SkinSpecularFadeDistance
     StoreCfgI32(cfg, 620 + 80, std::min(LoadCfgI32(cfg, 620 + 80), 2));  // ParticlesMaxNumLights
+    StoreCfgF32(cfg, 620 + 84, std::min(LoadCfgF32(cfg, 620 + 84), 40.0f));  // ParticlesLightsFadeDistance
   }
   StoreCfgF32(cfg, 620 + 88, LoadCfgF32(cfg, 620 + 88) * (perf ? 0.6f : 0.8f));  // RainDensityFactor
 
@@ -537,6 +598,11 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
       new_depth_mode = 0;
     }
     StoreCfgI32(cfg, 944 + 20, 0);  // DepthPassEnableAlpha
+  }
+
+  // Texture (+992)
+  if (perf && u32(LoadCfgI32(cfg, 992)) == kVtTextureConfig) {
+    StoreCfgI32(cfg, 992 + 20, 0);  // TextureFilteringQuality
   }
 
   // Water (+1088)
@@ -572,53 +638,61 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
 
   // Vegetation (+1256): exclude trees/clusters from far CSM cascades & disable displacement/collision spheres
   if (vt_veg == kVtVegetation) {
-    StoreCfgI32(cfg, 1256 + 20, perf ? 0xC : 0x8);  // RealTreeCsmExcludeMask
-    StoreCfgI32(cfg, 1256 + 24, perf ? 0xC : 0x8);  // ClusterCsmExcludeMask
+    StoreCfgI32(cfg, 1256 + 20, perf ? 0xE : 0x8);  // RealTreeCsmExcludeMask (cascade 0 only in perf)
+    StoreCfgI32(cfg, 1256 + 24, perf ? 0xF : 0x8);  // ClusterCsmExcludeMask (exclude clutter from all cascades in perf)
     StoreCfgI32(cfg, 1256 + 28, 0);                 // VegetationDisplacementEnabled
     StoreCfgI32(cfg, 1256 + 44, 0);                 // VegetationCollisionSphereMaxCount
+    StoreCfgF32(cfg, 1256 + 52, std::min(LoadCfgF32(cfg, 1256 + 52), perf ? 0.25f : 0.60f));  // VegetationWindDistanceScale
   }
 
   // Terrain (+1348)
-  StoreCfgF32(cfg, 1348 + 20, LoadCfgF32(cfg, 1348 + 20) * (perf ? 0.60f : 0.80f));
-  StoreCfgF32(cfg, 1348 + 24, LoadCfgF32(cfg, 1348 + 24) * (perf ? 0.60f : 0.80f));
+  StoreCfgF32(cfg, 1348 + 20, LoadCfgF32(cfg, 1348 + 20) * (perf ? 0.50f : 0.78f));
+  StoreCfgF32(cfg, 1348 + 24, std::min(LoadCfgF32(cfg, 1348 + 24) * (perf ? 0.42f : 0.75f), perf ? 220.0f : 420.0f));
+  StoreCfgF32(cfg, 1348 + 28, std::min(LoadCfgF32(cfg, 1348 + 28) * (perf ? 0.45f : 0.75f), perf ? 45.0f : 75.0f));
 
   // Geometry/LOD (+1408)
-  const float new_leaves = o_leaves * (perf ? 0.45f : 0.70f);
-  const float new_trees = o_trees * (perf ? 0.45f : 0.75f);
-  const float new_lod = o_lod * (perf ? 0.58f : 0.80f);
-  const float new_kill = o_kill * (perf ? 0.52f : 0.78f);
-  const float new_scene_min = std::max(o_scene_min * (perf ? 2.0f : 1.3f), perf ? 0.028f : 0.015f);
-  const float new_bld_sw = o_bld_sw * (perf ? 0.55f : 0.80f);
+  const float new_leaves = o_leaves * (perf ? 0.40f : 0.70f);
+  const float new_trees = o_trees * (perf ? 0.40f : 0.72f);
+  const float new_lod = o_lod * (perf ? 0.44f : 0.78f);
+  const float new_kill = o_kill * (perf ? 0.36f : 0.74f);
+  const float new_scene_min = std::max(o_scene_min * (perf ? 2.6f : 1.3f), perf ? 0.042f : 0.015f);
+  const float new_bld_kill = std::min(o_bld_kill * (perf ? 0.35f : 0.80f), perf ? 240.0f : 600.0f);
+  const float new_bld_world_kill = std::min(o_bld_world_kill, perf ? 220.0f : 550.0f);
+  const float new_bld_sw = std::min(o_bld_sw * (perf ? 0.36f : 0.75f), perf ? 52.0f : 110.0f);
   StoreCfgF32(cfg, 1408 + 44, new_leaves);
-  StoreCfgF32(cfg, 1408 + 48, std::min(LoadCfgF32(cfg, 1408 + 48), perf ? 40.0f : 65.0f));
+  StoreCfgF32(cfg, 1408 + 48, std::min(LoadCfgF32(cfg, 1408 + 48), perf ? 28.0f : 60.0f));
   StoreCfgF32(cfg, 1408 + 52, new_trees);
-  StoreCfgF32(cfg, 1408 + 56, LoadCfgF32(cfg, 1408 + 56) * (perf ? 0.58f : 0.80f));
+  StoreCfgF32(cfg, 1408 + 56, LoadCfgF32(cfg, 1408 + 56) * (perf ? 0.44f : 0.78f));
   StoreCfgF32(cfg, 1408 + 60, new_lod);
   StoreCfgF32(cfg, 1408 + 68, new_kill);
-  StoreCfgF32(cfg, 1408 + 76, LoadCfgF32(cfg, 1408 + 76) * (perf ? 0.45f : 0.70f));
-  StoreCfgI32(cfg, 1408 + 80, std::min(LoadCfgI32(cfg, 1408 + 80), perf ? 48 : 100));
-  StoreCfgI32(cfg, 1408 + 84, std::min(LoadCfgI32(cfg, 1408 + 84), perf ? 12 : 28));
+  StoreCfgF32(cfg, 1408 + 72, std::min(LoadCfgF32(cfg, 1408 + 72), perf ? 0.45f : 0.75f));  // ClusterZoomFactorScale
+  StoreCfgF32(cfg, 1408 + 76, LoadCfgF32(cfg, 1408 + 76) * (perf ? 0.28f : 0.65f));
+  StoreCfgI32(cfg, 1408 + 80, std::min(LoadCfgI32(cfg, 1408 + 80), perf ? 24 : 80));
+  StoreCfgI32(cfg, 1408 + 84, std::min(LoadCfgI32(cfg, 1408 + 84), perf ? 8 : 24));
   StoreCfgI32(cfg, 1408 + 96, std::max(LoadCfgI32(cfg, 1408 + 96), perf ? 2 : 1));   // RealtreeShadowMinLODLeaf
   StoreCfgI32(cfg, 1408 + 100, std::max(LoadCfgI32(cfg, 1408 + 100), perf ? 2 : 1)); // RealtreeShadowMinLODTrunk
+  StoreCfgF32(cfg, 1408 + 104, std::max(LoadCfgF32(cfg, 1408 + 104), perf ? 0.045f : 0.02f));  // RealTreeLeafMinSize
+  StoreCfgF32(cfg, 1408 + 108, std::max(LoadCfgF32(cfg, 1408 + 108), perf ? 0.045f : 0.02f));  // RealTreeHLeafMinSize
+  StoreCfgF32(cfg, 1408 + 112, std::max(LoadCfgF32(cfg, 1408 + 112), perf ? 0.045f : 0.02f));  // RealTreeNodeMinSize
   if (perf) {
-    StoreCfgF32(cfg, 1408 + 104, std::max(LoadCfgF32(cfg, 1408 + 104), 0.03f));  // RealTreeLeafMinSize
-    StoreCfgF32(cfg, 1408 + 112, std::max(LoadCfgF32(cfg, 1408 + 112), 0.03f));  // RealTreeNodeMinSize
-    StoreCfgF32(cfg, 1408 + 128, std::max(LoadCfgF32(cfg, 1408 + 128), 0.04f));  // ClusterObjectMinSizeDetail
+    StoreCfgF32(cfg, 1408 + 128, std::max(LoadCfgF32(cfg, 1408 + 128), 0.075f));  // ClusterObjectMinSizeDetail
+  } else {
+    StoreCfgF32(cfg, 1408 + 128, std::max(LoadCfgF32(cfg, 1408 + 128), 0.03f));
   }
   const float sh_min_scale = perf ? 2.0f : 1.5f;
   StoreCfgF32(cfg, 1408 + 116, std::max(LoadCfgF32(cfg, 1408 + 116), sh_min_scale));  // RealTreeMinSizeShadowScale
   StoreCfgF32(cfg, 1408 + 124, std::max(LoadCfgF32(cfg, 1408 + 124), sh_min_scale));  // ClusterMinSizeShadowScale
   StoreCfgF32(cfg, 1408 + 144, std::max(LoadCfgF32(cfg, 1408 + 144), sh_min_scale));  // SceneObjectMinSizeShadowScale
-  StoreCfgF32(cfg, 1408 + 120, std::max(LoadCfgF32(cfg, 1408 + 120) * (perf ? 1.8f : 1.3f), perf ? 0.03f : 0.02f));
+  StoreCfgF32(cfg, 1408 + 120, std::max(LoadCfgF32(cfg, 1408 + 120) * (perf ? 2.4f : 1.3f), perf ? 0.050f : 0.02f));
   StoreCfgF32(cfg, 1408 + 132, new_scene_min);
-  StoreCfgF32(cfg, 1408 + 136, std::max(LoadCfgF32(cfg, 1408 + 136) * (perf ? 2.0f : 1.4f), perf ? 0.04f : 0.03f));
-  StoreCfgF32(cfg, 1408 + 148, std::max(LoadCfgF32(cfg, 1408 + 148) * (perf ? 2.0f : 1.4f), perf ? 0.04f : 0.03f));
+  StoreCfgF32(cfg, 1408 + 136, std::max(LoadCfgF32(cfg, 1408 + 136) * (perf ? 2.0f : 1.4f), perf ? 0.045f : 0.03f));
+  StoreCfgF32(cfg, 1408 + 148, std::max(LoadCfgF32(cfg, 1408 + 148) * (perf ? 2.6f : 1.4f), perf ? 0.068f : 0.03f));
   StoreCfgF32(cfg, 1408 + 160, std::max(LoadCfgF32(cfg, 1408 + 160) * (perf ? 2.0f : 1.4f), perf ? 0.05f : 0.04f));
   StoreCfgF32(cfg, 1408 + 164, std::max(LoadCfgF32(cfg, 1408 + 164) * (perf ? 2.0f : 1.4f), perf ? 0.05f : 0.04f));
-  StoreCfgF32(cfg, 1408 + 172, LoadCfgF32(cfg, 1408 + 172) * (perf ? 0.70f : 0.85f));
-  StoreCfgF32(cfg, 1408 + 176, std::min(LoadCfgF32(cfg, 1408 + 176), perf ? 450.0f : 650.0f));  // BuildingWorldKillDistance
-  StoreCfgF32(cfg, 1408 + 180, new_bld_sw);
-  StoreCfgF32(cfg, 1408 + 184, LoadCfgF32(cfg, 1408 + 184) * (perf ? 0.58f : 0.80f));
+  StoreCfgF32(cfg, 1408 + 172, new_bld_kill);        // BuildingKillDistance
+  StoreCfgF32(cfg, 1408 + 176, new_bld_world_kill);  // BuildingWorldKillDistance
+  StoreCfgF32(cfg, 1408 + 180, new_bld_sw);          // BuildingSwitchDistance
+  StoreCfgF32(cfg, 1408 + 184, std::min(LoadCfgF32(cfg, 1408 + 184) * (perf ? 0.25f : 0.70f), perf ? 160.0f : 480.0f));  // BuildingRoofSwitchDistance
   StoreCfgI32(cfg, 1408 + 196, 1);  // DisableClusterProjectedDecal
   const float decal_mul = perf ? 0.55f : 0.75f;
   for (u32 off = 200; off <= 216; off += 4) {
@@ -628,9 +702,12 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   }
   StoreCfgF32(cfg, 1408 + 220, LoadCfgF32(cfg, 1408 + 220) * (perf ? 0.45f : 0.70f));
   if (perf) {
+    const float rm_start = LoadCfgF32(cfg, 1408 + 224);
+    if (rm_start > 6.0f)
+      StoreCfgF32(cfg, 1408 + 224, 6.0f);   // RoadMarkingsFadeStartDistance
     const float rm_end = LoadCfgF32(cfg, 1408 + 228);
-    if (rm_end > 15.0f)
-      StoreCfgF32(cfg, 1408 + 228, 15.0f);  // RoadMarkingsFadeEndDistance
+    if (rm_end > 12.0f)
+      StoreCfgF32(cfg, 1408 + 228, 12.0f);  // RoadMarkingsFadeEndDistance
   }
 
   // LodDithering (+1680): disable dual-LOD alpha-discard transitions
@@ -706,8 +783,8 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
 
   // Road (+2272)
   if (vt_road == kVtRoad && perf) {
-    StoreCfgF32(cfg, 2272 + 36, std::min(LoadCfgF32(cfg, 2272 + 36), 128.0f));  // RoadLowResDistance
-    StoreCfgI32(cfg, 2272 + 40, std::min(LoadCfgI32(cfg, 2272 + 40), 16));      // RoadMaxNbrBuildJobsPerFrame
+    StoreCfgF32(cfg, 2272 + 36, std::min(LoadCfgF32(cfg, 2272 + 36), 72.0f));  // RoadLowResDistance
+    StoreCfgI32(cfg, 2272 + 40, std::min(LoadCfgI32(cfg, 2272 + 40), 12));     // RoadMaxNbrBuildJobsPerFrame
   }
 
   // Particles (+2388)
@@ -725,7 +802,8 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
   RGPU_INFO("[renut] WatchDogs CRenderConfig {} ({:#010x}) preset={} texSz={}: "
             "UseSSAO {}->0 FogHalfRes {}->1 DOF {}->0 MB {}->0 FXAA {}->{} ParaDis={} | "
             "LodScale {:.2f}->{:.2f} KillLodScale {:.2f}->{:.2f} RealTreesLodScale {:.2f}->{:.2f} "
-            "LeavesRatio {:.2f}->{:.2f} SceneObjMin {:.3f}->{:.3f} BldgSwitch {:.1f}->{:.1f} | "
+            "LeavesRatio {:.2f}->{:.2f} SceneObjMin {:.3f}->{:.3f} BldgSwitch {:.1f}->{:.1f} "
+            "BldgKill {:.1f}->{:.1f} BldgWorldKill {:.1f}->{:.1f} | "
             "Cascades {}->{} ShMap {}->{} CSM {}->{} FSM {}->{} SoftShadows {}->0 ShBlur {}->0 LRShadowDisable {}->{} "
             "SunRange ({:.1f},{:.1f},{:.1f},{:.1f})->({:.1f},{:.1f},{:.1f},{:.1f}) | "
             "DepthMode {}->{} DepthPass={} DepthAlpha {}->0 SpotsSh {}->{} NoLodDither={} NoVegDisp={} NoSSS/Hair={}",
@@ -733,6 +811,7 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
             o_ssao, o_fog_hr, o_dof, o_mb, o_fxaa, perf ? 0 : 1, disable_paraboloid ? 1 : 0,
             o_lod, new_lod, o_kill, new_kill, o_trees, new_trees, o_leaves, new_leaves,
             o_scene_min, new_scene_min, o_bld_sw, new_bld_sw,
+            o_bld_kill, new_bld_kill, o_bld_world_kill, new_bld_world_kill,
             o_casc, new_casc, o_sh_sz, new_sh_sz, o_csm_sz, new_csm_sz, o_fsm_sz, new_fsm_sz,
             o_soft, o_sh_blur, o_lr_dis, perf ? 1 : 0,
             o_sun0, o_sun1, o_sun2, o_sun3,
@@ -742,6 +821,170 @@ bool PatchOneWatchdogsRenderConfig(u8 *cfg, u32 va, const char *tag, bool perf, 
             vt_dith == kVtLodDithering ? 1 : 0,
             vt_veg == kVtVegetation ? 1 : 0, vt_dfx == kVtDeferredFX ? 1 : 0);
   return true;
+}
+
+void PatchWatchdogsTrafficConfig(uint8_t *base, u32 cfg_va, const char *tag) {
+  const int8_t mode = WatchdogsPerfPresetMode();
+  if (mode == 0 || !WatchdogsTrimFarTraffic() || !IsValidGuestPtrVa(cfg_va))
+    return;
+  std::lock_guard<std::mutex> lock(g_wd_preset_mutex);
+  if (g_wd_patched_traffic_cfg == cfg_va)
+    return;
+  u8 *cfg = base + cfg_va;
+  if (u32(LoadCfgI32(cfg, 0)) != kVtTrafficConfig)
+    return;
+  const bool perf = (mode == 2);
+
+  // Base pools only (+388 Vehicles, +444 Civilians); mission/script override pools (+724) stay untouched.
+  u8 *veh_pool = cfg + 388u;
+  u8 *civ_pool = cfg + 444u;
+  const i32 o_veh_max = LoadCfgI32(veh_pool, 0);
+  const i32 o_veh_var = LoadCfgI32(veh_pool, 8);
+  const i32 o_civ_max = LoadCfgI32(civ_pool, 0);
+  const i32 o_civ_var = LoadCfgI32(civ_pool, 8);
+  const float o_veh_mod_out = LoadCfgF32(veh_pool, 32);
+  const float o_civ_mod_out = LoadCfgF32(civ_pool, 32);
+
+  auto scale_pool = [&](u8 *pool, i32 min_res) {
+    const i32 max_r = LoadCfgI32(pool, 0);
+    if (max_r > min_res)
+      StoreCfgI32(pool, 0, std::max(min_res, i32(max_r * (perf ? 0.65f : 0.80f))));
+    const i32 max_v = LoadCfgI32(pool, 8);
+    if (max_v > 5)
+      StoreCfgI32(pool, 8, std::max(5, i32(max_v * (perf ? 0.70f : 0.85f))));
+    const float mod_out = LoadCfgF32(pool, 32);
+    if (mod_out > 0.0f && std::isfinite(mod_out))
+      StoreCfgF32(pool, 32, mod_out * (perf ? 0.50f : 0.75f));
+    const float rad_out = LoadCfgF32(pool, 40);
+    if (rad_out > 0.0f && std::isfinite(rad_out))
+      StoreCfgF32(pool, 40, rad_out * (perf ? 0.65f : 0.82f));
+  };
+  scale_pool(veh_pool, 8);
+  scale_pool(civ_pool, 10);
+
+  // Base sources only (*(cfg+1072)); mission/script override sources (*(cfg+9888)) stay untouched.
+  const u32 src_buf_va = LoadCfgU32(cfg, 1072u);
+  const u16 src_cnt = LoadCfgU16(cfg, 1076u);
+  i32 o_tr_f = 0, o_tr_b = 0, o_tr_un = 0, o_tr_fu = 0;
+  i32 n_tr_f = 0, n_tr_b = 0, n_tr_un = 0, n_tr_fu = 0;
+  float o_ped_blob = 0.0f, n_ped_blob = 0.0f;
+  if (IsValidGuestPtrVa(src_buf_va) && src_cnt > 0 && src_cnt <= 16u) {
+    for (u16 idx = 0; idx < 4u && idx < src_cnt; ++idx) {
+      u8 *src = base + src_buf_va + u32(idx) * 628u;
+      const float safe_r = LoadCfgF32(src, 12u);  // SafeSphere.Radius (never modified)
+      const float safe_floor = (safe_r > 0.0f && std::isfinite(safe_r)) ? (safe_r + 10.0f) : 10.0f;
+      auto scale_sphere = [&](u32 base_off, float mul) {
+        const float r = LoadCfgF32(src, base_off + 4u);
+        if (r > safe_floor && std::isfinite(r))
+          StoreCfgF32(src, base_off + 4u, std::max(safe_floor, r * mul));
+        const float ex = LoadCfgF32(src, base_off + 12u);
+        if (ex > 0.0f && std::isfinite(ex))
+          StoreCfgF32(src, base_off + 12u, ex * mul);
+        const float rmax = LoadCfgF32(src, base_off + 28u);
+        if (rmax > safe_floor && std::isfinite(rmax))
+          StoreCfgF32(src, base_off + 28u, std::max(safe_floor, rmax * mul));
+      };
+      scale_sphere(20u, perf ? 0.72f : 0.85f);   // FirstSphere
+      scale_sphere(104u, perf ? 0.68f : 0.82f);  // SecondSphere
+      scale_sphere(164u, perf ? 0.65f : 0.80f);  // ThirdSphere
+
+      if (u32(LoadCfgI32(src, 236u)) == kVtLaneBrowser) {
+        if (idx == 0) {
+          o_tr_f = LoadCfgI32(src, 240u);
+          o_tr_b = LoadCfgI32(src, 248u);
+          o_tr_un = LoadCfgI32(src, 456u);
+          o_tr_fu = LoadCfgI32(src, 464u);
+        }
+        auto scale_i32 = [&](u32 off, float mul, i32 floor_v) {
+          const i32 cur = LoadCfgI32(src, off);
+          if (cur > floor_v)
+            StoreCfgI32(src, off, std::max(floor_v, i32(cur * mul)));
+        };
+        scale_i32(240u, perf ? 0.72f : 0.85f, 45);  // DistanceFront
+        scale_i32(248u, perf ? 0.55f : 0.75f, 30);  // DistanceBack
+        scale_i32(256u, perf ? 0.75f : 0.85f, 65);  // distFront_at_max_speed
+        scale_i32(272u, perf ? 0.55f : 0.75f, 35);  // distBack_at_max_speed
+        scale_i32(456u, perf ? 0.65f : 0.82f, 55);  // UnspawnRadius
+        scale_i32(464u, perf ? 0.60f : 0.80f, 90);  // ForcedUnspawnDistance
+        if (idx == 0) {
+          n_tr_f = LoadCfgI32(src, 240u);
+          n_tr_b = LoadCfgI32(src, 248u);
+          n_tr_un = LoadCfgI32(src, 456u);
+          n_tr_fu = LoadCfgI32(src, 464u);
+        }
+      }
+      if (u32(LoadCfgI32(src, 472u)) == kVtSpawnBlob) {
+        const float blob_r = LoadCfgF32(src, 476u);
+        if (idx == 1) o_ped_blob = blob_r;
+        const float blob_floor = (safe_r > 0.0f && std::isfinite(safe_r)) ? (safe_r + 8.0f) : 8.0f;
+        if (blob_r > blob_floor && std::isfinite(blob_r))
+          StoreCfgF32(src, 476u, std::max(blob_floor, blob_r * (perf ? 0.70f : 0.85f)));
+        if (idx == 1) n_ped_blob = LoadCfgF32(src, 476u);
+        const float side_r = LoadCfgF32(src, 532u);
+        if (side_r > 0.0f && std::isfinite(side_r))
+          StoreCfgF32(src, 532u, side_r * (perf ? 0.60f : 0.80f));  // SideSectorWantedRatio
+        const float back_r = LoadCfgF32(src, 540u);
+        if (back_r > 0.0f && std::isfinite(back_r))
+          StoreCfgF32(src, 540u, back_r * (perf ? 0.35f : 0.65f));  // BackSectorWantedRatio
+      }
+      const float fov_un = LoadCfgF32(src, 620u);
+      if (fov_un > safe_floor && std::isfinite(fov_un))
+        StoreCfgF32(src, 620u, std::max(safe_floor, fov_un * (perf ? 0.70f : 0.85f)));  // MinUnspawnRadiusFOV
+    }
+  }
+  g_wd_patched_traffic_cfg = cfg_va;
+  RGPU_INFO("[renut] WatchDogs CTrafficConfig {} ({:#010x}) preset={}: "
+            "VehPool max {}->{} var {}->{} outerMod {:.2f}->{:.2f} | "
+            "CivPool max {}->{} var {}->{} outerMod {:.2f}->{:.2f} | "
+            "Traffic front/back/unspawn/forced {}/{}/{}/{}->{}/{}/{}/{} | PedBlob {:.1f}->{:.1f}",
+            tag, cfg_va, perf ? "performance" : "balanced",
+            o_veh_max, LoadCfgI32(veh_pool, 0), o_veh_var, LoadCfgI32(veh_pool, 8), o_veh_mod_out, LoadCfgF32(veh_pool, 32),
+            o_civ_max, LoadCfgI32(civ_pool, 0), o_civ_var, LoadCfgI32(civ_pool, 8), o_civ_mod_out, LoadCfgF32(civ_pool, 32),
+            o_tr_f, o_tr_b, o_tr_un, o_tr_fu, n_tr_f, n_tr_b, n_tr_un, n_tr_fu, o_ped_blob, n_ped_blob);
+}
+
+void PatchWatchdogsCivilianOpt(uint8_t *base, u32 opt_va, const char *tag) {
+  const int8_t mode = WatchdogsPerfPresetMode();
+  if (mode == 0 || !WatchdogsTrimFarTraffic() || !IsValidGuestPtrVa(opt_va))
+    return;
+  std::lock_guard<std::mutex> lock(g_wd_preset_mutex);
+  if (g_wd_patched_civ_opt == opt_va)
+    return;
+  u8 *opt = base + opt_va;
+  if (u32(LoadCfgI32(opt, 0)) != kVtCivilianOptSettings)
+    return;
+  const bool perf = (mode == 2);
+  const float o_smin = LoadCfgF32(opt, 24u);
+  const float o_smax = LoadCfgF32(opt, 32u);
+  const float o_cloth = LoadCfgF32(opt, 40u);
+  const i32 o_cmod = LoadCfgI32(opt, 48u);
+
+  if (o_smin > 0.5f && std::isfinite(o_smin))
+    StoreCfgF32(opt, 24u, std::min(o_smin, perf ? 10.0f : 14.0f));  // fSlicingMinDistance
+  if (o_smax > 5.0f && std::isfinite(o_smax))
+    StoreCfgF32(opt, 32u, std::min(o_smax, perf ? 26.0f : 36.0f));  // fSlicingMaxDistance
+  if (o_cloth >= 0.0f && std::isfinite(o_cloth))
+    StoreCfgF32(opt, 40u, std::max(o_cloth, perf ? 0.45f : 0.30f));  // ClothSizeLimitOnScreen
+  if (o_cmod > 0)
+    StoreCfgI32(opt, 48u, std::max(o_cmod, perf ? 8 : 6));  // ClothMaxModulo
+
+  for (u32 idx : {1u, 2u, 6u, 7u}) {  // RaycastNavmesh, ComputeAvoidanceCone, Animation, FakeCrowd
+    u8 *e = opt + 56u + idx * 40u;
+    const float dmin = LoadCfgF32(e, 0u);
+    const float dmax = LoadCfgF32(e, 8u);
+    if (dmin > 1.0f && std::isfinite(dmin))
+      StoreCfgF32(e, 0u, dmin * (perf ? 0.65f : 0.80f));
+    if (dmax > 1.0f && std::isfinite(dmax))
+      StoreCfgF32(e, 8u, dmax * (perf ? 0.65f : 0.80f));
+    const i32 mmod = LoadCfgI32(e, 32u);
+    if (mmod > 0)
+      StoreCfgI32(e, 32u, std::min(16, mmod + (perf ? 2 : 1)));
+  }
+  g_wd_patched_civ_opt = opt_va;
+  RGPU_INFO("[renut] WatchDogs CCivilianOptimizationSettings {} ({:#010x}): "
+            "SliceDist ({:.1f},{:.1f})->({:.1f},{:.1f}) ClothSize {:.2f}->{:.2f} ClothMod {}->{}",
+            tag, opt_va, o_smin, o_smax, LoadCfgF32(opt, 24u), LoadCfgF32(opt, 32u),
+            o_cloth, LoadCfgF32(opt, 40u), o_cmod, LoadCfgI32(opt, 48u));
 }
 
 void OnWatchdogsConfigLoaded(uint8_t *base, u32 cfg_va, const char *reason) {
@@ -761,6 +1004,12 @@ void OnWatchdogsConfigLoaded(uint8_t *base, u32 cfg_va, const char *reason) {
     std::lock_guard<std::mutex> lock(g_wd_preset_mutex);
     if (PatchWatchdogsRealtreeConfig(cfg, cfg_va, reason, perf))
       g_wd_patched_realtree_cfg = cfg_va;
+    return;
+  }
+  if (vt == kVtEngineServicesConfig) {
+    std::lock_guard<std::mutex> lock(g_wd_preset_mutex);
+    if (PatchWatchdogsEngineServicesConfig(cfg, cfg_va, reason, perf))
+      g_wd_patched_services_cfg = cfg_va;
     return;
   }
   if (vt != kVtRenderConfig)
@@ -2362,4 +2611,17 @@ WD_RENUT_HOOK_RAW(sub_832FAF90) {  // CConfig::Reload (re-apply CRenderConfig pr
     __imp__sub_832FAF90(ctx, base);
   }
   OnWatchdogsConfigLoaded(base, cfg_va, "CConfig::Reload");
+}
+WD_RENUT_HOOK_RAW(sub_8266B068) {  // CTrafficConfig::OnPostLoad (trim far ambient traffic/crowd before NbMaxResources forwarding)
+  PatchWatchdogsTrafficConfig(base, ctx.r3.u32, "CTrafficConfig::OnPostLoad");
+  ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
+  __imp__sub_8266B068(ctx, base);
+}
+WD_RENUT_HOOK_RAW(sub_8349E058) {  // GetCivilianOptimizationSettings (tighten distant NPC/cloth time-slicing)
+  {
+    ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
+    __imp__sub_8349E058(ctx, base);
+  }
+  if (ctx.r3.u32)
+    PatchWatchdogsCivilianOpt(base, ctx.r3.u32, "GetCivilianOpt");
 }
