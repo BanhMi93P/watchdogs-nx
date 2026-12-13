@@ -36,9 +36,15 @@
 ## How to Install
 
 > [!IMPORTANT]
-> **Required Xbox 360 Game Version:** You must use a retail Xbox 360 copy of **Watch Dogs (Title ID `555308B7`)** with **Title Update 1 (TU1)** applied / extracted (`game.xex` patched to TU1). Verify your files against [Verified File Sizes & Checksums](#verified-file-sizes--checksums) below.
+> **Required Xbox 360 Game Version:** You must use the matching Xbox 360 retail 2-disc release listed below with **Title Update 1 (TU1)** — other regional/media versions will **not** match the binary addresses:
+> - **Title:** `Watch Dogs` — Xbox 360 Retail (`Disc 1` Install Disc + `Disc 2` Play Disc)
+> - **Title ID:** `555308B7`
+> - **Media ID:** `3547CA94`
+> - **Required Title Update:** **Title Update 1 (TU1)** — `tu00000003_00000000` (`555308B7` / `3547CA94`)
+>
+> Verify your files against [Verified File Sizes & Checksums](#verified-file-sizes--checksums) below.
 
-Copy the release package contents to `sdmc:/switch/watchdogs-nx/`, then copy your extracted Xbox 360 **Watch Dogs** game files (Disc 2 play disc + Disc 1 installation data) into `sdmc:/switch/watchdogs-nx/`:
+Copy the release package contents to `sdmc:/switch/watchdogs-nx/`, then copy your extracted Xbox 360 **Watch Dogs** game files (Disc 2 play disc + Disc 1 installation data) and Title Update 1 into `sdmc:/switch/watchdogs-nx/`:
 
 ```text
 sdmc:/switch/watchdogs-nx/
@@ -47,10 +53,10 @@ sdmc:/switch/watchdogs-nx/
   deko3d_glsl.bin            <- Pre-translated GLSL shader package (13,964 shaders)
   deko3d_shaders.bin         <- Precompiled Maxwell DKSH shader cache
   deko3d_shaders.bin.idx     <- Precompiled shader cache index
-  game/                      <- Xbox 360 Disc 2 play disc (game.xex, early_loc.xml, worlds/, ...)
+  game/                      <- Xbox 360 Disc 2 play disc (game.xex, default.xex, early_loc.xml, ...)
   disc1/                     <- Xbox 360 Disc 1 install disc (installation1/, installation2/)
-  Update/                    <- Optional: raw TU1 STFS package or extracted TU1 files (disc001/game.xex)
-  dlc/                       <- Optional: raw Watch Dogs Xbox 360 STFS DLC packages
+  Update/                    <- Place raw TU1 STFS package (tu00000003_00000000) or extracted TU1 files (disc001/game.xex)
+  dlc/                       <- Optional: place raw Watch Dogs Xbox 360 STFS DLC packages here
 ```
 
 > [!NOTE]
@@ -83,7 +89,9 @@ sdmc:/switch/watchdogs-nx/
 Watch Dogs on Xbox 360 ships across two discs plus Title Update 1 (`555308B7`):
 
 - **Multi-Disc Mounting (`disc1` + `game`):** Place Disc 2 (the play disc containing `game.xex` and `early_loc.xml`) in `sdmc:/switch/watchdogs-nx/game/`, and Disc 1's `installation1/` and `installation2/` folders under `sdmc:/switch/watchdogs-nx/disc1/` (or directly inside `game/`). On startup, the runtime automatically mounts `installation1/` and `installation2/` to `\Device\Harddisk0\Partition1`.
-- **Title Update (TU1) & Optional DLC Installer:** Copy raw Xbox 360 STFS Title Update (`Update/`) or Marketplace DLC (`dlc/`) packages into `sdmc:/switch/watchdogs-nx/Update/` and `sdmc:/switch/watchdogs-nx/dlc/`. On boot, the built-in startup installer (`watchdogs_startup_overlay.cpp`) automatically extracts and verifies packages, writes the required content headers under `555308B7`, and removes processed raw STFS files once verified (set `watchdogs_keep_stfs = true` to keep source packages).
+- **Required Title Update (`Update/`):** **Title Update 1 (TU1 — `tu00000003_00000000`, `17.14 MiB`, Title ID `555308B7` / Media ID `3547CA94`)**. Copy either the raw TU1 STFS package (`tu00000003_00000000`) or extracted TU1 files (`disc001/game.xex`) into `sdmc:/switch/watchdogs-nx/Update/`.
+- **Supported Optional DLC (`dlc/`):** Copy any raw Xbox 360 STFS DLC packages (**`Watch Dogs - Bad Blood [Part 1]`**, **`Watch Dogs - Bad Blood [Part 2]`**, **`Watch Dogs - Digital Trip Conspiracy!`**, **`Watch Dogs - Season pass`**, **`Watch Dogs - ULC Pack`**) into `sdmc:/switch/watchdogs-nx/dlc/`.
+- **Automatic First-Boot Installer:** On launch, the built-in startup installer (`watchdogs_startup_overlay.cpp`) scans `Update/` and `dlc/`, extracts and verifies all packages, writes the required content headers under `555308B7`, and deletes processed raw STFS files once verified to save SD space (set `watchdogs_keep_stfs = true` to keep source packages).
 
 ---
 
@@ -105,15 +113,36 @@ Use the tables below to verify that your release files and patched Xbox 360 exec
 
 </div>
 
-### Tested Xbox 360 Executable (`game/game.xex`)
+### Tested Base Executables (`disc1/`, `game/`) & Required Title Update (`Update/`)
 
 <div align="center">
 
-| File | Version / Title ID | Size | SHA-256 | MD5 |
+| File | Version / ID | Size | SHA-256 | MD5 |
 | --- | --- | --- | --- | --- |
-| `game/game.xex` | Title Update 1 (`555308B7`) | `13,619,200 B` (`12.99 MiB`) | `10317dbc0ef008f29fd820ed4e5a16442922848efc1257c6d4f8f7fd6a064c59` | `1da53e68583be32d10ad92a677cc2d8d` |
+| `game/game.xex` | Base Disc 2 (`555308B7` / `3547CA94`) | `13,598,720 B` (`12.97 MiB`) | `2a003e7cd7e06b2da2d8faf371dff24e404c37ca5705cc196a61c03f242cd0c9` | `10ae5e367d124ba68ae89b1828519457` |
+| `game/default.xex` | Base Disc 2 Launcher (`555308B7`) | `2,007,040 B` (`1.91 MiB`) | `a0e77d0a69f76ba2150777a3834f04e08c4f78285a48c9384b5a53353d91dc83` | `09bc76475f03b771c838a033d0957c62` |
+| `disc1/default.xex` | Base Disc 1 Installer (`555308B7`) | `2,007,040 B` (`1.91 MiB`) | `ec2a2e0507d1bd882625150dce0b4ab13fcfc6647ef5a48f7f37deb4acd34d81` | `e51379f2c3c9a99994b7f9e21a836f2f` |
+| `Update/tu00000003_00000000` | Title Update 1 (`555308B7` / `3547CA94`) | `17,977,344 B` (`17.14 MiB`) | `5ac790737c6f34520ad04eeaa796d76f5f1a927c2a76e88fbd82dcd449ca8efe` | `5875a90eceaff42271def4f8ab25c055` |
+| `Update/disc001/game.xex` | Extracted TU1 Patched Executable (`555308B7`) | `13,619,200 B` (`12.99 MiB`) | `10317dbc0ef008f29fd820ed4e5a16442922848efc1257c6d4f8f7fd6a064c59` | `1da53e68583be32d10ad92a677cc2d8d` |
 
 </div>
+
+<details>
+<summary><b>Tested Optional DLC (<code>dlc/</code>) Packages — All 5 Packs</b></summary>
+
+<div align="center">
+
+| File Name | Content Name | Size | SHA-256 | MD5 |
+| --- | --- | --- | --- | --- |
+| `dlc/AC6ECA18B03B6C8D636D0D44AEE0FD22BC211E0C55` | Watch Dogs - Bad Blood [Part 1] | `2,282,749,952 B` (`2,177.00 MiB`) | `612160c0fbeb5b7639d7c74ea19d98809f97e1888edf99ee7af437e32527d20d` | `183b95a85e863d8924b0133f7d3e4e7a` |
+| `dlc/2970839B7773816929F5FBC8174BA3B30DA74E0755` | Watch Dogs - Bad Blood [Part 2] | `348,200,960 B` (`332.07 MiB`) | `e2ff4799dc218e11b89d41090a4a576ec59c7d435b9e98d4dcbc63a5a82a3ecc` | `32fdab728c3a99771e1b5b8e3b9a15e6` |
+| `dlc/6CFF7E56423DBDF28D93242559C4F88B5DA4646A55` | Watch Dogs - Digital Trip Conspiracy! | `17,752,064 B` (`16.93 MiB`) | `b2998b7dac0369f5f49e5ab990d237a4a8f4c7bf9b82095a25d883d0b7bae2d2` | `d68e8a31530000e65b3aa0013385495f` |
+| `dlc/29D9F32476FD08D48F65048F7F2F39FB67561E9E55` | Watch Dogs - Season pass | `57,344 B` (`0.05 MiB`) | `c3818dc299aa48b4cc00d316ff69ff58c12385b7f1155ba1070fbfcc9bcc3639` | `205ea34a7e26ca54a7f4bdd4222904ca` |
+| `dlc/357206EE43BFACC9AED75AC2833763AB7E64192555` | Watch Dogs - ULC Pack | `57,344 B` (`0.05 MiB`) | `58d2615ca8d3dfee82e80d272426149103d4b2701d331ec62d8a8e4f8c1ca4cc` | `197cfc9b370ca9f8494bdb2b0e91ce82` |
+
+</div>
+
+</details>
 
 ---
 
