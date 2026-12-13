@@ -154,6 +154,10 @@ def main():
     # first, so every analysis sees the text it was written for. On a fresh codegen these find nothing.
     # blur-nx (2026-11-11, CPU batch 1): the DC ZVA pairs come out before the cards (store_cards.py finds a dcbz by its
     # memset, and tools/localize_native.py knows the memset's store, not REX_DCBZ128).
+    run(tool('interlocked.py'), '--gen', gen, '--restore')  # game-code idea 207: the last step
+    run(tool('byte_loops.py'), '--gen', gen, '--restore')  # game-code ideas 181 to 185: a late step too
+    run(tool('vec_unaligned_loads.py'), '--gen', gen, '--restore')  # game-code ideas 159, 179: a late step too
+    run(tool('dot_merge.py'), '--gen', gen, '--restore')  # game-code ideas 146, 149: a late step too
     run(tool('tail_calls.py'), '--gen', gen, '--restore')
     run(tool('inline_save_rest.py'), '--gen', gen, '--restore')
     run(tool('vec_dcbz_zva.py'), '--gen', gen, '--restore')
@@ -342,6 +346,12 @@ def main():
     # bodies stay the guard's reference), two or four broadcast dot products merged by vmrghw / vmrglw as one
     # pairwise-add tree (sdk/include/rex/ppc/vec_batch2.h).
     run(tool('vec_dp_merge.py'), '--gen', gen)
+    # renut-ultimate (2026-12-13, game-code ideas 146 and 149): the same whatever register holds the dot products, and a matrix
+    # product's rows without its transposition, in the generated functions and the copies' f_ bodies.
+    run(tool('dot_merge.py'), '--gen', gen)
+    # (2026-12-13, game-code ideas 159 and 179): the compiler's unaligned vector loads (lvlx, lvrx, vor) as one load, its spread
+    # words (lvlx, vspltw) as one word.
+    run(tool('vec_unaligned_loads.py'), '--gen', gen)
     # blur-nx (2026-11-11, CPU batch 2, docs/vector-ideas-2.md VX-29 / VX-02): in the copies' f_ bodies, vupkd3d128 of a
     # zero register as 1.0 and vcuxwfp128 / vcsxwfp128 of a known splat as their constants.
     run(tool('vec_const_fold.py'), '--gen', gen)
@@ -375,6 +385,12 @@ def main():
     # Port 469 (upstream ReXGlue SDK v0.12): a guest call in tail position as a guaranteed tail call; last of all, on the
     # final text, so no step above sees the new form (BANJO_GEN_TAIL_CALLS=0: none).
     run(tool('tail_calls.py'), '--gen', gen)
+    # renut-ultimate (2026-12-13, game-code ideas 181 to 185): the compiler's inlined strcmp, strlen, memcmp, memcpy and
+    # strcpy eight bytes at a time, in the generated functions and the copies.
+    run(tool('byte_loops.py'), '--gen', gen)
+    # renut-ultimate (2026-12-13, game-code idea 207): the interlocked loops (reference counts, locks) as one pair of
+    # exclusives on the Switch.
+    run(tool('interlocked.py'), '--gen', gen)
     config = open(os.path.join(APP, 'renut_config.toml'), encoding='utf-8').read()
     extras = [name for key, name in (('non_volatile_as_local', 'non-volatile locals'), ('non_argument_as_local', 'non-argument locals'),
                                      ('fp_mode_lookahead', 'fp mode lookahead'), ('div_inline', 'CPU rounds 1-3'))
