@@ -942,6 +942,9 @@ struct ConstantUpload {
   // still hold its values takes them back without pushing them again (draws that switch between shaders pushed them at
   // every switch).
   const ShaderCacheEntry *lit_owner[256] = {};
+  uint64_t pending = ~uint64_t(0);
+  uint64_t literal_groups = 0;
+  u8 model = 0xFF;
 };
 
 constexpr u32 kEmptyStreamSize = 512;  // deadpool-nx: >= the largest HostVertexStream::host_stride (29 * 16 = 464)
@@ -4698,6 +4701,7 @@ struct LiteralRuns {
     bool empty() const { return b == e; }
   };
   u32 mask[8] = {};
+  uint64_t groups = 0;
   u32 run_count = 0;
   u32 value_offset = 0;  // bytes from the block's start to the values (four words a register)
   RunRange runs() const {
@@ -4737,6 +4741,7 @@ const LiteralRuns *LiteralRunsOf(const ShaderCacheEntry *entry) {
     void *block = ::operator new(bytes, std::align_val_t(64));
     LiteralRuns *lr = new (block) LiteralRuns();
     std::memcpy(lr->mask, mask, sizeof(mask));
+    lr->groups = UsedGroups(mask);
     lr->run_count = u32(runs.size());
     lr->value_offset = u32(value_offset);
     if (!runs.empty())
@@ -5298,8 +5303,186 @@ bool RunPreshaderProgram(const std::vector<uint32_t> &program, const ShaderRecor
 }
 #endif
 
+REXCVAR_DEFINE_BOOL(renut_constants_by_group, true, "Renut",
+                    "Renut's renderer, deko3d: the pushed float constant buffer modelled by groups of four registers "
+                    "(written since their push, current shader's literal groups) instead of register compares. Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(ConstGroupsOn, ::banjo::renut_gpu::kDsConstGroups)
+bool ConstGroupsOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_constants_by_group);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsConstGroups, on);
+}
+[[gnu::always_inline]] inline void CopyGroupRawOnly(const u8 *guest, u8 *raw) {
+#if defined(__aarch64__)
+  const uint8x16_t a = vld1q_u8(guest), b = vld1q_u8(guest + 16), c = vld1q_u8(guest + 32), d = vld1q_u8(guest + 48);
+  vst1q_u8(raw, a);
+  vst1q_u8(raw + 16, b);
+  vst1q_u8(raw + 32, c);
+  vst1q_u8(raw + 48, d);
+#else
+  std::memcpy(raw, guest, kConstantGroupBytes);
+#endif
+}
+[[gnu::cold, gnu::noinline]] void ResetConstantModel(ConstantUpload &last, u8 model) {
+  last.replay = 0;
+  std::fill(std::begin(last.valid), std::end(last.valid), 0u);
+  std::fill(std::begin(last.gpu_valid), std::end(last.gpu_valid), 0u);
+  std::fill(std::begin(last.literal_regs), std::end(last.literal_regs), 0u);
+  last.lit_owner_groups = 0;
+  std::fill(std::begin(last.lit_owner), std::end(last.lit_owner), nullptr);
+  last.literals = nullptr;
+  last.pending = ~uint64_t(0);
+  last.literal_groups = 0;
+  last.model = model;
+}
+uint64_t g_const_group_pushes = 0, g_const_group_literal_pushes = 0, g_const_group_draws = 0;
+uint64_t g_const_empty_exits = 0;
+REXCVAR_DEFINE_BOOL(renut_const_push_empty_exit, true, "Renut",
+                    "Renut's renderer, deko3d: a stage's float constants push with nothing to push keeps its state and "
+                    "returns immediately. Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(ConstEmptyExitOn, ::banjo::renut_gpu::kDsConstEmptyExitOn)
+bool ConstEmptyExitOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_const_push_empty_exit);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsConstEmptyExitOn, on);
+}
+REXCVAR_DEFINE_BOOL(renut_literal_groups_kept, true, "Renut",
+                    "Renut's renderer, deko3d: a shader's literal registers' groups computed once with its literal runs. "
+                    "Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(LiteralGroupsKeptOn, ::banjo::renut_gpu::kDsLiteralGroupsKeptOn)
+bool LiteralGroupsKeptOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_literal_groups_kept);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsLiteralGroupsKeptOn, on);
+}
+[[gnu::noinline]] void PushFloatConstantsGroups(plume::RenderCommandList *cmd, const FloatConstants &constants,
+                                                const u32 used[8], ConstantUpload &last, const ShaderCacheEntry *entry,
+                                                uint64_t ubo, const GroupSummary &summary) {
+  ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kPushConstants);
+  const ShaderCacheEntry *literals = summary.known ? (summary.has_literals ? entry : nullptr)
+                                                   : (entry && entry->literalCount ? entry : nullptr);
+  const uint64_t used_groups = summary.used == used ? summary.groups : UsedGroups(used);
+  const bool tracked = constants.replay && last.replay == constants.replay;
+  uint64_t pending = last.pending | (tracked ? *constants.dirty : ~uint64_t(0));
+  if (last.literals != literals)
+    pending |= last.literal_groups;
+  const LiteralRuns *lr =
+      literals ? (summary.literal_runs ? static_cast<const LiteralRuns *>(summary.literal_runs) : LiteralRunsOf(literals))
+               : nullptr;
+  const uint64_t lit_groups = !lr ? 0 : LiteralGroupsKeptOn() ? lr->groups : RegisterGroups(lr->mask);
+  const uint64_t push = pending & used_groups;
+  const bool verify = banjo::renut_gpu::PushConstantsVerifyOn();
+  if (push == 0 && (!lr || last.literals == literals) && !verify && ConstEmptyExitOn()) {
+    last.literals = literals;
+    last.literal_groups = lit_groups;
+    last.pending = pending;
+    if (constants.replay) {
+      last.replay = constants.replay;
+      *constants.dirty = 0;
+    } else {
+      last.replay = 0;
+    }
+    ++g_const_group_draws;
+    ++g_const_empty_exits;
+    return;
+  }
+  uint64_t pushed_bytes = 0;
+  for (uint64_t remaining = push; remaining;) {
+    const u32 first = u32(std::countl_zero(remaining));
+    const u32 count = u32(std::countl_one(remaining << first));
+    const bool nan_flush = banjo::renut_gpu::ConstNanFlushOn();
+#if defined(PLUME_DEKO3D)
+    u8 *const raw = cmd == banjo::renut_gpu::record::g_proxy && StageSwapOn()
+                        ? banjo::renut_gpu::record::detail::PushUniformRawBegin(
+                              ubo, kFloatConstantsUboBytes, first * kConstantGroupBytes, count * kConstantGroupBytes,
+                              nan_flush)
+                        : nullptr;
+#else
+    u8 *const raw = nullptr;
+#endif
+    alignas(16) u32 lanes[64 * kConstantGroupBytes / 4];
+    for (u32 k = 0; k < count; ++k) {
+      const u32 group = first + k;
+      const u8 *guest = constants.Register(group * 4);
+      if (verify) [[unlikely]]
+        std::memcpy(last.bytes + group * kConstantGroupBytes, guest, kConstantGroupBytes);
+      if (raw) {
+        CopyGroupRawOnly(guest, raw + k * kConstantGroupBytes);
+      } else {
+        alignas(16) u8 held[kConstantGroupBytes];
+        CopyAndSwapGroup(guest, held, reinterpret_cast<u8 *>(lanes + k * (kConstantGroupBytes / 4)), nan_flush);
+      }
+    }
+#if defined(PLUME_DEKO3D)
+    if (raw)
+      banjo::renut_gpu::record::detail::PushUniformRawEnd();
+    else
+#endif
+      banjo::renut_gpu::record::PushUniform(cmd, ubo, kFloatConstantsUboBytes, first * kConstantGroupBytes, lanes,
+                                            count * kConstantGroupBytes);
+    pushed_bytes += count * kConstantGroupBytes;
+    remaining &= count + first >= 64 ? 0 : (~uint64_t(0) >> (first + count));
+  }
+  pending &= ~push;
+  g_const_group_pushes += uint64_t(std::popcount(push));
+  if (lr && (last.literals != literals || (push & lit_groups))) {
+    for (const LiteralRuns::Run &run : lr->runs()) {
+      banjo::renut_gpu::record::PushUniform(cmd, ubo, kFloatConstantsUboBytes, run.first * 16,
+                                            lr->values() + run.value_word, run.count * 16);
+      pushed_bytes += run.count * 16;
+    }
+    ++g_const_group_literal_pushes;
+  }
+  last.literals = literals;
+  last.literal_groups = lit_groups;
+  last.pending = pending;
+  if (constants.replay) {
+    last.replay = constants.replay;
+    *constants.dirty = 0;
+  } else {
+    last.replay = 0;
+  }
+  ++g_const_group_draws;
+  banjo::renut_gpu::CountPushedConstants(pushed_bytes, 0);
+  if (DiagPushOn()) [[unlikely]] {
+    const bool vs_stage = ubo == g_pushed_buffers.address;
+    g_diag_push_float[vs_stage ? 0 : 1] += pushed_bytes;
+    if (vs_stage && g_diag_draw_no_ps) {
+      g_diag_push_float[2] += pushed_bytes;
+      g_diag_push_float[3] += uint64_t(std::popcount(summary.groups)) * kConstantGroupBytes;
+    }
+  }
+  if (verify) [[unlikely]] {
+    bool ok = true;
+    for (u32 r = 0; r < 256 && ok; ++r) {
+      if (!((used[r / 32] >> (r % 32)) & 1))
+        continue;
+      if (lr && ((lr->mask[r / 32] >> (r % 32)) & 1))
+        continue;
+      ok = !((pending >> (63 - r / 4)) & 1) &&
+           std::memcmp(last.bytes + r * 16, constants.Register(r), 16) == 0;
+    }
+    if (!ok) {
+      static uint32_t logged = 0;
+      if (logged++ < 16)
+        RGPU_WARN("[pushed] a register the shader reads is not what the groups' model says the GPU holds "
+                  "(renut_constants_by_group, banjo_deko3d_push_constants_verify)");
+      banjo::renut_gpu::CountPushedConstants(1, 3);
+    }
+  }
+}
+
 [[gnu::noclone]] void PushFloatConstants(plume::RenderCommandList *cmd, const FloatConstants &constants, const u32 used[8],
                         ConstantUpload &last, const ShaderCacheEntry *entry, uint64_t ubo, const GroupSummary &summary) {
+  {
+    const u8 model = ConstGroupsOn() ? 1 : 0;
+    if (last.model != model) [[unlikely]]
+      ResetConstantModel(last, model);
+    if (model) {
+      PushFloatConstantsGroups(cmd, constants, used, last, entry, ubo, summary);
+      return;
+    }
+  }
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kPushConstants);  // blur-nx (2026-11-17)
   // banjo-nx (2026-10-27, constants): whether the shader has literals and the registers it reads from its summary (the
   // record's first lines, prefetched with the shader lookup), not from its cache entry (a miss at most shader changes).
@@ -8240,6 +8423,56 @@ const FetchPoolEntry *FetchPoolCopy(const u8 *src, u32 size) {
   return &e;
 }
 
+constexpr u32 kFetchFamilyMinBytes = 512u << 10;
+REXCVAR_DEFINE_BOOL(renut_fetch_pool_family, true, "Renut",
+                    "Renut's renderer, deko3d: a big vertex fetch range (>512 KB) inside a wider one the fetch cache "
+                    "keeps with the same end and 16-byte phase reads that copy at its offset. Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(FetchFamilyOn, ::banjo::renut_gpu::kDsFetchFamilyOn)
+bool FetchFamilyOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fetch_pool_family);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchFamilyOn, on);
+}
+struct FetchFamily {
+  const u8 *src = nullptr;
+  u32 size = 0;
+  const FetchPoolEntry *entry = nullptr;
+};
+constexpr u32 kFetchFamilyBits = 6;
+FetchFamily g_fetch_families[1u << kFetchFamilyBits];
+uint64_t g_fetch_family_hits = 0, g_fetch_family_noted = 0;
+
+inline FetchFamily &FetchFamilyFor(const u8 *src, u32 size) {
+  const uint64_t end = uint64_t(reinterpret_cast<uintptr_t>(src)) + size;
+  const uint64_t key = end ^ (uint64_t(reinterpret_cast<uintptr_t>(src) & 15u) << 52);
+  return g_fetch_families[(key * 0x9E3779B97F4A7C15ull) >> (64 - kFetchFamilyBits)];
+}
+inline bool FetchFamilyHolds(const FetchFamily &f) {
+  return f.entry && f.entry->src == f.src && f.entry->size == f.size && f.entry->copy;
+}
+inline bool FetchFamilyContains(const FetchFamily &f, const u8 *src, u32 size) {
+  return f.src && f.src <= src && src + size == f.src + f.size && ((src - f.src) & 15) == 0;
+}
+const FetchPoolEntry *FetchFamilyCopy(const u8 *src, u32 size, u32 &inside) {
+  FetchFamily &f = FetchFamilyFor(src, size);
+  if (!FetchFamilyContains(f, src, size) || !FetchFamilyHolds(f))
+    return nullptr;
+  const FetchPoolEntry *e = FetchPoolCopy(f.src, f.size);
+  if (!e)
+    return nullptr;
+  inside = u32(src - f.src);
+  ++g_fetch_family_hits;
+  return e;
+}
+void FetchFamilyNote(const FetchPoolEntry *e) {
+  FetchFamily &f = FetchFamilyFor(e->src, e->size);
+  const bool same_family = f.src && f.src + f.size == e->src + e->size && ((e->src - f.src) & 15) == 0;
+  if (!same_family || !FetchFamilyHolds(f) || e->src < f.src) {
+    f = {e->src, e->size, e};
+    ++g_fetch_family_noted;
+  }
+}
+
 const FetchPoolEntry *ProveFetchPoolEntry(FetchPoolEntry &e) {
   if (!e.copy)
     return nullptr;
@@ -8568,6 +8801,54 @@ void NoteWholeWritten(CachedStream &c, uint64_t seen_before) {
   }
 }
 
+REXCVAR_DEFINE_BOOL(renut_whole_dynamic_buffers, true, "Renut",
+                    "Renut's renderer: single-stream draws whose vertex fetch ends where a stream waiting for its whole "
+                    "copy ends take range copies for 8 frames without trying whole buffers (preserves multi-stream "
+                    "partial_whole reuse). Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(DynamicBuffersOn, ::banjo::renut_gpu::kDsDynamicBuffers)
+bool DynamicBuffersOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_whole_dynamic_buffers);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsDynamicBuffers, on);
+}
+constexpr u32 kDynamicEnds = 8;
+constexpr uint64_t kDynamicEndFrames = 8;
+struct DynamicEnd {
+  u32 end = 0;
+  uint64_t frame = UINT64_MAX;
+};
+DynamicEnd g_dynamic_ends[kDynamicEnds];
+uint64_t g_dynamic_noted_frame = UINT64_MAX;
+bool g_whole_wait_skip = false;
+uint64_t g_dynamic_gated = 0, g_dynamic_noted = 0;
+[[gnu::always_inline]] inline u32 FetchEnd(u32 w0, u32 w1) { return (w0 & ~3u) + (w1 & 0x3FFFFFCu); }
+void NoteDynamicEnd(u32 end) {
+  if (!end)
+    return;
+  DynamicEnd *slot = &g_dynamic_ends[0];
+  for (DynamicEnd &e : g_dynamic_ends) {
+    if (e.end == end) {
+      slot = &e;
+      break;
+    }
+    if (e.frame == UINT64_MAX || (slot->frame != UINT64_MAX && e.frame < slot->frame))
+      slot = &e;
+  }
+  slot->end = end;
+  slot->frame = g_stream_cache_frame;
+  g_dynamic_noted_frame = g_stream_cache_frame;
+  ++g_dynamic_noted;
+}
+[[gnu::always_inline]] inline bool DynamicEndsLive() {
+  return renut::gpu::RefusedRecently(g_dynamic_noted_frame, g_stream_cache_frame, kDynamicEndFrames);
+}
+inline bool DynamicEndGated(u32 end) {
+  for (const DynamicEnd &e : g_dynamic_ends)
+    if (e.end == end && renut::gpu::RefusedRecently(e.frame, g_stream_cache_frame, kDynamicEndFrames))
+      return true;
+  return false;
+}
+
 CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs, bool *out_dirty = nullptr,
                               bool *out_not_in_cache = nullptr) {
   WholeLastStream &last = g_whole_last_stream[key.stream % kMaxVertexStreams];
@@ -8592,6 +8873,7 @@ CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs, 
       if (ws.dirty_frame == g_stream_cache_frame && ws.dirty_streak >= 2) {
         if (out_dirty)
           *out_dirty = true;
+        g_whole_wait_skip = true;
         return WholeMiss<CachedStream>(kWhyStreamWritten);
       }
       if (ws.checked == g_flush_serial) {
@@ -8630,8 +8912,10 @@ CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs, 
   if (c.dynamic || !banjo::renut_gpu::StoreCardsOn() || !banjo::renut_gpu::ExactStreamsOn())
     return WholeMiss<CachedStream>(kWhyStreamDynamic);
   const bool backoff = WrittenBackoffOn();
-  if (backoff && renut::gpu::RefusedRecently(c.written_from, g_stream_cache_frame, c.written_wait))
+  if (backoff && renut::gpu::RefusedRecently(c.written_from, g_stream_cache_frame, c.written_wait)) {
+    g_whole_wait_skip = true;
     return WholeMiss<CachedStream>(kWhyStreamWritten);
+  }
   const uint64_t seen_before = c.whole_seen;
   if (!WholeRangeHeld(key.guest, size_t(key.count) * key.stride, c.whole_seen, c.whole_checked)) {
     if (backoff)
@@ -9547,6 +9831,16 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
       ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kWholeRepeats);
     return true;
   }
+  const u32 active_mask = ActiveStreamsMask(layout, vs);  // deadpool-nx: layout.used_mask with the key off
+  // Guarded for single-stream draws so multi-stream draws keep partial_whole static stream reuse intact.
+  if (std::has_single_bit(active_mask) && DynamicEndsLive() && DynamicBuffersOn()) {
+    const u32 stream = u32(std::countr_zero(active_mask));
+    if (layout.streams[stream].used) {
+      const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
+      if (DynamicEndGated(FetchEnd(device.VertexFetchWord(fetch_index, 0), device.VertexFetchWord(fetch_index, 1))))
+        return WholeMiss<void>(kWhyStreamWritten) != nullptr;
+    }
+  }
   // banjo-nx (2026-10-26, the record-time draw path's round 4, ARM): in three passes, so that the cache misses of the
   // streams and the index buffer overlap instead of following one another (the console profile: the memo slots, the
   // maps' nodes and the copies' fields were most of WholeGeometryLocked's 10 % of the render thread): the keys and the
@@ -9578,7 +9872,6 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     }
   }
   const bool have_ib = recorded_ib || ib;
-  const u32 active_mask = ActiveStreamsMask(layout, vs);  // deadpool-nx: layout.used_mask with the key off
   // banjo-nx (2026-10-27, geometry objects): the buffers' objects' copies, when they all answer (GeometryObjectsHit).
   const int geo_ab = banjo::renut_gpu::g_ab_off_plain;
   const bool geo = res && GeometryObjectsOn(geo_ab);
@@ -9597,6 +9890,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     return true;
   StreamKey keys[kMaxVertexStreams];
   u32 key_streams[kMaxVertexStreams];
+  u32 key_ends[kMaxVertexStreams] = {};
   u32 key_voffs[kMaxVertexStreams] = {};
   bool any_voff = false;
   u32 key_count = 0, memo_streams = 0;  // memo_streams: the keys (by their index) not their slot's last copy
@@ -9611,9 +9905,11 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     // strides): GetStreamSource reads the buffer object's header in guest memory (a cache miss a stream a draw) only to
     // read the same memory through its CPU address.
     StreamSource src;
+    u32 fetch_end = 0;
     {
       const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
       const u32 w0 = device.VertexFetchWord(fetch_index, 0), w1 = device.VertexFetchWord(fetch_index, 1);
+      fetch_end = FetchEnd(w0, w1);
       const u32 sva = device.U32(d3d::kDeviceOffsetStreamSources + stream * 4);
       const u32 sbyte = device.U8(d3d::kDeviceOffsetStreamStrides + stream);
       LastStreamSource &ls = g_last_stream_sources[stream % kMaxVertexStreams];
@@ -9694,6 +9990,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     }
     key_voffs[key_count] = voff;
     key_streams[key_count] = stream;
+    key_ends[key_count] = fetch_end;
     keys[key_count++] = key;
   }
   IndexKey index_key{};
@@ -9724,6 +10021,8 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     const u32 stream = key_streams[i];
     GeometryObject *go = (geo && ((res->obj_mask >> stream) & 1)) ? res->streams[stream] : nullptr;
     if (go && go->dynamic_frame == g_stream_cache_frame + 1) {
+      if (DynamicBuffersOn())
+        NoteDynamicEnd(key_ends[i]);
       if (dynamic_written_mask)
         *dynamic_written_mask |= (1u << stream);
       if (all_streams) {
@@ -9734,8 +10033,11 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     }
     bool stream_dirty = false;
     bool stream_not_in_cache = false;
+    g_whole_wait_skip = false;
     CachedStream *c = WholeStreamCopy(keys[i], layout.streams[stream], &stream_dirty, &stream_not_in_cache);
     if (!c) {
+      if (g_whole_wait_skip && DynamicBuffersOn())
+        NoteDynamicEnd(key_ends[i]);
       if (stream_dirty) {
         if (dynamic_written_mask)
           *dynamic_written_mask |= (1u << stream);
@@ -10521,9 +10823,14 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
       }
       if (!e && contain && !g_fetch_pool_live.empty())
         e = FindContainingFetchPool(c.src, c.size, first_chunk, sub_offset);
+      const bool big_family = !e && c.size > kFetchFamilyMinBytes && FetchFamilyOn();
+      if (big_family)
+        e = FetchFamilyCopy(c.src, c.size, sub_offset);
       if (!e) {
         sub_offset = 0;
         e = FetchPoolCopy(c.src, c.size);
+        if (e && big_family)
+          FetchFamilyNote(e);
       }
       if (e && e->copy.cpu && e->base) {
         pool_entries[i] = e;

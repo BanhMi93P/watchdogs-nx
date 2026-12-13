@@ -520,7 +520,7 @@ std::shared_ptr<const std::vector<uint8_t>> SearchRange(uint32_t id, uint64_t di
  * The copy is done outside the lock: it is up to 12 MB of memcpy plus a heap allocation, and
  * neither has any reason to block another thread that only wants to look at the table.
  */
-constexpr uint32_t kRangeSeenSlots = 16384;
+constexpr uint32_t kRangeSeenSlots = 65536;
 uint64_t g_ranges_seen[kRangeSeenSlots] = {};
 inline uint64_t RangeSeenSig(uint32_t id, uint64_t displacement, uint32_t request) {
   uint64_t h = (uint64_t(id) << 32) ^ displacement ^ (uint64_t(request) * 0x9E3779B97F4A7C15ull);
@@ -610,7 +610,7 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
     g_ranges_stored += bytes;  // sasrt-nx (2026-11-09 night)
 
     // O(1) LRU eviction from tail while over byte or entry cap (never evict the newly inserted front entry).
-    constexpr size_t kMaxRangeEntries = 24576;
+    constexpr size_t kMaxRangeEntries = 32768;
     while ((g_ranges_bytes > cap || g_ranges_lru.size() > kMaxRangeEntries) && g_ranges_lru.size() > 1) {
       auto& oldest = g_ranges_lru.back();
       const uint64_t old_bytes = oldest.data ? oldest.data->size() : 0;
