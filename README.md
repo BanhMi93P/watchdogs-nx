@@ -103,7 +103,7 @@ Use the tables below to verify that your release files and patched Xbox 360 exec
 | File | Size | SHA-256 | MD5 |
 | --- | --- | --- | --- |
 | `watchdogs_nx.nro` (PGO + LTO) | `185,106,485 B` (`176.53 MiB`) | `6cbe25067bc3ccf4f7690238dec3a36dd28a8d4e7eda8d099f6936edbc05ff93` | `4a752116fec00b020c7ff7d280123d16` |
-| `watchdogs_nx.toml` | `5,650 B` | `be54d6411d50880f1bca36665121eb7e1330c6181070649c9683f1c8d6a443b8` | `74a75ab1b7c1520e2c2ca378d93839f3` |
+| `watchdogs_nx.toml` | `5,725 B` | `8c08c7d27f24a7a28dfeed01b081cafd49c4e5f2bb4312734dcf8b0f09dbefa6` | `42aac9d22e0b09d201bbf0bf4bd0ce16` |
 | `deko3d_glsl.bin` (`13,964` shaders) | `59,325,792 B` (`56.58 MiB`) | `549e5c67e3211c3f5c06be889c2a9615f7330ab21efa0754006883e18bf78bb2` | `0cfe1c84cc8860120b5766b1c64bbccf` |
 | `deko3d_shaders.bin` (Maxwell DKSH) | `556,632,888 B` (`530.85 MiB`) | `81240b2bb22b07d83d3b0f3817116f116d40b91032933f499a8b357df15b5a24` | `b68eed2e1ee8a84ef64379bece21a590` |
 | `deko3d_shaders.bin.idx` | `778,704 B` (`0.74 MiB`) | `a608fcb8d214109f1b4f9a4f340164bb39b17370557deeb650acc777c4754fd8` | `1d18bed77aefbd22c6d4ab29f393f375` |
@@ -177,6 +177,7 @@ Hold **`+` + `−`** at any time to open the live overlay menu (saved automatica
 
 - **Display & Scaling (`960x540` 3D + Native `720p` UI):** Release `watchdogs_nx.toml` renders the 3D scene at **`960x540`** (`banjo_renut_render_height_handheld = 540`, `banjo_renut_render_height_docked = 540`) while keeping all HUD/UI/map crisp at native **`1280x720`** (`watchdogs_renut_keep_720p_ui = true`, `asura_renut_scale_without_composite_list = true`).
 - **Performance Preset & Full GI Preservation (`watchdogs_perf_preset = "performance"`):** Tunes Disrupt Engine render distances, LOD scales (`CRenderConfig`), vegetation budgets (`CRealtreeConfig`), traffic/civilian pooling (`CTrafficConfig`, `CCivilianOptimizationSettings`), and physics caps while preserving Watch Dogs' full GI clipmap lighting and real GPU occlusion queries (`renut_occlusion_real = true`).
+- **Language & Zero-Overhead Release Logging:** Ships with `language = "English"` (changeable anytime under **`+` + `−`** -> **`Settings`** -> **`Language`** or directly in `watchdogs_nx.toml`, supporting `"System"`, `"English"`, `"French"`, `"German"`, `"Italian"`, `"Spanish"`, `"Polish"`, `"Russian"`, `"Portuguese"`, `"Japanese"`, `"Korean"`, `"Chinese (Simplified)"`, and `"Chinese (Traditional)"` when present in your game dump) and disables SD card file logging & stall watchdogs (`log_level = "off"`, `log_file_writer = false`, `banjo_stall_watch_seconds = 0`, `banjo_stall_watch_waits = false`) for maximum gameplay performance.
 - **Framerate Cap & Telemetry:** Choose `Game` / `30 fps` / `60 fps` / `Off`, toggle `Show FPS Counter` / `Show Profiler Overlay`, or adjust live brightness (`ssasr_brightness`).
 
 ---
