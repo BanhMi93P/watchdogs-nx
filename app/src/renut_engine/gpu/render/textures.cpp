@@ -698,6 +698,16 @@ struct LockRange {
 LockRange g_lock_ranges[64];
 std::atomic<uint64_t> g_lock_serial{0};
 
+// Port 645: scan only lock ring slots with serials since last check.
+REXCVAR_DEFINE_BOOL(renut_lock_scan_since, true, "Renut",
+                    "Renut's renderer: a texture's content check looks only at the lock ring's slots of the locks made "
+                    "since its last check, not all 64. Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool LockScanSinceOn() {
+  static const bool on = REXCVAR_GET(renut_lock_scan_since);
+  return on;
+}
+
 // Port 407: whether a lock since the texture's last check overlapped its guest extent; takes the current serial. A
 // lock more than 64 locks old is not seen (the ring is that long): its texture was checked since, or the sampled hash
 // decides as before.
@@ -707,6 +717,20 @@ bool LockedSinceCheck(HostTexture &t) {
     return false;
   const uint64_t seen = t.lock_seen;
   t.lock_seen = now;
+  if (LockScanSinceOn()) {
+    for (uint64_t s = std::max<uint64_t>(seen, now >= 64 ? now - 64 : 0) + 1; s <= now; ++s) {
+      const LockRange &r = g_lock_ranges[s & 63];
+      if (r.serial.load(std::memory_order_acquire) != s)
+        continue;
+      const uint32_t first = r.first.load(std::memory_order_relaxed), end = r.end.load(std::memory_order_relaxed);
+      for (u32 i = 0; i < 2; ++i) {
+        const uint32_t a = t.sample_pages[i] << 12, n = t.sample_sizes[i];
+        if (n && a < end && first < a + n)
+          return true;
+      }
+    }
+    return false;
+  }
   for (const LockRange &r : g_lock_ranges) {
     const uint64_t serial = r.serial.load(std::memory_order_acquire);
     if (serial <= seen || serial > now)
@@ -2500,6 +2524,33 @@ void DropParkedTexturesLocked() {
   while (!g_parked.empty())
     UnparkAtLocked(g_parked.size() - 1, true);
 }
+
+// Port 599: when bindless table hits pressure (not memory pressure), evict only oldest LRU textures down to 5/8 table.
+REXCVAR_DEFINE_BOOL(renut_texture_evict_lru, true, "Renut",
+                    "With the bindless texture table three quarters full, release the least recently bound idle host "
+                    "textures only, down to five eighths of the table, instead of every idle one at once. false: as before");
+namespace {
+constexpr uint32_t kEvictTargetSlots = kTextureDescriptorCount * 5 / 8;
+void KeepOldestForTable(std::vector<u32> &list) {
+  static const bool lru = REXCVAR_GET(renut_texture_evict_lru);
+  if (!lru || list.empty())
+    return;
+  const uint32_t in_use = Video::TextureSlotsInUseLocked();
+  const size_t need = in_use > kEvictTargetSlots ? size_t(in_use - kEvictTargetSlots) : 1;
+  if (list.size() <= need)
+    return;
+  std::vector<std::pair<uint64_t, u32>> aged;
+  aged.reserve(list.size());
+  for (u32 va : list) {
+    const auto it = g_textures.find(va);
+    aged.emplace_back(it != g_textures.end() && it->second ? it->second->used_frame : 0, va);
+  }
+  std::nth_element(aged.begin(), aged.begin() + std::ptrdiff_t(need), aged.end());
+  list.resize(need);
+  for (size_t i = 0; i < need; ++i)
+    list[i] = aged[i].second;
+}
+}  // namespace
 void EvictIdleTexturesLocked() {
   const bool slots = Video::TextureSlotsInUseLocked() >= kEvictPressureSlots;
   GpuMemoryUsage memory;
@@ -2531,6 +2582,8 @@ void EvictIdleTexturesLocked() {
     if (!t || g_frame - t->used_frame >= limit)
       idle.push_back(va);
   }
+  if (slots)
+    KeepOldestForTable(idle);  // Port 599
   for (u32 va : idle) {
     if (auto it = g_textures.find(va); it != g_textures.end())
       CountRtRelease(it->second.get(), g_rt_released_idle);  // blur-nx (2026-11-17, audit #5)
@@ -2619,6 +2672,8 @@ void EvictColdTexturesLocked(uint64_t reserve, bool force = false) {
     if (!t || g_frame - t->used_frame >= limit)
       cold.push_back(va);
   }
+  if (slots && !force)
+    KeepOldestForTable(cold);  // Port 599
   for (u32 va : cold) {
     if (auto it = g_textures.find(va); it != g_textures.end())
       CountRtRelease(it->second.get(), g_rt_released_cold);  // blur-nx (2026-11-17, audit #5)
@@ -3017,9 +3072,7 @@ void VertexTextureBarrierLocked() {
   g_gpu_writes_since_vertex_barrier = 0;
 }
 
-void TransitionTextureLocked(HostTexture *texture, plume::RenderTextureLayout layout) {
-  if (!texture || !texture->texture || texture->layout == layout)
-    return;
+void TransitionTextureSlowLocked(HostTexture *texture, plume::RenderTextureLayout layout) {
   ++g_layout_epoch;  // banjo-nx (2026-10-26)
   NoteGpuWriteLayoutLocked(layout);  // port 161 (banjo_deko3d_vertex_texture_barrier)
   if (IsDeko3D() && banjo::renut_gpu::Deko3DBarrierLeanOn() && ReadOnlyLayout(texture->layout) &&
@@ -3788,6 +3841,12 @@ uint32_t ResolveSourceStagingSlotLocked(plume::RenderFormat format, uint32_t wid
   return scratch ? ScratchSlot(*scratch) : kInvalidDescriptor;
 }
 
+// Port 720: transition all resolve mip scratch targets together before copying to avoid per-mip barriers.
+REXCVAR_DEFINE_BOOL(renut_resolve_mips_one_barrier, true, "Renut",
+                    "A scaled resolve destination's host levels: the scratch targets made copy sources together before "
+                    "the copies (one barrier). false: one before each copy, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 void UpdateResolveMipsLocked(HostTexture *texture, const plume::RenderRect &rect) {
   auto &s = State();
   plume::RenderCommandList *cmd = Video::CommandListLocked();
@@ -3859,11 +3918,19 @@ void UpdateResolveMipsLocked(HostTexture *texture, const plume::RenderRect &rect
   }
 
   TransitionTextureLocked(&t, plume::RenderTextureLayout::COPY_DEST);
+  static const bool one_barrier = REXCVAR_GET(renut_resolve_mips_one_barrier);
+  if (one_barrier) {
+    for (uint32_t i = 0; i < count; ++i) {
+      if (levels[i].scratch)
+        TransitionTextureLocked(&levels[i].scratch->target, plume::RenderTextureLayout::COPY_SOURCE);
+    }
+  }
   for (uint32_t i = 0; i < count; ++i) {
     const Level &l = levels[i];
     if (!l.scratch)
       continue;
-    TransitionTextureLocked(&l.scratch->target, plume::RenderTextureLayout::COPY_SOURCE);
+    if (!one_barrier)
+      TransitionTextureLocked(&l.scratch->target, plume::RenderTextureLayout::COPY_SOURCE);
     const plume::RenderBox box(l.region.left, l.region.top, l.region.right, l.region.bottom);
     cmd->copyTextureRegion(
         plume::RenderTextureCopyLocation::Subresource(t.texture.get(), i + 1, 0),

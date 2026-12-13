@@ -121,6 +121,16 @@ option(BLUR_FPCR_ONE_MODE "All guest float code in the flush mode (no FPCR switc
 if(BLUR_FPCR_ONE_MODE)
     add_compile_definitions(REX_FPCR_ONE_MODE)
 endif()
+# Port 755 (idea 168): set one flush mode once at thread start only, no test before vector ops.
+option(RENUT_FPCR_SET_AT_START "One flush mode: set at a thread's start only, not tested at vector code (exact)" ON)
+if(RENUT_FPCR_SET_AT_START)
+    add_compile_definitions(REX_FPCR_SET_AT_START)
+endif()
+# Port 755 (idea 169): inline guest clock reader on Switch.
+option(RENUT_CLOCK_INLINE "The guest's time-base reads inline on the Switch (the same count)" ON)
+if(NOT RENUT_CLOCK_INLINE)
+    add_compile_definitions(RENUT_CLOCK_CALL)
+endif()
 # renut-ultimate (2026-11-14, port 140; blur-nx's docs/cpu-near-exact-50-1113.md): the compile-time near-exact switches
 # (rex/ppc/diet_ops.h, context.h, tools/near_exact.py), each the code before when off. NOT bit-exact in rare cases:
 # #1 REX_NX_SNAN_PASS, #2 REX_NX_FCTI_NO_NAN, #17 REX_NX_DIV_NO_CHECK, #41 REX_NX_FCMP_NO_UN, #42 REX_NX_VMINMAX_FAST,

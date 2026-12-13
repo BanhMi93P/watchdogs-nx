@@ -859,11 +859,32 @@ void ConvertVertices(const HostVertexElement *elements, u32 element_count, u32 h
   const std::span<const HostVertexElement> stream_elements(elements, element_count);
   bool copy_only = true, same_layout = host_stride_in == guest_stride && guest_stride % 4 == 0;
   bool finite_elements = false;  // renut-ultimate (audit, 2026-11-07)
+  bool all_halves = element_count != 0;  // Port 642: every element a Copy32 swapping its halves
   for (const HostVertexElement &element : stream_elements) {
     const bool finite = element.conversion == ElementConversion::Copy32Finite;
     finite_elements |= finite;
     copy_only &= (element.conversion == ElementConversion::Copy32 || finite) && !element.swap_halves;
     same_layout &= element.host_offset == element.guest_offset;
+    all_halves &= element.conversion == ElementConversion::Copy32 && element.swap_halves;
+  }
+  if (all_halves && same_layout && banjo::renut_gpu::VertexHalvesOnePassOn()) {
+    SwapWords(guest, host, size_t(vertex_count) * guest_stride / 4, endian ^ 3u);
+    if (banjo::renut_gpu::StoreCardsVerifyOn()) [[unlikely]] {
+      static std::vector<u8> scratch;
+      scratch.assign(size_t(vertex_count) * host_stride_in, 0);
+      bool same = true;
+      for (const HostVertexElement &element : stream_elements) {
+        CopyElementWords(guest + element.guest_offset, guest_stride, scratch.data() + element.host_offset,
+                         host_stride_in, vertex_count, element.host_size / 4, endian ^ 3u);
+        for (u32 v = 0; v < vertex_count && same; ++v)
+          same = std::memcmp(scratch.data() + size_t(v) * host_stride_in + element.host_offset,
+                             host + size_t(v) * host_stride_in + element.host_offset, element.host_size) == 0;
+      }
+      static uint32_t logged = 0;
+      if (!same && logged++ < 8)
+        RGPU_WARN("renut_vertex_halves_one_pass: one pass differs from chunked element conversion");
+    }
+    return;
   }
   // renut-ultimate (audit, 2026-11-07): port 15's finite single floats leave the stream the one-pass swap below when none of
   // the draw's vertices has a word FiniteWords would change (the chunked path otherwise, which applies it).

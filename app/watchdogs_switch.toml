@@ -146,6 +146,8 @@ watchdogs_perf_preset = "performance"
 watchdogs_disable_paraboloid_reflections = true
 watchdogs_disable_depth_prepass = true
 watchdogs_spots_cast_shadows = false
+ssasr_oob_triangles = false
+banjo_renut_heap_walk_every = 0
 
 [input_p1]
 a = ""

@@ -71,6 +71,15 @@ inline uint64_t Now() {
 #endif
 }
 
+#if defined(RENUT_DIAG_CENSUS_OFF)
+// With the census compiled out, an empty Scope (avoids calling an out-of-line destructor).
+class Scope {
+ public:
+  explicit Scope(Stage) {}
+  Scope(const Scope &) = delete;
+  Scope &operator=(const Scope &) = delete;
+};
+#else
 class Scope {
  public:
   explicit Scope(Stage s) : stage_(s), on_(On()) {
@@ -91,6 +100,7 @@ class Scope {
   bool on_;
   uint64_t start_ = 0;
 };
+#endif
 
 // The 10 s line ("stages: ..."), empty with the key off; resets the sums.
 std::string Report(double seconds);

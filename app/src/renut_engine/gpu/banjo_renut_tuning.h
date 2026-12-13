@@ -126,6 +126,224 @@ extern std::atomic<int> g_ab_off;
 // the render thread): the draw path's checks read this one, which the compiler can keep in a register between them.
 extern int g_ab_off_plain;
 #endif
+// Port 654 (renut_draw_switch_table): the draw path's fixed switches (a key read once, with the A/B half) as a byte
+// each in one 192-byte table: 0 not asked yet in this half, 1 off, 2 on. Filled at first call on the render thread
+// (DrawSwitchFill), cleared at AbApply; kDsTableOn stays.
+enum DrawSwitchId : uint8_t {
+  kDsRsKeyWords,
+  kDsSparseStreams,
+  kDsDropUnusedDepth,
+  kDsRsIdWays,
+  kDsEdramInheritViewSync,
+  kDsTileTwins,
+  kDsSpecCensus,
+  kDsCardGroups,
+  kDsPageSerialGroups,
+  kDsConstGroups,
+  kDsKeptTargetsUnhanded,
+  kDsChunkStreams,
+  kDsDynamicBuffers,
+  kDsMeshNext,
+  kDsDiagPush,
+  kDsFetchNoneKept,
+  kDsSpecLinesNarrow,
+  kDsHostPackets,
+  kDsTexSlotsKept,
+  kDsAsuraViewSync32bpp,
+  kDsClearRepeat,
+  kDsTextureMemo4Way,
+  kDsSasrtProfileVs,
+  kDsMeshObjects,
+  kDsIbHeaderPrefetch,
+  kDsStageSwap,
+  kDsSasrtExpShadowNofill,
+  kDsFetchUploadMemo,
+  kDsRangeProofMemo,
+  kDsMeshBindWords,
+  kDsChunkWordsNeon,
+  kDsChainWordFields,
+  kDsGiveReadonly,
+  kDsChainResume,
+  kDsAllSurfaceHeaders,
+  kDsIlomiloClipDisable,
+  kDsClamp7e3,
+  kDsAsuraShadowDirtyRectOn,
+  kDsChainReuseOn,
+  kDsSasrtExpNoExports,
+  kDsSecondSightingOn,
+  kDsChangingFirstOn,
+  kDsRangeCensusOn,
+  kDsDmcColorHandOverReadonlyOn,
+  kDsClipPlaneKeptOn,
+  kDsPersistentSharedVerifyOn,
+  kDsPointFastStateOn,
+  kDsPointFastDrawOn,
+  kDsFetch3DKeptOn,
+  kDsFetchFiltersOn,
+  kDsReuseCensusOn,
+  kDsQuadIndicesOn,
+  kDsWholeCensusOn,
+  kDsWholeNoOverlapOn,
+  kDsWrittenBackoffOn,
+  kDsFetchCensusOn,
+  kDsFetchSameKeptOn,
+  kDsAsuraSpecWrittenTargetsOn,
+  kDsSpecKeepsOn,
+  kDsSpecBoundOnlyOn,
+  kDsTexSlotChunksOn,
+  kDsFastTargetWordsOn,
+  kDsSteadyCensusOn,
+  kDsKeySpecKeptOn,
+  kDsTerrainDiagOn,
+  kDsRttStaticDiagOn,
+  kDsUnleashedCensusOn,
+  kDsLiteralGroupsKeptOn,
+  kDsConstEmptyExitOn,
+  kDsConstSkipCompareOn,
+  kDsMeshTwoWayOn,
+  kDsMeshReproveByObjectOn,
+  kDsMeshReprovePrefetchOn,
+  kDsFillFirstPassSkipOn,
+  kDsStreamSourceMemoOn,
+  kDsGeometryObjectsOn,
+  kDsRangeSourceMemoOn,
+  kDsBoundFetchEndianOn,
+  kDsFetchCacheOn,
+  kDsFetchFamilyOn,
+  kDsTextureEpochPrefetchOn,
+  kDsTextureMemo8kOn,
+  kDsFetchByBaseOn,
+  kDsFetchByBaseCensusOn,
+  kDsFetchContainedOn,
+  kDsFetchContainedFirstOn,
+  kDsFetchPoolSkipContainedOn,
+  kDsFetchCacheSmallOnlyOn,
+  kDsTextureSlotSkipOn,
+  kDsBindCensusOn,
+  kDsSsasrFetchConvHiOn,
+  kDsSsasrScaleSpecOn,
+  kDsSsasrSizeRoundTripOn,
+  kDsAsuraFixed16BiasOn,
+  kDsDrawKindsCensusOn,
+  kDsDepthWordsCensusOn,
+  kDsBatch3First,
+  kDsFdlConfig = kDsBatch3First,
+  kDsFdlWholeVerify,
+  kDsFdlShadowCensus,
+  kDsMohWholeVerify,
+  kDsWgtWholeBuffers,
+  kDsFtDefaultsCopy,
+  kDsFtObjectsVerify,
+  kDsFtSkipVerify,
+  kDsPfcLiteralsResident,
+  kDsBsStreamMask,
+  kDsUvfFetchLead,
+  kDsUvfVerify,
+  kDsSampleMask,
+  kDsEdramCarry,
+  kDsDepthRestore,
+  kDsSmallKeeps,
+  kDsSpecHeld,
+  kDsStepMemo,
+  kDsMemoBindGen,
+  kDsFastForceAny,
+  kDsSpecTable,
+  kDsSpecStamp,
+  kDsKeySpecByKeep,
+  kDsHandOverCensus,
+  kDsImmediateKeys,
+  kDsMemoMatchFirst,
+  kDsBatch4First,
+  kDsIsDeko3D = kDsBatch4First,
+  kDsRt3DepthBiasFields,
+  kDsHbWholeRepeat,
+  kDsHbPipelineTwoWay,
+  kDsDeltasVerify,
+  kDsBindingReset,
+  kDsChainConstants,
+  kDsCpuMemos,
+  kDsPushConstantsVerify,
+  kDsStoreCardsVerify,
+  kDsStoreCards,
+  kDsPushConstants,
+  kDsDiagGpuShaders,
+  kDsConstNanFlush,
+  kDsDmcWideAlpha,
+  kDsBatch6First,
+  kDsFdlDiagAny = kDsBatch6First,
+  kDsWorkload,
+  kDsRrCoveredSkip,
+  kDsBatch7First,
+  kDsCapturePoolRt = kDsBatch7First,
+  kDsCaptureBatchesRt,
+  kDsBatch8First,
+  kDsEdramStencilOn = kDsBatch8First,
+  kDsLoopConstantsOn,
+  kDsPageSerialSupers,
+  kDsMemoSetSecondLines,
+  kDsProfileMarkKept,
+  kDsChunkFieldOne,
+  kDsUserClipPlane,
+  kDsClipPlaneSkip,
+  kDsRound3Keeps,
+  kDsCullBoth,
+  kDsInertDraws,
+  kDsFastPrefetchesLate,
+  kDsMeshPrefetchHitLines,
+  kDsTargetWritesPrefetchOff,
+  kDsKeptHeadersPrefetch,
+  kDsTextureMemo16k,
+  kDsMeshObjects16k,
+  kDsChainFieldsSkip,
+  kDsRecordOpsInline,
+  kDsZeroStreamOnce,
+  kDsGiveBatchBig,
+  kDsCount,
+  kDsTableOn = 191
+};
+struct alignas(64) DrawSwitchTable {
+  uint8_t v[192];
+};
+static_assert(kDsCount <= kDsTableOn);
+extern DrawSwitchTable g_draw_switches;
+void ResetDrawSwitches();
+[[gnu::always_inline]] inline bool DrawSwitchAllowed(unsigned id) {
+  return g_draw_switches.v[kDsTableOn] && g_ab_off_plain != 544 &&
+         (g_ab_off_plain != 546 || id < kDsAsuraShadowDirtyRectOn || id >= kDsBatch3First) &&
+         (g_ab_off_plain != 547 || id < kDsBatch3First || id >= kDsBatch4First) &&
+         (g_ab_off_plain != 548 || id < kDsBatch4First || id >= kDsBatch6First) &&
+         (g_ab_off_plain != 555 || id < kDsBatch6First || id >= kDsBatch7First) &&
+         (g_ab_off_plain != 557 || id < kDsBatch7First || id >= kDsBatch8First);
+}
+[[gnu::always_inline]] inline bool DrawSwitchFill(unsigned id, bool value) {
+  if (DrawSwitchAllowed(id))
+    g_draw_switches.v[id] = value ? 2 : 1;
+  return value;
+}
+template <typename F>
+[[gnu::always_inline]] inline bool DrawSwitchValue(unsigned id, F &&value) {
+  if (const uint8_t v = g_draw_switches.v[id])
+    return v == 2;
+  return DrawSwitchFill(id, value());
+}
+#define RENUT_DRAW_SWITCH_LOCAL(id, expr)                                             \
+  [] {                                                                                \
+    if (const uint8_t renut_ds_ = ::banjo::renut_gpu::g_draw_switches.v[id])          \
+      return renut_ds_ == 2;                                                          \
+    static const bool renut_ds_v_ = (expr);                                           \
+    return ::banjo::renut_gpu::DrawSwitchFill(id, renut_ds_v_);                       \
+  }()
+#define RENUT_DRAW_SWITCH_KNOWN(id)                                                     \
+  if (const uint8_t renut_ds_ = ::banjo::renut_gpu::g_draw_switches.v[id])            \
+  return renut_ds_ == 2
+#define RENUT_SWITCH_HOT(NAME, ID)                                                      \
+  [[gnu::cold, gnu::noinline]] bool NAME##_slow_();                                   \
+  [[gnu::always_inline]] inline bool NAME() {                                         \
+    if (const uint8_t renut_ds_ = ::banjo::renut_gpu::g_draw_switches.v[ID])           \
+      return renut_ds_ == 2;                                                           \
+    return NAME##_slow_();                                                            \
+  }
+RENUT_SWITCH_HOT(DrawRound3KeepsOn, kDsRound3Keeps)
 [[gnu::cold, gnu::noinline]] void LatchTuning();
 // banjo-nx (2026-10-19, render-thread proposal 11): always inline (it was emitted out of line and called 7 times a draw).
 // banjo-nx (2026-10-27, render thread night): a plain load of the flag, not a load-acquire: an LDAR at each of the
@@ -175,14 +393,28 @@ bool UploadCached();
 // banjo_renut_pipeline_memo (2026-10-19, CPU proposal 6): the GetPipelineLocked memo.
 [[gnu::always_inline]] inline bool PipelineMemoOn() { return Latch().pipeline_memo; }
 // banjo_renut_cpu_memos (2026-10-19, CPU proposals 2, 4, 8, 11): the render thread's per-draw lookups memoised.
-[[gnu::always_inline]] inline bool CpuMemosOn() { return Latch().cpu_memos; }
+[[gnu::always_inline]] inline bool CpuMemosOn() {
+  return DrawSwitchValue(kDsCpuMemos, [] { return Latch().cpu_memos; });
+}
 // banjo_renut_store_cards (2026-10-19, CPU proposal 1): cached vertex and index copies proven by the store cards
 // (tools/store_cards.py) instead of a hash at every kick; on only when the generated code marks them.
-[[gnu::always_inline]] inline bool StoreCardsOn() { return Latch().store_cards; }
+[[gnu::always_inline]] inline bool StoreCardsOn() {
+  return DrawSwitchValue(kDsStoreCards, [] { return Latch().store_cards; });
+}
 // banjo_renut_store_cards_verify (PC test): every copy the cards prove is hashed as well; a difference names a writer of
 // guest memory that marks no card.
-[[gnu::always_inline]] inline bool StoreCardsVerifyOn() { return Latch().store_cards_verify; }
-void CountCards(uint64_t bytes, bool clean);
+[[gnu::always_inline]] inline bool StoreCardsVerifyOn() {
+  return DrawSwitchValue(kDsStoreCardsVerify, [] { return Latch().store_cards_verify; });
+}
+extern std::atomic<uint64_t> g_cards_clean, g_cards_clean_bytes, g_cards_dirty;
+inline void CountCards(uint64_t bytes, bool clean) {
+  if (clean) {
+    g_cards_clean.store(g_cards_clean.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    g_cards_clean_bytes.store(g_cards_clean_bytes.load(std::memory_order_relaxed) + bytes, std::memory_order_relaxed);
+  } else {
+    g_cards_dirty.store(g_cards_dirty.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+  }
+}
 void CountCardsMissed(uint64_t bytes);
 // banjo-nx (2026-10-23, batch 6, banjo_renut_kick_reuse): an earlier kick's fetch copy (kind 0) or converted stream (1)
 // of this frame drawn again instead of a new one; kind 2: verify mode found its bytes stale (not used).
@@ -309,7 +541,9 @@ void CountDepthOnly();
 // from the pixel shader's exits on (OutputTrimMask in render/pipeline.cpp, banjoTrim in shader_common.h). A/B 12.
 [[gnu::always_inline]] inline bool OutputTrimOn() { return Latch().output_trim && g_ab_off_plain != 12; }
 [[gnu::always_inline]] inline bool DiagTrimPoison() { return Latch().diag_trim_poison; }  // banjo_renut_diag_trim_poison: its test
-[[gnu::always_inline]] inline bool DiagGpuShadersOn() { return Latch().diag_gpu_shaders; }  // banjo_renut_diag_gpu_shaders (package 28b): the GPU profile split by pixel shader
+[[gnu::always_inline]] inline bool DiagGpuShadersOn() {
+  return DrawSwitchValue(kDsDiagGpuShaders, [] { return Latch().diag_gpu_shaders; });
+}  // banjo_renut_diag_gpu_shaders (package 28b): the GPU profile split by pixel shader
 // banjo_gpu_depth_words_view under Renut's renderer (package 28): textures over a depth resolve's memory sample its
 // words texture through a view instead of a copy (WordsViewSlot in render/textures.cpp). In-run A/B target 13. Counted:
 // binds of such a texture through the view or with the copy path.
@@ -460,7 +694,10 @@ void CountUiUpscale(bool scaled);
 void CountUiDepth(bool filled);
 // 2026-10-20 (the Renut CPU port from sa2-nx): where the render thread's draws come from: 0 immediate (a whole device
 // copy queued by the game thread), 1 replayed from a recorded command buffer (device deltas).
-void CountDrawSource(int source, uint64_t draws = 1);
+extern std::atomic<uint64_t> g_draw_source[2];
+inline void CountDrawSource(int source, uint64_t draws = 1) {
+  g_draw_source[source].store(g_draw_source[source].load(std::memory_order_relaxed) + draws, std::memory_order_relaxed);
+}
 // banjo_renut_resolve_skip (2026-10-19): a resolve whose source and destination are as at the same resolve before is
 // not done again (render/draw.cpp ResolveStateLocked); counted per kind.
 [[gnu::always_inline]] inline bool ResolveSkipOn() { return Latch().resolve_skip; }
@@ -510,7 +747,9 @@ void CountColorNotLeft(int why);
 [[gnu::always_inline]] inline bool Depth24On() { return Latch().depth24; }
 // banjo_deko3d_push_constants (2026-10-19, render-thread proposals 2 and 5): the float constants and SharedConstants
 // pushed into fixed uniform buffers by what changed (render/draw.cpp, "Pushed constants"); _verify checks the model.
-[[gnu::always_inline]] inline bool PushConstantsOn() { return Latch().push_constants; }
+[[gnu::always_inline]] inline bool PushConstantsOn() {
+  return DrawSwitchValue(kDsPushConstants, [] { return Latch().push_constants; });
+}
 // banjo_deko3d_kick_submit (2026-10-19, input latency): a frame's command lists are submitted at the game's kicks, not
 // only at the present; banjo_deko3d_ring_cleaner (render-thread proposal 23): the upload ring cleaned by another core.
 [[gnu::always_inline]] inline bool KickSubmitOn() { return Latch().kick_submit; }
@@ -518,7 +757,9 @@ void CountColorNotLeft(int why);
 [[gnu::always_inline]] inline bool LateInputOn() { return Latch().late_input; }
 [[gnu::always_inline]] inline bool RingCleanerOn() { return Latch().ring_cleaner; }
 void CountKickSubmit(int what);
-[[gnu::always_inline]] inline bool PushConstantsVerifyOn() { return Latch().push_constants_verify; }
+[[gnu::always_inline]] inline bool PushConstantsVerifyOn() {
+  return DrawSwitchValue(kDsPushConstantsVerify, [] { return Latch().push_constants_verify; });
+}
 // sasrt-nx (2026-11-09, RT4; port 54): inline, as CountSharedConstants.
 extern std::atomic<uint64_t> g_pushed[4];
 [[gnu::always_inline]] inline void CountPushedConstants(uint64_t bytes, int what) {
@@ -578,23 +819,23 @@ struct WorkloadFrame {
 extern WorkloadFrame g_workload_frame;
 extern bool g_workload_on;  // deadpool_switch_profiler_counters, latched once (BeforeDeviceCreated)
 [[gnu::always_inline]] inline void NoteWorkloadDraw() {
-  if (g_workload_on)
+  if (DrawSwitchValue(kDsWorkload, [] { return g_workload_on; }))
     ++g_workload_frame.draws;
 }
 [[gnu::always_inline]] inline void NoteWorkloadStreamConvert(uint64_t bytes) {
-  if (g_workload_on)
+  if (DrawSwitchValue(kDsWorkload, [] { return g_workload_on; }))
     g_workload_frame.upload_bytes += bytes;
 }
 [[gnu::always_inline]] inline void NoteWorkloadSubmit() {
-  if (g_workload_on)
+  if (DrawSwitchValue(kDsWorkload, [] { return g_workload_on; }))
     ++g_workload_frame.submits;
 }
 [[gnu::always_inline]] inline void NoteWorkloadResolve() {
-  if (g_workload_on)
+  if (DrawSwitchValue(kDsWorkload, [] { return g_workload_on; }))
     ++g_workload_frame.resolves;
 }
 [[gnu::always_inline]] inline void NoteWorkloadTexUpload(uint64_t bytes) {
-  if (g_workload_on) {
+  if (DrawSwitchValue(kDsWorkload, [] { return g_workload_on; })) {
     ++g_workload_frame.tex_uploads;
     g_workload_frame.upload_bytes += bytes;
   }

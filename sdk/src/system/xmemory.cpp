@@ -74,6 +74,15 @@ REXCVAR_DEFINE_BOOL(heap_used_bitmap, true, "Memory",
 REXCVAR_DEFINE_BOOL(heap_used_bitmap_verify, false, "Memory",
                     "Diagnostic: every range allocation also scans the page table and logs a difference from the "
                     "bit search (the scan's pages are used then)");
+// Port 616: bit search steps past whole runs of used pages at a time (FindFreeRun skip_used_runs).
+REXCVAR_DEFINE_BOOL(heap_used_bitmap_skip_runs, true, "Memory",
+                    "heap_used_bitmap: past a used page the search skips the whole run of used pages after it. "
+                    "false = one step a used page, as before");
+// Port 724: physical heap Release, Decommit and Protect run callbacks first, then hold both locks together.
+REXCVAR_DEFINE_BOOL(memory_physical_one_lock, true, "Memory",
+                    "A physical heap's release, decommit and protect: the access callbacks first, then the parent "
+                    "heap and the physical heap changed under one hold of the locks. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // blur-nx (2026-11-17, CG-08): the indirect call sites' caches (tools/indirect_calls.py). The section's bounds come from
 // the linker (weak: a build without generated code has no such section); the flag says a word was filled since.
@@ -1878,12 +1887,13 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
   uint32_t max_base_page_number = high_page_number + 1 - page_count;
   // Port 474 (heap_used_bitmap): the bit search, the same pages as the scan below, which stays for a low page off the
   // stride (page_bits::kScan), a stride of 0, bits that do not cover the table, the key off, and the verify key.
-  static std::atomic<int8_t> bits_latch{0}, bits_verify_latch{0};
+  static std::atomic<int8_t> bits_latch{0}, bits_verify_latch{0}, skip_runs_latch{0};
   const bool by_bits = page_scan_stride != 0 && uint64_t(used_bits_.size()) * 64 >= page_table_.size() &&
                        ::rex::LatchedFlag(bits_latch, [] { return bool(REXCVAR_GET(heap_used_bitmap)); });
   const uint32_t bits_start =
-      by_bits ? rex::memory::page_bits::FindFreeRun(used_bits_, low_page_number, high_page_number, page_count,
-                                                    page_scan_stride, top_down)
+      by_bits ? rex::memory::page_bits::FindFreeRun(
+                    used_bits_, low_page_number, high_page_number, page_count, page_scan_stride, top_down,
+                    ::rex::LatchedFlag(skip_runs_latch, [] { return bool(REXCVAR_GET(heap_used_bitmap_skip_runs)); }))
               : rex::memory::page_bits::kScan;
   const bool bits_verify = bits_start != rex::memory::page_bits::kScan &&
                            ::rex::LatchedFlag(bits_verify_latch, [] { return bool(REXCVAR_GET(heap_used_bitmap_verify)); });
@@ -2538,6 +2548,17 @@ bool PhysicalHeap::AllocSystemHeap(uint32_t size, uint32_t alignment, uint32_t a
 }
 
 bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
+  static const bool one_lock = REXCVAR_GET(memory_physical_one_lock);  // port 724
+  if (one_lock) {
+    TriggerCallbacks(global_critical_region_.Acquire(), address, size, true, true);
+    auto global_lock = AcquireHostPageReconcileLock();
+    std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+    if (!parent_heap_->Decommit(GetPhysicalAddress(address), size)) {
+      REXSYS_ERROR("PhysicalHeap::Decommit failed due to parent heap failure");
+      return false;
+    }
+    return BaseHeap::Decommit(address, size);
+  }
   auto global_lock = global_critical_region_.Acquire();
 
   uint32_t parent_address = GetPhysicalAddress(address);
@@ -2553,6 +2574,33 @@ bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
 }
 
 bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
+  static const bool one_lock = REXCVAR_GET(memory_physical_one_lock);  // port 724
+  if (one_lock) {
+    uint32_t parent_base_address = GetPhysicalAddress(base_address);
+    uint32_t region_size = 0;
+    {
+      auto callback_lock = global_critical_region_.Acquire();
+      if (QuerySize(base_address, &region_size)) {
+        TriggerCallbacks(std::move(callback_lock), base_address, region_size, true, true);
+      }
+    }
+    bool released = false;
+    {
+      auto global_lock = AcquireHostPageReconcileLock();
+      std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+      if (!parent_heap_->Release(parent_base_address, out_region_size)) {
+        REXSYS_ERROR("PhysicalHeap::Release failed due to parent heap failure");
+        return false;
+      }
+      released = BaseHeap::Release(base_address, out_region_size);
+    }
+    if (released && region_size) {
+      if (auto cb = GetPhysicalFreeCallback()) {
+        cb(parent_base_address, region_size);
+      }
+    }
+    return released;
+  }
   auto global_lock = global_critical_region_.Acquire();
 
   uint32_t parent_base_address = GetPhysicalAddress(base_address);
@@ -2585,6 +2633,19 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
 
 bool PhysicalHeap::Protect(uint32_t address, uint32_t size, uint32_t protect,
                            uint32_t* old_protect) {
+  static const bool one_lock = REXCVAR_GET(memory_physical_one_lock);  // port 724
+  if (one_lock) {
+    if (protect & memory::kMemoryProtectWrite) {
+      TriggerCallbacks(global_critical_region_.Acquire(), address, size, true, true, false);
+    }
+    auto global_lock = AcquireHostPageReconcileLock();
+    std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+    if (!parent_heap_->Protect(GetPhysicalAddress(address), size, protect, old_protect)) {
+      REXSYS_ERROR("PhysicalHeap::Protect failed due to parent heap failure");
+      return false;
+    }
+    return BaseHeap::Protect(address, size, protect);
+  }
   auto global_lock = global_critical_region_.Acquire();
 
   // Only invalidate if making writable again, for simplicity - not when simply

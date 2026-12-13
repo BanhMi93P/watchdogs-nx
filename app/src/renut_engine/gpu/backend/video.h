@@ -181,7 +181,10 @@ struct VideoState {
   // has for it: width, height, depth or layers; deko3d only, zeros elsewhere), and a count of the changes to it
   // (TextureSlotDimsLocked, render/draw.cpp's stacked layer counts and texel step sizes).
   std::vector<std::array<uint32_t, 3>> texture_slot_dims;
-  uint64_t texture_slot_dims_epoch = 0;
+  // (texture_slot_dims_epoch: g_texture_slot_dims_epoch)
+  // pgr4-nx (2026-12-08): per slot, whether its width and height are known and at most 16384 (the texel step
+  // words' test at scale code 0), kept with the sizes (TextureSlotDimsOkLocked: one byte read instead of a call a word).
+  std::vector<uint8_t> texture_slot_dims_ok;
   std::vector<bool> sampler_slot_used;
   std::unique_ptr<plume::RenderTexture> null_texture;
   std::unique_ptr<plume::RenderTextureView> null_texture_view;
@@ -396,6 +399,7 @@ inline VideoState &State() {
   return s ? *s : StateSlow();
 }
 
+extern uint64_t g_texture_slot_dims_epoch;
 class Video {
 public:
   // UI thread. Creates the plume device, swapchain and renderer pipelines.
@@ -454,8 +458,11 @@ public:
   static uint64_t StageVertexFillsLocked(void (*run)(void *), void *ctx);
   static uint64_t PendingVertexFillTicket();
   static void WaitPendingVertexFills();
-  static plume::RenderCommandList *CommandListLocked();
-  static UploadRing &UploadsLocked();
+  static plume::RenderCommandList *CommandListLocked() { return State().command_list; }
+  static UploadRing &UploadsLocked() {
+    auto &s = State();
+    return s.uploads[s.frame];
+  }
 
   // blur-nx (2026-11-17, audit #4, blur_renut_texture_pool): a render-target image given back (reused once the in-flight
   // frames are done with it), and one of the same description taken from the pool (null: none there; make one).
@@ -473,7 +480,8 @@ public:
   // ssasr-nx (2026-12-01): slot's level-0 query size as the shaders' texture size buffer has it (3 words; zeros for a
   // slot out of range or off deko3d), and a count that changes whenever any slot's size does.
   static const uint32_t *TextureSlotDimsLocked(uint32_t slot);
-  static uint64_t TextureSlotDimsEpochLocked();
+  static const uint8_t *TextureSlotDimsOkLocked(uint32_t &count);
+  static uint64_t TextureSlotDimsEpochLocked() { return g_texture_slot_dims_epoch; }
   // The bindless texture slots taken (freed ones count until the in-flight
   // frames are done with them).
   static uint32_t TextureSlotsInUseLocked();

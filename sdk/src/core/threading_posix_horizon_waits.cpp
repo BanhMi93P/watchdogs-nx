@@ -118,6 +118,12 @@ REXCVAR_DEFINE_INT32(switch_thread_stack_pool, 4, "Threading",
     .range(4, 64)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 727: post the suspend semaphore only for self-suspension, and svcSetThreadActivity resume only when svc paused.
+REXCVAR_DEFINE_BOOL(thread_suspend_tokens, true, "Threading",
+                    "Switch: a Resume posts the suspend semaphore only for a thread that suspended itself on it, "
+                    "and resumes with svcSetThreadActivity only a thread paused that way. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_BOOL(thread_wait_blocking, true, "Threading",
                     "Event-driven waits: WaitMultiple parks on a wake point "
                     "instead of polling every 1 ms, "
@@ -2438,16 +2444,19 @@ public:
     if (suspend_count_ == 0 && state_ == State::kSuspended) {
       state_ = State::kRunning;
 #if defined(__SWITCH__)
-      // Counterpart of RexSwitchPauseThread in Suspend(). The semaphore below
-      // wakes a thread that suspended itself from WaitSuspended(); this call
-      // resumes a thread that was paused from outside. Both are needed,
-      // because they are two different suspension paths.
-      if (!pthread_equal(thread_, pthread_self()) && !HandleGone()) {
+      static const bool tokens = REXCVAR_GET(thread_suspend_tokens);  // port 727
+      if ((!tokens || svc_paused_) && !pthread_equal(thread_, pthread_self()) && !HandleGone()) {
         RexSwitchResumeThread(thread_);
       }
-#endif
+      svc_paused_ = false;
+      if (!tokens || token_owed_) {
+        token_owed_ = false;
+        sem_post(suspend_sem_ptr());
+      }
+#else
       // Async-signal-safe wakeup for WaitSuspended() from signal handler path.
       sem_post(suspend_sem_ptr());
+#endif
     }
     state_signal_.notify_all();
     return true;
@@ -2466,6 +2475,11 @@ public:
       }
       state_ = State::kSuspended;
       ++suspend_count_;
+#if defined(__SWITCH__)
+      if (is_current_thread) {
+        token_owed_ = true;  // port 727
+      }
+#endif
     }
 
     if (is_current_thread) {
@@ -2474,16 +2488,15 @@ public:
     }
 
 #if defined(__SWITCH__)
-    // Careful: pthread_kill does not work here.
-    //
-    // On Horizon newlib accepts the call and returns 0, but the signal is never
-    // delivered. The result would be the worst possible: the state would say
-    // kSuspended, the function would return true, and the thread would keep
-    // running happily. A bug that compiles, gives no warning and shows up later
-    // as random corruption.
-    //
     // svcSetThreadActivity is the system's real mechanism.
-    return !HandleGone() && RexSwitchPauseThread(thread_) == 0;
+    if (HandleGone() || RexSwitchPauseThread(thread_) != 0) {
+      return false;
+    }
+    {
+      std::unique_lock<std::mutex> lock(state_mutex_);
+      svc_paused_ = true;  // port 727
+    }
+    return true;
 #else
     int result =
         pthread_kill(thread_, GetSystemSignal(SignalType::kThreadSuspend));
@@ -2591,6 +2604,10 @@ private:
   int exit_code_;
   State state_;            // Protected by state_mutex_
   uint32_t suspend_count_; // Protected by state_mutex_
+#if defined(__SWITCH__)
+  bool token_owed_ = false;  // port 727 (state_mutex_)
+  bool svc_paused_ = false;  // port 727 (state_mutex_)
+#endif
 #if defined(__APPLE__)
   sem_t *suspend_sem_ = SEM_FAILED;
   sem_t *suspend_sem_ptr() { return suspend_sem_; }

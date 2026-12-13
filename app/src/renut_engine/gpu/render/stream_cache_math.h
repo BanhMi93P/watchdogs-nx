@@ -61,4 +61,20 @@ inline bool CoversHalf(uintptr_t lo, uintptr_t hi, uintptr_t a_lo, uintptr_t a_h
   return uint64_t(b - a) >= uint64_t(hi - lo) / 2;
 }
 
+inline bool RefusedRecently(uint64_t refused_frame, uint64_t frame, uint64_t window) {
+  return refused_frame != UINT64_MAX && frame >= refused_frame && frame - refused_frame < window;
+}
+
+// pgr4-nx (2026-12-07, renut_whole_written_backoff): the frames a whole stream found written at 'streak' checks in a row
+// (on different frames) waits before its pages are read again: none below 'min_streak'; then 'first', doubling at each
+// further refusal, at most 'max'. 0: no wait (or 'first' or 'max' 0).
+inline uint64_t WrittenBackoffFrames(uint32_t streak, uint32_t min_streak, uint64_t first, uint64_t max) {
+  if (streak < min_streak || first == 0 || max == 0)
+    return 0;
+  uint64_t frames = first;
+  for (uint32_t i = min_streak; i < streak && frames < max; ++i)
+    frames *= 2;
+  return frames < max ? frames : max;
+}
+
 }  // namespace renut::gpu

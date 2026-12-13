@@ -28,6 +28,7 @@
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -1069,6 +1070,23 @@ void NotePipelineBuilt() {
 std::atomic<int> g_ab_off{0};
 int g_ab_off_plain = 0;  // banjo-nx (2026-11-20, batch #3): see the header
 #endif
+REXCVAR_DEFINE_BOOL(renut_draw_switch_table, true, "Renut",
+                    "Renut's renderer: the draw path's fixed switches answered from one 192-byte table (a byte each, "
+                    "filled at their first call in an A/B half), not each from a static of its own. Exact")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_draw_round3_keeps, true, "Renut",
+                    "Renut's renderer: seven small keeps of render-thread round 3 (aliased-colour call only with depth "
+                    "restore, fast-force and diagnostics tests only when configured, ring run lines prefetched, fetch "
+                    "spec-line snapshot only when section runs, vertex texture sampling kept, give-back sizes early). Exact")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+DrawSwitchTable g_draw_switches;
+void ResetDrawSwitches() {
+  std::memset(g_draw_switches.v, 0, kDsCount);  // (kDsTableOn stays)
+}
+bool DrawRound3KeepsOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_draw_round3_keeps);
+  return DrawSwitchFill(kDsRound3Keeps, on);
+}
 
 namespace {
 
@@ -1366,6 +1384,7 @@ void AbApply(int target, bool on) {
   if (sasrt::gpu_round::g_latched_ready.load(std::memory_order_acquire))
     sasrt::gpu_round::RefreshEffective();
   sasrt::gpu_round::ApplyPlume();  // sasrt-nx (2026-11-08): the GPU round's plume items follow the half
+  ResetDrawSwitches();             // every switch asked again in this half
   if (target == 26)  // banjo-nx (2026-10-26): read by every setter, so a plain flag (d3d_native.h)
     renut::gpu::native::g_touch_compare = on && REXCVAR_GET(banjo_renut_touch_compare);
   if (target == 27)
@@ -1386,11 +1405,9 @@ void AbApply(int target, bool on) {
 #endif
   }
 }
-// 2026-10-20: CountDrawSource's counts (the render thread's).
-std::atomic<uint64_t> g_draw_source[2];
-
-
 }  // namespace
+// 2026-10-20: CountDrawSource's counts (the render thread's); out of anonymous namespace for inline header.
+std::atomic<uint64_t> g_draw_source[2];
 
 std::atomic<uint64_t> g_last_report_us{0};  // blur-nx (2026-11-17, audit #31): StatsGameFrame's report, its last time
 
@@ -2103,9 +2120,7 @@ int Deko3DBackgroundCompileShare() {
 
 // (CountDepthFloatSampled: inline in the header since 2026-11-20)
 
-void CountDrawSource(int source, uint64_t draws) {
-  g_draw_source[source].store(g_draw_source[source].load(std::memory_order_relaxed) + draws, std::memory_order_relaxed);
-}
+// (CountDrawSource: inline in banjo_renut_tuning.h)
 
 void CountDrawnResolve() {
   Bump(g_resolves_drawn, 1);
@@ -2215,14 +2230,7 @@ void CountExactCheck(uint64_t bytes, bool stale, bool repeat_in_frame) {
   }
 }
 
-void CountCards(uint64_t bytes, bool clean) {
-  if (clean) {
-    Bump(g_cards_clean, 1);
-    Bump(g_cards_clean_bytes, bytes);
-  } else {
-    Bump(g_cards_dirty, 1);
-  }
-}
+// (CountCards: inline in banjo_renut_tuning.h)
 
 void CountCardsMissed(uint64_t) { Bump(g_cards_missed, 1); }
 
@@ -2811,6 +2819,7 @@ static void LoadTagsNarrowMap() {
 
 void BeforeDeviceCreated() {
   g_workload_on = REXCVAR_GET(deadpool_switch_profiler_counters);  // deadpool-nx: latched once, read at every draw
+  g_draw_switches.v[kDsWorkload] = 0;
   renut::gpu::native::g_touch_compare = REXCVAR_GET(banjo_renut_touch_compare);  // banjo-nx (2026-10-26)
   renut::gpu::native::g_tags_apart = REXCVAR_GET(banjo_renut_tags_apart);
   LoadTagsNarrowMap();  // ssasr-nx (941eac99, N18; port 388)
@@ -3006,6 +3015,7 @@ void LatchTuning() {
     }
     g_latched.counts = logged && REXCVAR_GET(banjo_renut_draw_counts);
   }
+  g_draw_switches.v[kDsTableOn] = REXCVAR_GET(renut_draw_switch_table) ? 1 : 0;
   g_latched.ready = true;  // banjo-nx (2026-11-20, batch #3): Latch() reads this one
   g_latched_ready.store(true, std::memory_order_release);
   });

@@ -312,6 +312,10 @@ struct FPSCRRegister {
   }
 
   REX_SMALL_HELPER void enableFlushMode() noexcept {
+#if defined(REX_FPCR_ONE_MODE) && defined(REX_FPCR_SET_AT_START)
+    // Port 755 (idea 168): flush mode is set once at thread start (InitHost) and guest FPSCR writes preserve it.
+    return;
+#endif
     if ((csr & FlushMask) != FlushMask) [[unlikely]] {
       REX_FPU_CENSUS_REGION_END();
       REX_SYS_CENSUS_SITE(rex::syscount::kCensusFlushWrite);

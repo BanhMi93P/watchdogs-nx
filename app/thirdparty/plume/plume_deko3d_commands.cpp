@@ -891,6 +891,12 @@ namespace plume {
         g_texSkip = on;
     }
 
+    static bool g_markPrefetch = true;  // Port 713: Deko3DSetMarkPrefetch
+
+    void Deko3DSetMarkPrefetch(bool on) {
+        g_markPrefetch = on;
+    }
+
     void Deko3DSharedLinesWritten(RenderCommandList *commandList, uint32_t lines) {
         if (commandList)
             static_cast<Deko3DCommandList *>(commandList)->texLinesWritten |= lines;
@@ -907,15 +913,27 @@ namespace plume {
         const Deko3DDescriptorSet *set = boundImageSetObj;
         if (set && id < set->imageTextures.size()) {
             if (const Deko3DTexture *t = set->imageTextures[id]) {
-                t->sampledEpoch = g_deko3dTexDropEpoch.load(std::memory_order_relaxed);
-                t->usedWaitEpoch = g_deko3dWaitEpoch.load(std::memory_order_relaxed);
-                t->usedFullEpoch = g_deko3dFullEpoch.load(std::memory_order_relaxed);
-                t->usedInList = listSerial;
-                if (const Deko3DTexture *of = t->aliasOf) {  // ssasr-nx (2026-11-28, Deko3DRowAlias): its memory's own
-                    of->sampledEpoch = t->sampledEpoch;
-                    of->usedWaitEpoch = t->usedWaitEpoch;
-                    of->usedFullEpoch = t->usedFullEpoch;
-                    of->usedInList = listSerial;
+                // Port 713: avoid dirtying cache lines when epochs already match.
+                const uint64_t sampled = g_deko3dTexDropEpoch.load(std::memory_order_relaxed);
+                const uint64_t used = g_deko3dWaitEpoch.load(std::memory_order_relaxed);
+                const uint64_t full = g_deko3dFullEpoch.load(std::memory_order_relaxed);
+                if (t->sampledEpoch != sampled)
+                    t->sampledEpoch = sampled;
+                if (t->usedWaitEpoch != used)
+                    t->usedWaitEpoch = used;
+                if (t->usedFullEpoch != full)
+                    t->usedFullEpoch = full;
+                if (t->usedInList != listSerial)
+                    t->usedInList = listSerial;
+                if (const Deko3DTexture *of = t->aliasOf) {
+                    if (of->sampledEpoch != sampled)
+                        of->sampledEpoch = sampled;
+                    if (of->usedWaitEpoch != used)
+                        of->usedWaitEpoch = used;
+                    if (of->usedFullEpoch != full)
+                        of->usedFullEpoch = full;
+                    if (of->usedInList != listSerial)
+                        of->usedInList = listSerial;
                 }
             }
         }
@@ -996,6 +1014,12 @@ namespace plume {
                     memcpy(&sampler, words + b.samplerWord, 4);
                 handles[k] = (texture & 0xFFFFFu) | ((sampler & 0xFFF00000u) + b.samplerVariant);  // vivapinata-nx: the variant
                 same = same && handles[k] == boundTex[st][k];
+                if (g_markPrefetch && handles[k] != boundTex[st][k] && boundImageSetObj) {
+                    const uint32_t id = handles[k] & 0xFFFFFu;
+                    if (id < boundImageSetObj->imageTextures.size())
+                        if (const Deko3DTexture *t = boundImageSetObj->imageTextures[id])
+                            __builtin_prefetch(&t->sampledEpoch, 1);
+                }
             }
             // banjo-nx (2026-10-19, GPU, txq): the sizes of the bindings the shader reads from the texture size
             // buffer (entry k for the pixel stage, 32 + k for the vertex stage), updated where they changed. Also when
@@ -2762,10 +2786,18 @@ namespace plume {
         return swapchain;
     }
 
-    void Deko3DCommandQueue::executeCommandLists(const RenderCommandList **commandLists, uint32_t count, RenderCommandSemaphore **, uint32_t, RenderCommandSemaphore **, uint32_t, RenderCommandFence *signalFence) {
+    void Deko3DCommandQueue::executeCommandLists(const RenderCommandList **commandLists, uint32_t count, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount, RenderCommandSemaphore **, uint32_t, RenderCommandFence *signalFence) {
         // One queue: its order already serialises what semaphores order in Vulkan (acquires and presents are queue
         // operations in deko3d).
         checkQueue(device, "before a submission");  // port 167
+        // Port 643: wait for CPU-acquired swapchain fence before submitting drawing lists.
+        for (uint32_t i = 0; waitSemaphores && i < waitSemaphoreCount; i++) {
+            Deko3DCommandSemaphore *sem = static_cast<Deko3DCommandSemaphore *>(waitSemaphores[i]);
+            if (sem && sem->pending) {
+                dkQueueWaitFence(device->queue, &sem->fence);
+                sem->pending = false;
+            }
+        }
         uint64_t maxListSerial = 0;
         for (uint32_t i = 0; i < count; i++) {
             const Deko3DCommandList *cl = static_cast<const Deko3DCommandList *>(commandLists[i]);
@@ -2969,6 +3001,22 @@ namespace plume {
         if (!swapchain)
             return false;
         dkQueuePresentImage(device->queue, swapchain, int(textureIndex));
+        return true;
+    }
+
+    bool Deko3DAcquireImageOnCpu(RenderSwapChain *swapChain, RenderCommandSemaphore *semaphore, uint32_t *textureIndex) {
+        Deko3DSwapChain *sc = static_cast<Deko3DSwapChain *>(swapChain);
+        Deko3DCommandSemaphore *sem = static_cast<Deko3DCommandSemaphore *>(semaphore);
+        if (!sc || !sc->swapchain || !sem || !textureIndex)
+            return false;
+        int slot = -1;
+        DkFence fence{};
+        dkSwapchainAcquireImage(sc->swapchain, &slot, &fence);
+        if (slot < 0)
+            return false;
+        sem->fence = fence;
+        sem->pending = true;
+        *textureIndex = uint32_t(slot);
         return true;
     }
 

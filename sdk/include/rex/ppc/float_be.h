@@ -18,7 +18,19 @@
 namespace rex::ppc {
 
 [[gnu::always_inline]] inline void FloatToBigEndian(void* p, float f) noexcept {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__GNUC__) && !defined(REX_FLOAT_BE_LANE_FORM)
+  if (__builtin_constant_p(f)) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u = __builtin_bswap32(u);
+    std::memcpy(p, &u, 4);
+    return;
+  }
+  // Port 755 (idea 189): swap into a separate vector register so values reused after the store avoid fmov s, s.
+  float swapped;
+  asm("rev32 %0.8b, %1.8b" : "=w"(swapped) : "w"(f));
+  std::memcpy(p, &swapped, 4);  // str s
+#elif defined(__aarch64__) || defined(_M_ARM64)
   const float32x2_t v = vset_lane_f32(f, vdup_n_f32(0.0f), 0);
   const float s = vget_lane_f32(vreinterpret_f32_u8(vrev32_u8(vreinterpret_u8_f32(v))), 0);  // rev32
   std::memcpy(p, &s, 4);                                                                   // str s

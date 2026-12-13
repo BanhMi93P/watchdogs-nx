@@ -26,17 +26,22 @@
 #include <rex/types.h>
 
 #include "renut_engine/gpu/render/draw.h"
+#include "renut_engine/gpu/guest/guest_memory.h"  // Port 710: GuestPtr for inline IsRecordingCommandBuffer
 
 namespace renut::gpu {
 
-// True while the device records a command buffer.
-bool IsRecordingCommandBuffer(u32 device_va);
+// Port 710: inline check of the device's command buffer word.
+[[gnu::always_inline]] inline bool IsRecordingCommandBuffer(u32 device_va) {
+  const auto *word = GuestPtr<const be_u32>(device_va + d3d::kDeviceOffsetCommandBuffer);
+  return word && u32(*word) != 0;
+}
 
 // halo3-nx (2026-11-03, banjo_renut_recorded_binds; d3d/hooks/shader.cpp): a game thread, at a draw: the id of the
 // D3DVertexShader_Bind its shader has now (0: none). The render thread, before that draw: the shader record takes it.
 u32 LastBindingOf(u32 shader_va);
 // ssasr-nx (2026-11-27, batch 5 H9): raised when a shader's last binding may have changed (d3d/hooks/shader.cpp).
 extern std::atomic<uint32_t> g_last_binding_gen;
+void NoteDrawBindingsChanged();  // Port 712: raised alongside g_last_binding_gen (backend/queued.cpp)
 void ApplyBindingLocked(u32 id);
 
 // After the original BeginCommandBuffer: drops what the buffer held before.

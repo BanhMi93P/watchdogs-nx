@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include <rex/chrono/guest_clock.h>
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -263,14 +264,7 @@ std::mutex tick_mutex_;
 // The base of the lock-free count (clock_lock_free). RecomputeGuestTickScalar publishes a new one whole and never
 // frees the old one, which a reader may still hold (two in all: set_guest_tick_frequency and
 // set_guest_time_scalar at start).
-struct TickBase {
-  uint64_t host;
-  uint64_t guest;
-  uint64_t num;
-  uint64_t den;
-  uint64_t max_delta;  // the largest host delta whose product with num fits in 64 bits
-  uint64_t recip = 0;  // rr6-nx (2026-11-08): floor(2^64 / den) for den >= 2 (DivideByDen); 0: divide
-};
+// (TickBase: rex/chrono/guest_clock.h, the inline read's too)
 const TickBase initial_tick_base_{last_host_tick_count_, 0, 1, 1, std::numeric_limits<uint64_t>::max()};
 std::atomic<const TickBase*> tick_base_{&initial_tick_base_};
 // clock_lock_free as RecomputeGuestTickScalar last read it (Runtime::Setup, after the toml): a cvar read is a call.
@@ -293,6 +287,16 @@ alignas(64) std::atomic<uint64_t> clock_mark_{0};
 uint64_t mark_step_ticks_ = 0;
 uint64_t nap_ticks_ = 0;
 std::atomic<bool> nap_clamp_{false};
+
+// Port 755 (idea 169): inline guest clock shared cache line; limit=UINT64_MAX when un-clamped (including clock_no_scaling).
+GuestClockLine g_guest_clock_line;
+inline void PublishInlineRead(const TickBase* base, uint64_t mark) {
+  const bool on = fast_read_.load(std::memory_order_relaxed) && base->recip != 0;
+  g_guest_clock_line.base.store(base, std::memory_order_release);
+  g_guest_clock_line.limit.store(!on ? 0 : nap_clamp_.load(std::memory_order_relaxed) ? mark + mark_step_ticks_
+                                                                                      : std::numeric_limits<uint64_t>::max(),
+                                 std::memory_order_release);
+}
 
 // The host count, inline where the platform's is one register read.
 [[gnu::always_inline]] inline uint64_t HostTicksNow() {
@@ -360,6 +364,7 @@ inline uint64_t GuestTicksAt(const TickBase& base, uint64_t host_tick_count) {
   tick_base_.store(slot, std::memory_order_release);
   last_host_tick_count_ = now;
   clock_mark_.store(now, std::memory_order_release);
+  PublishInlineRead(slot, now);
   static uint32_t naps = 0;
   ++naps;
   REXLOG_INFO("[clock] {} ms with no clock read cut out of the guest's time (the process suspended: asleep "
@@ -378,6 +383,8 @@ inline uint64_t GuestTicksAt(const TickBase& base, uint64_t host_tick_count) {
     // Only forward: a thread holding an older count must not move it back.
     while (now > mark && !clock_mark_.compare_exchange_weak(mark, now, std::memory_order_relaxed)) {
     }
+    if (g_guest_clock_line.limit.load(std::memory_order_relaxed) != 0)
+      g_guest_clock_line.limit.store(now + mark_step_ticks_, std::memory_order_release);
   }
 }
 
@@ -399,22 +406,28 @@ void RecomputeGuestTickScalar() {
   std::lock_guard<std::mutex> lock(tick_mutex_);
   guest_tick_ratio_ = frac;
   lock_free_.store(REXCVAR_GET(clock_lock_free), std::memory_order_relaxed);
-  // The lock-free base moves to now, so the count goes on from where the old ratio took it.
-  const uint64_t host_now = Clock::QueryHostTickCount();
-  const TickBase* old_base = tick_base_.load(std::memory_order_relaxed);
-  const TickBase next{host_now, GuestTicksAt(*old_base, host_now), frac.first, frac.second,
-                      std::numeric_limits<uint64_t>::max() / frac.first, ReciprocalOf(frac.second)};
-  TickBase* slot = tick_base_slots_used_ < std::size(tick_base_slots_)
-                       ? &tick_base_slots_[tick_base_slots_used_++].base
-                       : new TickBase;
-  *slot = next;
-  tick_base_.store(slot, std::memory_order_release);
+  const bool no_scaling = REXCVAR_GET(clock_no_scaling);
 #if REX_CLOCK_RAW_AVAILABLE
   const bool raw = REXCVAR_GET(clock_source_raw);  // the fast read takes the platform's count
 #else
   const bool raw = false;
 #endif
-  fast_read_.store(REXCVAR_GET(clock_lock_free) && !REXCVAR_GET(clock_no_scaling) &&
+  // The lock-free base moves to now, so the count goes on from where the old ratio took it.
+  // When clock_no_scaling is enabled (and not counting calls / raw source), publish {0, 0, num, den, ...}
+  // so inline reads compute exact host_tick * num / den via 128-bit reciprocal without nap clamping.
+  const uint64_t host_now = Clock::QueryHostTickCount();
+  const TickBase* old_base = tick_base_.load(std::memory_order_relaxed);
+  const TickBase next = no_scaling
+      ? TickBase{0, 0, frac.first, frac.second,
+                 std::numeric_limits<uint64_t>::max() / frac.first, ReciprocalOf(frac.second)}
+      : TickBase{host_now, GuestTicksAt(*old_base, host_now), frac.first, frac.second,
+                 std::numeric_limits<uint64_t>::max() / frac.first, ReciprocalOf(frac.second)};
+  TickBase* slot = tick_base_slots_used_ < std::size(tick_base_slots_)
+                       ? &tick_base_slots_[tick_base_slots_used_++].base
+                       : new TickBase;
+  *slot = next;
+  tick_base_.store(slot, std::memory_order_release);
+  fast_read_.store((REXCVAR_GET(clock_lock_free) || no_scaling) &&
                        !REXCVAR_GET(clock_count_calls) && !raw,
                    std::memory_order_release);
   // port 57 (clock_nap_clamp): the steps in host ticks, the mark at now, then the switch.
@@ -422,8 +435,9 @@ void RecomputeGuestTickScalar() {
   mark_step_ticks_ = host_frequency / 200;
   nap_ticks_ = host_frequency / 4;
   clock_mark_.store(host_now, std::memory_order_release);
-  const bool clamp = REXCVAR_GET(clock_nap_clamp) && !REXCVAR_GET(clock_no_scaling);
+  const bool clamp = REXCVAR_GET(clock_nap_clamp) && !no_scaling;
   nap_clamp_.store(clamp, std::memory_order_release);
+  PublishInlineRead(slot, host_now);
 }
 
 // Update the guest timer for all threads.

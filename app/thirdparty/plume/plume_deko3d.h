@@ -479,6 +479,9 @@ namespace plume {
     };
 
     struct Deko3DCommandSemaphore : RenderCommandSemaphore {
+        // Port 643: swapchain image acquired on CPU; queue waits for its fence at submit.
+        DkFence fence{};
+        bool pending = false;
     };
 
     struct Deko3DFramebuffer : RenderFramebuffer {
@@ -1105,7 +1108,8 @@ namespace plume {
     void Deko3DSetStorageImage(RenderDescriptorSet *set, uint32_t descriptorIndex, const RenderTexture *texture);
     void Deko3DBindComputeImage(RenderCommandList *commandList, uint32_t binding, const RenderDescriptorSet *set,
                                 uint32_t descriptorIndex);
-    // ssasr-nx (2026-12-01, the Sunshine Tour shader work): a pixel shader's preshader program (Deko3DShaderUsage::
+    // pgr4-nx (2026-12-07): acquire swapchain image on CPU without stalling behind staged kicks.
+    bool Deko3DAcquireImageOnCpu(RenderSwapChain *swapChain, RenderCommandSemaphore *semaphore, uint32_t *textureIndex);
     // preProgram; null when it has none). Its words: Deko3DPreSlot (a slot's start: arg 0 a float result, 1 a 32-bit
     // integer or bool) or an operation, the opcode in bits 0-7 and its argument in bits 8-31 (P: register << 2 | the
     // component, S: the shared word's vec4 << 2 | the component); Deko3DPreK is followed by its 32 bits.
@@ -1208,6 +1212,7 @@ namespace plume {
     // texture words are those of its last run (default true); and the 64-byte lines of the CPU copy of the shared
     // constants (Deko3DSetSharedWords) the renderer changed (bit i = line i).
     void Deko3DSetTextureSkip(bool on);
+    void Deko3DSetMarkPrefetch(bool on);  // Port 713: bindTextures marks prefetch + epoch dirty check.
     void Deko3DSharedLinesWritten(RenderCommandList *commandList, uint32_t lines);
     // katamari-nx (2026-10-30): fragment-stage textures bound by descriptor slot (sampler 0), bindings first.., for a
     // host pipeline whose shader declares them bound (tools/deko3d_glsl.py: host shaders' multisampled textures,
@@ -1369,7 +1374,7 @@ namespace plume {
     extern std::atomic<int> g_deko3dProvisionalPipelines;
     extern bool g_deko3dProvisionalCount;
     void Deko3DSetProvisionalCount(bool on);
-    inline bool Deko3DRefreshPipeline(RenderPipeline *pipeline) {
+    [[gnu::always_inline]] inline bool Deko3DRefreshPipeline(RenderPipeline *pipeline) {
         if (g_deko3dProvisionalCount && g_deko3dProvisionalPipelines.load(std::memory_order_relaxed) == 0)
             return false;  // none is provisional: the answer the pipeline's flag would give
         auto *p = static_cast<Deko3DPipeline *>(pipeline);

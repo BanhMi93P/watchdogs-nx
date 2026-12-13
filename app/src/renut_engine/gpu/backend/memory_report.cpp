@@ -49,7 +49,7 @@ REXCVAR_DEFINE_DOUBLE(renut_memory_report, 30.0, "Nuts&Bolts/Debug",
                       "Seconds between memory reports in the log (process, GPU and the "
                       "renderer's pools); 0 turns them off.");
 // banjo-nx (2026-10-28, per-draw night: the heap): see the Switch heap line below.
-REXCVAR_DEFINE_INT32(banjo_renut_heap_walk_every, 10, "Nuts&Bolts/Debug",
+REXCVAR_DEFINE_INT32(banjo_renut_heap_walk_every, 0, "Nuts&Bolts/Debug",
                      "Switch: the heap's in-use figures (mallinfo, which walks every free piece of the heap with the "
                      "malloc lock held: 25-46 ms on the render thread in the d4 city) every Nth memory report (10: "
                      "every 5 minutes at the 30 s default); the reports between print the heap's room only (O(1)). "

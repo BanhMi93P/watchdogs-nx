@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 
+#include <rex/memory/utils.h>  // port 615: GetTLSValueFast (load_and_swap)
 #include <rex/platform.h>
 #include <rex/thread/fiber.h>
 #include <rex/system/thread_state.h>
@@ -380,6 +381,12 @@ class XThread : public XObject {
 
   bool GetTLSValue(uint32_t slot, uint32_t* value_out);
   bool SetTLSValue(uint32_t slot, uint32_t value);
+  // Port 615: GetTLSValue read directly from caller's guest memory base (0 where GetTLSValue fails).
+  uint32_t GetTLSValueFast(uint32_t slot, const uint8_t* base) const {
+    if (uint64_t(slot) * 4 > tls_total_size_)
+      return 0;
+    return rex::memory::load_and_swap<uint32_t>(base + uint32_t(tls_dynamic_address_ + slot * 4));
+  }
 
   uint32_t suspend_count();
   X_STATUS Resume(uint32_t* out_suspend_count = nullptr);

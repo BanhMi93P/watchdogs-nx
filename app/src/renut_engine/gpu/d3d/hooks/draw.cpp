@@ -104,7 +104,7 @@ u32 VerticesScratch(u32 device) {
 
 bool Active() {
   auto &s = State();
-  return s.host_ready && !s.shutting_down.load(std::memory_order_acquire);
+  return s.host_ready && !s.shutting_down.load(std::memory_order_relaxed);
 }
 
 void StoreU32(u32 va, u32 value) {

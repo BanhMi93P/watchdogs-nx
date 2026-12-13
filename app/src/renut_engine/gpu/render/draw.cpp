@@ -973,6 +973,11 @@ struct Bound {
   plume::RenderViewport viewport;
   plume::RenderRect scissor;
   uint32_t viewport_count = 0;  // viewports and scissors set (SetViewport)
+  bool zero_bound = false;       // pgr4-nx (A/B 590): zero stream bound on this list
+  bool upload_replay_set = false;  // pgr4-nx (A/B 589): upload model replay fields written since last draw
+  uint32_t sample_mask = UINT32_MAX;  // pgr4-nx (A/B 502): last sample mask sent on this list
+  const plume::RenderBuffer *memexport = nullptr;  // pgr4-nx (A/B 504): last memexport buffer bound
+  uint64_t memexport_address = 0;
   bool root_set[kDrawRootMemExport + 1] = {};
   plume::RenderBufferReference roots[kDrawRootMemExport + 1];
   struct Stream {
@@ -1096,13 +1101,36 @@ inline void SetRootDescriptor(plume::RenderCommandList *cmd, const plume::Render
   g_bound.root_set[index] = true;
 }
 
+REXCVAR_DEFINE_BOOL(renut_record_ops_inline, true, "Renut",
+                    "Renut's renderer, deko3d command stage: draw, pipeline, stream and index binds emitted inline "
+                    "into the command stream chunk rather than through virtual recorder calls.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(RecordOpsInlineOn, ::banjo::renut_gpu::kDsRecordOpsInline)
+bool RecordOpsInlineOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_record_ops_inline);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsRecordOpsInline, on);
+}
+[[gnu::always_inline]] inline bool OpsInline(plume::RenderCommandList *cmd) {
+#if defined(PLUME_DEKO3D)
+  return banjo::renut_gpu::record::InlineOps(cmd) && RecordOpsInlineOn();
+#else
+  (void)cmd;
+  return false;
+#endif
+}
+
 inline void SetVertexBuffer(plume::RenderCommandList *cmd, const plume::RenderVertexBufferView &view,
                             const plume::RenderInputSlot &slot) {
   Bound::Stream &b = g_bound.streams[slot.index];
   if (b.set && SameReference(b.view.buffer, view.buffer) && b.view.size == view.size &&
       b.slot.stride == slot.stride && b.slot.classification == slot.classification)
     return;
-  cmd->setVertexBuffers(slot.index, &view, 1, &slot);
+#if defined(PLUME_DEKO3D)
+  if (OpsInline(cmd))
+    banjo::renut_gpu::record::detail::SetVertexBuffer(slot.index, view, slot);
+  else
+#endif
+    cmd->setVertexBuffers(slot.index, &view, 1, &slot);
   b.set = true;
   b.view = view;
   b.slot = slot;
@@ -1113,7 +1141,12 @@ inline void SetIndexBuffer(plume::RenderCommandList *cmd, const plume::RenderInd
   if (g_bound.index_set && SameReference(b.buffer, view.buffer) && b.size == view.size &&
       b.format == view.format)
     return;
-  cmd->setIndexBuffer(&view);
+#if defined(PLUME_DEKO3D)
+  if (OpsInline(cmd))
+    banjo::renut_gpu::record::detail::SetIndexBuffer(view);
+  else
+#endif
+    cmd->setIndexBuffer(&view);
   g_bound.index = view;
   g_bound.index_set = true;
 }
@@ -1950,6 +1983,11 @@ private:
 };
 
 struct CachedStream {
+  // Line 0: fields read at mesh object hits and interval reproofs.
+  PoolSpan copy;
+  u32 bytes = 0;
+  uint64_t last_used = 0;               // g_stream_cache_frame
+  uint64_t proven_flush = UINT64_MAX;   // banjo-nx: g_flush_serial the copy was last hashed equal in
   uint64_t whole_seen = UINT64_MAX;     // banjo-nx (2026-10-26, stage 2): g_flush_serial its whole range was clean from
   uint64_t whole_checked = UINT64_MAX;  // Wave 31: last g_flush_serial WholeRangeHeld scanned cards in
   uint64_t hash = 0;  // guest bytes at the last conversion, or of the copy
@@ -1957,11 +1995,7 @@ struct CachedStream {
   u32 drops = 0;      // copies dropped because the guest bytes changed
   bool dynamic = false;
   bool whole = false;  // banjo-nx (2026-10-28): a whole buffer's entry (WholeStreamCopy): objects and memos may hold it
-  PoolSpan copy;
-  u32 bytes = 0;
-  uint64_t last_used = 0;               // g_stream_cache_frame
   uint64_t checked_frame = UINT64_MAX;  // g_stream_cache_frame the copy was last checked in
-  uint64_t proven_flush = UINT64_MAX;   // banjo-nx: g_flush_serial the copy was last hashed equal in
   uint64_t exact_frame = UINT64_MAX;    // banjo-nx: g_stream_cache_frame of its last exact check (repeat count)
   // bangaio-nx (2026-10-29, v5): kicks in a row at which its bytes differed from the kick before (ForgetChangingRanges),
   // and whether they were hashed yet.
@@ -1976,7 +2010,11 @@ struct CachedStream {
   // sasrt-nx (2026-12-02, sasrt_whole_no_overlap): g_stream_cache_frame its whole copy was last refused for overlapping
   // a live one (not looked at again for kWholeOverlapFrames).
   uint64_t overlap_frame = UINT64_MAX;
+  // pgr4-nx (2026-12-07, renut_whole_written_backoff): a whole stream's refusals for written pages in a row.
+  uint64_t written_last = UINT64_MAX, written_from = UINT64_MAX, written_wait = 0;
+  u32 written_streak = 0;
 };
+static_assert(offsetof(CachedStream, proven_flush) + sizeof(uint64_t) <= 64, "the hit's fields on line 0");
 using StreamCache = std::unordered_map<StreamKey, CachedStream, StreamKeyHash>;
 StreamCache g_stream_cache;
 EntryMemo<StreamCache, StreamKeyHash, 14> g_stream_memo;  // banjo-nx: 16,384 slots (2026-10-23; 4,096 before)
@@ -2009,6 +2047,10 @@ public:
     return false;
   }
   void MarkChanging(size_t hash) { tags_[Index(hash)] = Tag(hash) | kChanging; }
+  bool Changing(size_t hash) const {
+    const u32 slot = tags_[Index(hash)];
+    return (slot & 0xFFFF0000u) == Tag(hash) && slot != 0 && (slot & kChanging);
+  }
 
 private:
   static constexpr u32 kFrameBits = 0x7FFFu;  // the frame's low 15 bits
@@ -2037,6 +2079,16 @@ constexpr uint64_t kRangeAgeFrames = 8;
 std::vector<StreamKey> g_doomed_ranges;
 uint64_t g_ranges_forgotten = 0;
 
+REXCVAR_DEFINE_BOOL(renut_range_changing_first, true, "Renut",
+                    "Renut's renderer: a vertex range marked changing (its bytes new at 3 kicks in a row) is drawn "
+                    "without looking for its cache entry, which the mark means it has none of. Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(ChangingFirstOn, ::banjo::renut_gpu::kDsChangingFirstOn)
+bool ChangingFirstOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_range_changing_first);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChangingFirstOn, on);
+}
+
 inline bool SecondSightingOn() {
   static const bool on = REXCVAR_GET(banjo_renut_stream_second_sighting);
   return on && banjo::renut_gpu::g_ab_off_plain != 71;
@@ -2046,6 +2098,12 @@ inline bool SecondSightingOn() {
 CachedStream *RangeEntry(const StreamKey &key, size_t hash) {
   if (!SecondSightingOn())
     return &g_stream_memo.Get(g_stream_cache, key, hash, true)->second;
+  if (StreamCache::value_type *entry = g_stream_memo.Find(key, hash))
+    return &entry->second;
+  if (ChangingFirstOn() && g_range_sightings.Changing(hash)) {
+    ++g_first_sightings;
+    return nullptr;
+  }
   if (StreamCache::value_type *entry = g_stream_memo.Get(g_stream_cache, key, hash, false))
     return &entry->second;
   if (!g_range_sightings.SeenBefore(hash, g_stream_cache_frame)) {
@@ -2085,6 +2143,32 @@ IntervalHash g_interval_hashes[4096];
 // byte's page only, so an unaligned store that runs into the next page leaves that page's cards clean: a page also
 // counts as written when the page before it was.
 uint32_t g_page_serial[0x20000];
+// pgr4-nx (2026-12-07, renut_page_serial_groups): each 16 pages' newest serial, set with every page's (the serials
+// only grow, and PagesClean, on the render thread, is their one writer): a group older than a proof's interval holds
+// no page written since, so its 16 serials are not read.
+uint32_t g_page_serial_group[0x20000 / 16];
+// pgr4-nx (2026-12-09, renut_page_serial_supers): each 256 pages' newest serial (2 KB: stays in L1), read first so a
+// cold 32 KB g_page_serial_group line is skipped whenever the 256-page superblock is older than the proof.
+uint32_t g_page_serial_super[0x20000 / 256];
+REXCVAR_DEFINE_BOOL(renut_page_serial_groups, true, "Renut",
+                    "Renut's renderer: the store cards' page serials kept with each 16 pages' newest, so a range whose "
+                    "cards are clean reads only its groups' newest serials where they are older than the proof. Exact "
+                    "(the serials only grow). false: every page's serial read")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_page_serial_supers, true, "Renut",
+                    "Renut's renderer: the store cards' page serials kept with each 256 pages' newest too (2 KB), read "
+                    "before the 16-page groups' when a range's cards are clean. Exact (the serials only grow).")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(PageSerialGroupsOn, ::banjo::renut_gpu::kDsPageSerialGroups)
+bool PageSerialGroupsOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_page_serial_groups);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsPageSerialGroups, on);
+}
+RENUT_SWITCH_HOT(PageSerialSupersOn, ::banjo::renut_gpu::kDsPageSerialSupers)
+bool PageSerialSupersOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_page_serial_supers);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsPageSerialSupers, on);
+}
 
 // banjo_renut_store_cards_verify (PC): what the checks found. [0] pages read, [1] found written, [2..5] by the view
 // 0xA0000000 / 0xC0000000 / 0xE0000000 / 0x7F000000, [6] copies written only through the page before theirs,
@@ -2161,6 +2245,24 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
   bool clean = true;
   const u32 own_first = offset >> 12;
   bool own_written = false;
+  // pgr4-nx: pages first..last's 256-page superblocks and 16-page groups all older than the proof.
+  const bool groups = PageSerialGroupsOn();
+  const bool supers = groups && PageSerialSupersOn();
+  const auto groups_older = [&](u32 first, u32 last_page) {
+    if (!groups)
+      return false;
+    const u32 end_g = last_page >> 4;
+    for (u32 g = first >> 4; g <= end_g;) {
+      if (supers && g_page_serial_super[g >> 4] < u32(proven)) {
+        g = (g | 15u) + 1u;
+        continue;
+      }
+      if (g_page_serial_group[g] >= u32(proven))
+        return false;
+      ++g;
+    }
+    return true;
+  };
   for (; page <= last; ++page) {
 #if defined(__aarch64__)
     // banjo-nx (2026-10-23, render-thread round): sixteen pages at a time where none of their cards is written (all
@@ -2171,6 +2273,10 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
       const uint8x16_t ce = vld1q_u8(cards + 0xE0000u + page - 1);
       const uint8x16_t cf = page < 0x1000u ? vld1q_u8(cards + 0x7F000u + page) : ca;
       if (vminvq_u8(vminq_u8(vminq_u8(ca, cc), vminq_u8(ce, cf))) != 0) {
+        if (groups_older(page, page + 15)) {
+          page += 15;  // pgr4-nx: clean cards, serials all older (the loop's ++page makes 16)
+          continue;
+        }
         const uint32x4_t p = vdupq_n_u32(u32(proven));
         const u32 *serials = g_page_serial + page;
         const uint32x4_t newer = vorrq_u32(vorrq_u32(vcgeq_u32(vld1q_u32(serials), p), vcgeq_u32(vld1q_u32(serials + 4), p)),
@@ -2188,6 +2294,10 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
       const uint8x8_t ce = vld1_u8(cards + 0xE0000u + page - 1);
       const uint8x8_t cf = page < 0x1000u ? vld1_u8(cards + 0x7F000u + page) : ca;
       if (vminv_u8(vmin_u8(vmin_u8(ca, cc), vmin_u8(ce, cf))) != 0) {
+        if (groups_older(page, page + 7)) {
+          page += 7;  // pgr4-nx
+          continue;
+        }
         const uint32x4_t p = vdupq_n_u32(u32(proven));
         const u32 *serials = g_page_serial + page;
         const uint32x4_t newer = vorrq_u32(vcgeq_u32(vld1q_u32(serials), p), vcgeq_u32(vld1q_u32(serials + 4), p));
@@ -2210,6 +2320,11 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
       const uint8x8_t ce = vld1_u8(cards + 0xE0000u + page - 1);
       const uint8x8_t cf = page < 0x1000u ? vld1_u8(cards + 0x7F000u + page) : ca;
       if (vminv_u8(vorr_u8(vmin_u8(vmin_u8(ca, cc), vmin_u8(ce, cf)), outside)) != 0) {
+        if (groups_older(page, page + n - 1)) {
+          sasrt::gpu_round::Count(sasrt::gpu_round::kRt2PagesTail);
+          page += n - 1;  // pgr4-nx
+          continue;
+        }
         const uint32x4_t nn = vdupq_n_u32(n), p = vdupq_n_u32(u32(proven));
         const u32 *serials = g_page_serial + page;
         const uint32x4_t newer =
@@ -2247,8 +2362,12 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
       __atomic_store_n(e, u8(1), __ATOMIC_RELAXED);
       __atomic_store_n(f, u8(1), __ATOMIC_RELAXED);
       g_page_serial[page] = serial;
+      g_page_serial_group[page >> 4] = serial;  // pgr4-nx: the group's newest (serials only grow)
+      g_page_serial_super[page >> 8] = serial;  // pgr4-nx: the 256 pages' newest
     }
-    if (g_page_serial[page] >= u32(proven))
+    if ((!groups || ((!supers || g_page_serial_super[page >> 8] >= u32(proven)) &&
+                     g_page_serial_group[page >> 4] >= u32(proven))) &&
+        g_page_serial[page] >= u32(proven))
       clean = false;
   }
   if (diag && !clean && !own_written && own_first != 0 && g_page_serial[own_first - 1] >= u32(proven))
@@ -2659,8 +2778,24 @@ void TrackConvertedStream(const PendingStreamFill &f, const u8 *src = nullptr) {
 
 // banjo-nx (2026-10-27, render thread night): the reset out of line and cold: Bound is about 25 KB, and inlined into the
 // draw functions its temporary made FastDrawLocked's stack frame 31 KB (3.4 KB before; b12's objdump).
+REXCVAR_DEFINE_BOOL(renut_reset_bound_in_place, true, "Renut",
+                    "Renut's renderer: a new command list's bound state reset in place, not built on the stack and copied.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_zero_stream_once, true, "Renut",
+                    "Renut's renderer: the zero stream (the missing vertex inputs' defaults) bound once a command list.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(ZeroStreamOnceOn, ::banjo::renut_gpu::kDsZeroStreamOnce)
+bool ZeroStreamOnceOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_zero_stream_once);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsZeroStreamOnce, on);
+}
+static_assert(std::is_trivially_destructible_v<Bound>, "ResetBound's placement new ends the old one's lifetime");
 [[gnu::cold, gnu::noinline]] void ResetBound(uint64_t generation) {
-  g_bound = Bound{};
+  static const bool in_place = REXCVAR_GET(renut_reset_bound_in_place);
+  if (in_place)
+    ::new (static_cast<void *>(&g_bound)) Bound{};
+  else
+    g_bound = Bound{};
   g_bound.generation = generation;
 }
 [[gnu::always_inline]] inline void SyncBound(VideoState &s) {  // banjo-nx (2026-10-27): inline (a call a draw)
@@ -3177,28 +3312,58 @@ void CascadeDiagDraw(u32 dc, u32 srm) {
 }
 // A draw's write of colour target 'c' (after SetViewport: g_bound holds its viewport and scissor), for the tracked
 // resolves (HostSurface::rr).
-[[gnu::noinline]] void RrNoteDrawWrite(HostSurface *c) {
+[[gnu::noinline]] void RrNoteDrawWrite(HostSurface *c, uint8_t *open = nullptr) {
   const plume::RenderViewport &v = g_bound.viewport;
   const plume::RenderRect &sc = g_bound.scissor;
   const float vx0 = std::min(v.x, v.x + v.width), vx1 = std::max(v.x, v.x + v.width);
   const float vy0 = std::min(v.y, v.y + v.height), vy1 = std::max(v.y, v.y + v.height);
+  const int32_t w = int32_t(c->scale.Size(c->width)), h = int32_t(c->scale.Size(c->height));
   const int32_t l = std::max({int32_t(std::floor(vx0)) - 2, sc.left, 0});
   const int32_t tp = std::max({int32_t(std::floor(vy0)) - 2, sc.top, 0});
-  const int32_t r = std::min({int32_t(std::ceil(vx1)) + 2, sc.right, int32_t(c->scale.Size(c->width))});
-  const int32_t b = std::min({int32_t(std::ceil(vy1)) + 2, sc.bottom, int32_t(c->scale.Size(c->height))});
-  for (HostSurface::RrEntry &e : c->rr) {
-    if (!e.dest_va)
+  const int32_t r = std::min({int32_t(std::ceil(vx1)) + 2, sc.right, w});
+  const int32_t b = std::min({int32_t(std::ceil(vy1)) + 2, sc.bottom, h});
+  if (r <= l || b <= tp)
+    return;
+  for (u32 i = 0; i < 4; ++i) {
+    HostSurface::RrEntry &e = c->rr[i];
+    if (open ? !((*open >> i) & 1u) : !e.dest_va)
       continue;
-    ++e.tracked;
-    if (r <= l || b <= tp)
-      continue;  // nothing written
     if (e.right <= e.left) {
       e.left = l, e.top = tp, e.right = r, e.bottom = b;
     } else {
       e.left = std::min(e.left, l), e.top = std::min(e.top, tp);
       e.right = std::max(e.right, r), e.bottom = std::max(e.bottom, b);
     }
+    if (open && e.left == 0 && e.top == 0 && e.right == w && e.bottom == h)
+      *open &= uint8_t(~(1u << i));
   }
+}
+REXCVAR_DEFINE_BOOL(renut_rr_covered_skip, true, "Renut",
+                    "Renut's renderer: a draw's rect is noted only into the tracked resolves (ssasr_resolve_dirty_rect) "
+                    "whose union is not the whole target yet, from a mask on the target's line. Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline void RrNoteDraw(HostSurface *c) {
+  static const bool on = REXCVAR_GET(renut_rr_covered_skip);
+  if (on) {
+    if (c->rr_live) {
+      ++c->rr_notes;
+      if (c->rr_open)
+        RrNoteDrawWrite(c, &c->rr_open);
+    }
+  } else if (c->rr[0].dest_va | c->rr[1].dest_va | c->rr[2].dest_va | c->rr[3].dest_va) {
+    ++c->rr_notes;
+    RrNoteDrawWrite(c);
+  }
+}
+uint64_t g_handed_gen = 1;
+REXCVAR_DEFINE_BOOL(renut_kept_targets_unhanded, true, "Renut",
+                    "Renut's renderer: a fast draw with the draw before's targets skips their hand-over tests while no "
+                    "surface's hand-over count changed since those targets were seen holding none. Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(KeptTargetsUnhandedOn, ::banjo::renut_gpu::kDsKeptTargetsUnhanded)
+bool KeptTargetsUnhandedOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_kept_targets_unhanded);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsKeptTargetsUnhanded, on);
 }
 
 // kameo-nx (2026-11-03, banjo_deko3d_color_handover, banjo_deko3d_depth_handover_sampled): before a draw looks at its
@@ -4679,6 +4844,7 @@ u32 GroupRegisters(const u32 used[8], u32 group) {
 // inline, where a run of registers at a time cost a branch per register.
 UploadAllocation UploadFloatConstants(const FloatConstants &constants, const u32 used[8],
                                       ConstantUpload &last, const ShaderCacheEntry *entry) {
+  g_bound.upload_replay_set = true;
   // banjo-nx (banjo_gpu_literals_cbuf): the shader's literal registers it reads from the constant buffer hold its
   // literal values, as the console's Direct3D loads them at SetShader. An upload holding another shader's (or none) is
   // not reused for it.
@@ -5566,6 +5732,23 @@ inline void SetLoopConstants(SharedConstants &sc, const d3d::Device &dev) {
 // those games use; the log says if a draw asks for more. Bit 16 of PA_CL_CLIP_CNTL is clip_disable, as the emulated GPU reads it.
 // deadpool-nx (deadpool_clip_plane_skip): g_draw_sc's plane 0 is not zeros (InitDrawSharedLocked clears it with the block).
 bool g_draw_sc_clip_plane = false;
+uint64_t g_clip_kept_seq = 0;
+REXCVAR_DEFINE_BOOL(renut_clip_plane_kept, true, "Renut",
+                    "Renut's renderer: the fast path keeps the user clip plane while the control packet and clip "
+                    "planes are unchanged since the draw before set it. Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(ClipPlaneKeptOn, ::banjo::renut_gpu::kDsClipPlaneKeptOn)
+bool ClipPlaneKeptOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_clip_plane_kept);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsClipPlaneKeptOn, on);
+}
+inline void ClipPlaneOf(const d3d::Device &dev, float plane[4]) {
+  const u32 clip_control = dev.m_ControlPacket.ClipControl;
+  const u32 bits = clip_control & 0x3Fu;
+  const bool active = bits && !(clip_control & 0x10000u) && banjo::renut_gpu::UserClipPlaneOn();
+  for (u32 i = 0; i < 4; ++i)
+    plane[i] = active && (bits & 1u) ? float(dev.m_ClipPlanes[0][i]) : 0.0f;
+}
 inline void SetUserClipPlane(SharedConstants &sc, const d3d::Device &dev, uint64_t vs_hash) {
   static const bool skip = REXCVAR_GET(deadpool_clip_plane_skip);
   const u32 clip_control = dev.m_ControlPacket.ClipControl;
@@ -5866,17 +6049,93 @@ static_assert(sizeof(TextureSlotMemo) == 128);
 // fetch constants a frame, which the 512 direct-mapped entries conflicted on, each conflict a bind's slow path.
 // banjo-nx (2026-10-27, render thread night): 4,096 (512 KB): the setters2 city run's binds missed 2,048 by another
 // entry 130 times a frame, each a bind's slow path; the entries a frame touches are the same either way.
-constexpr uint32_t kTextureMemoEntries = 4096;
+// Ports 639/645/662/706: 16,384 entries (2 MB), 4,096 sets of 4 ways, 64-bit key mix, match-first lookup.
+constexpr uint32_t kTextureMemoEntries = 16384;
 TextureSlotMemo g_texture_slot_memo[kTextureMemoEntries];
+REXCVAR_DEFINE_BOOL(renut_texture_memo_16k, true, "Renut",
+                    "Renut's renderer: the texture memo's four ways in 4,096 sets (16,384 entries, 2 MB). Exact")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(TextureMemo16kOn, ::banjo::renut_gpu::kDsTextureMemo16k)
+bool TextureMemo16kOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_texture_memo_16k);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTextureMemo16k,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 581);
+}
+REXCVAR_DEFINE_BOOL(renut_texture_memo_8k, true, "Renut",
+                    "Renut's renderer: the texture slot memo with 8,192 entries (4,096 sets of two). Exact")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(TextureMemo8kOn, ::banjo::renut_gpu::kDsTextureMemo8kOn)
+bool TextureMemo8kOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_texture_memo_8k);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTextureMemo8kOn,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 494);
+}
+REXCVAR_DEFINE_BOOL(renut_texture_memo_4way, true, "Renut",
+                    "Renut's renderer: texture slot memo 4-way set-associative lookup (64-bit mix). Exact")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(TextureMemo4WayOn, ::banjo::renut_gpu::kDsTextureMemo4Way)
+bool TextureMemo4WayOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_texture_memo_4way);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTextureMemo4Way,
+                                            on && sasrt::gpu_round::On(sasrt::gpu_round::kRt2TextureMemoTwoWay) &&
+                                                banjo::renut_gpu::g_ab_off_plain != 496);
+}
+REXCVAR_DEFINE_BOOL(renut_memo_match_first, true, "Renut",
+                    "Renut's renderer: the texture memo's 4-way lookup finds the matching way before reading frames. Exact")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(MemoMatchFirstOn, ::banjo::renut_gpu::kDsMemoMatchFirst)
+bool MemoMatchFirstOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_memo_match_first);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMemoMatchFirst,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 565);
+}
+[[gnu::always_inline]] inline TextureSlotMemo *TextureMemoSet4(u32 texture_va, const TextureFetch &fetch) {
+  uint64_t k = (uint64_t(texture_va) << 32 | fetch.dword[1]) ^ (uint64_t(fetch.dword[0]) * 0xC2B2AE3D27D4EB4Full);
+  k *= 0x9E3779B97F4A7C15ull;
+  k ^= k >> 29;
+  k *= 0xBF58476D1CE4E5B9ull;
+  return &g_texture_slot_memo[(TextureMemo16kOn() ? (k >> 52) : (k >> 53)) << 2];
+}
+[[gnu::always_inline]] inline void PrefetchTextureMemoSet4(u32 texture_va, const TextureFetch &fetch) {
+  const TextureSlotMemo *const set = TextureMemoSet4(texture_va, fetch);
+  for (u32 w = 0; w < 4; ++w)
+    __builtin_prefetch(&set[w]);
+}
+[[gnu::noinline]] TextureSlotMemo &TextureMemoVictim4(TextureSlotMemo *set) {
+  u32 oldest = 0;
+  for (u32 w = 1; w < 4; ++w)
+    if (set[w].frame < set[oldest].frame)
+      oldest = w;
+  return set[oldest];
+}
 
 inline TextureSlotMemo &TextureMemoSlot(u32 texture_va, const TextureFetch &fetch) {
-  static_assert(kTextureMemoEntries == 1u << 12);
+  static_assert(kTextureMemoEntries == 1u << 14);
+  if (TextureMemo4WayOn()) {
+    TextureSlotMemo *const set = TextureMemoSet4(texture_va, fetch);
+    if (MemoMatchFirstOn()) {
+      for (u32 w = 0; w < 4; ++w)
+        if (set[w].va == texture_va && SameBytes<24>(set[w].device, fetch.dword))
+          return set[w];
+      return TextureMemoVictim4(set);
+    }
+    u32 victim = 0;
+    for (u32 w = 0; w < 4; ++w) {
+      if (set[w].va == texture_va && SameBytes<24>(set[w].device, fetch.dword))
+        return set[w];
+      if (set[w].frame < set[victim].frame)
+        victim = w;
+    }
+    return set[victim];
+  }
   const u32 h = (texture_va ^ (fetch.dword[0] * 0x85EBCA6Bu) ^ fetch.dword[1]) * 0x9E3779B1u;
-  // sasrt-nx (2026-11-20, sasrt_rt2_texture_memo_two_way; the second render-thread round's #2): 2,048 sets of two (the
-  // same 4,096 entries): the entry of this texture and fetch words when either way holds it, else the way bound in an
-  // earlier frame (Sonic Transformed's four-player race missed ~1,950 a second by "another entry", each a whole
-  // BindTextureLocked). Every use checks the entry's words as before, so an entry stored under the other mapping (the
-  // A/B's other half) is only a miss.
+  if (TextureMemo8kOn() && sasrt::gpu_round::On(sasrt::gpu_round::kRt2TextureMemoTwoWay)) {
+    TextureSlotMemo *const set = &g_texture_slot_memo[(h >> 20) << 1];
+    for (u32 w = 0; w < 2; ++w)
+      if (set[w].va == texture_va && SameBytes<24>(set[w].device, fetch.dword))
+        return set[w];
+    return set[0].frame <= set[1].frame ? set[0] : set[1];
+  }
   if (sasrt::gpu_round::On(sasrt::gpu_round::kRt2TextureMemoTwoWay)) {
     TextureSlotMemo *const set = &g_texture_slot_memo[(h >> 21) << 1];
     for (u32 w = 0; w < 2; ++w)
@@ -5885,6 +6144,16 @@ inline TextureSlotMemo &TextureMemoSlot(u32 texture_va, const TextureFetch &fetc
     return set[0].frame <= set[1].frame ? set[0] : set[1];
   }
   return g_texture_slot_memo[h >> 20];
+}
+[[gnu::always_inline]] inline TextureSlotMemo &TextureMemoSlotHot(u32 texture_va, const TextureFetch &fetch) {
+  if (TextureMemo4WayOn() && MemoMatchFirstOn()) {
+    TextureSlotMemo *const set = TextureMemoSet4(texture_va, fetch);
+    for (u32 w = 0; w < 4; ++w)
+      if (set[w].va == texture_va && SameBytes<24>(set[w].device, fetch.dword))
+        return set[w];
+    return TextureMemoVictim4(set);
+  }
+  return TextureMemoSlot(texture_va, fetch);
 }
 
 // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_chain_reuse): 'slot_fx' (32 entries, or null) receives each bound slot's effects (its
@@ -6044,7 +6313,7 @@ inline bool SlotLastHolds(SlotLast &l, u32 va, const TextureFetch &fetch, const 
 
 // banjo-nx (2026-10-27, Phase A): the draw's objects when they apply (FillTextures), and the dimension the slot's
 // words give (the dimension's word is the one not a default).
-inline const DrawResources *memo_on_objects(const DrawResources *r) {
+[[gnu::always_inline]] inline const DrawResources *memo_on_objects(const DrawResources *r) {
   return r && banjo::renut_gpu::CpuMemosOn() && FineTextureEpochs() ? r : nullptr;
 }
 inline u32 last_dim(const SharedConstants &sc, u32 r);
@@ -6214,11 +6483,23 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
   return &merged;
 }
 
+RENUT_SWITCH_HOT(DrawSmallKeepsOn, ::banjo::renut_gpu::kDsSmallKeeps)
+bool g_fill_prefetched = false;
+REXCVAR_DEFINE_BOOL(renut_fill_first_pass_skip, true, "Renut",
+                    "Renut's renderer: FillTextures' prefetch pass is left out when FastDrawLocked prefetched. Exact")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(FillFirstPassSkipOn, ::banjo::renut_gpu::kDsFillFirstPassSkipOn)
+bool FillFirstPassSkipOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fill_first_pass_skip);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFillFirstPassSkipOn,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 516);
+}
+
 // banjo-nx (2026-11-20, N&B's render thread against renut-nx 1.0.2 in Showdown Town): one copy (noclone): LTO's
 // constant propagation made three 18-20 KB copies of it, and both ran every draw (the instruction cache; 1.0.2 had one).
 [[gnu::noclone]] void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc, BindEffects *slot_fx = nullptr,
                   bool *all_memo = nullptr, const TextureFetch *draw_fetches = nullptr, bool *same_as_last = nullptr,
-                  const FetchFilterOverrides *filters = nullptr) {
+                  const FetchFilterOverrides *filters = nullptr, u32 keep_mask = 0) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kFillTextures);  // blur-nx (2026-11-17)
   const u32 as_stacked = g_fetch_3d_mask & fetch_mask;  // kameo-nx (2026-11-03)
   if (as_stacked)
@@ -6257,7 +6538,8 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
     }
     return w;
   }();
-  static const bool defaults_copy = REXCVAR_GET(banjo_renut_texture_defaults_copy);
+  const bool defaults_copy =
+      RENUT_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsFtDefaultsCopy, REXCVAR_GET(banjo_renut_texture_defaults_copy));
   // banjo-nx (2026-10-26, banjo_renut_persistent_shared): the persistent block holds the defaults but in the last
   // call's slots: those not set again are put back, below; the set ones write all their words.
   const bool persistent = &sc == &g_draw_sc;
@@ -6280,13 +6562,13 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
   // only the set slots gone through below (all 26 were tested).
   fetch_mask &= (1u << d3d::kTextureFetchSlots) - 1u;
   if (persistent) {
-    for (u32 bits = g_draw_sc_track.texture_slots & ~fetch_mask; bits; bits &= bits - 1) {
+    for (u32 bits = g_draw_sc_track.texture_slots & ~fetch_mask & ~keep_mask; bits; bits &= bits - 1) {
       SetSlotDefaults(sc, u32(std::countr_zero(bits)));
       g_slot_last[std::countr_zero(bits)].valid = false;
       g_slot_last[std::countr_zero(bits)].obj = nullptr;  // banjo-nx (2026-10-27, Phase A)
       g_slot_last[std::countr_zero(bits)].obj_fx = nullptr;  // banjo-nx (2026-10-28)
     }
-    g_draw_sc_track.texture_slots = fetch_mask;
+    g_draw_sc_track.texture_slots = fetch_mask | keep_mask;
   }
   // Storage only (TextureFetch's member initialisers would zero all 26, 624 bytes, at every draw); set slots are written.
   union FetchSlots {
@@ -6296,12 +6578,14 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
   const TextureFetch *const fetches = draw_fetches ? draw_fetches : slots.f;
   // banjo-nx (2026-10-27, Phase A): the replayed draw's texture objects (not with A/B 35's off half: its answers hold
   // by g_texture_epoch, not the buckets the objects check).
-  static const bool objects_verify = REXCVAR_GET(banjo_renut_resource_objects_verify);
+  const bool objects_verify =
+      RENUT_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsFtObjectsVerify, REXCVAR_GET(banjo_renut_resource_objects_verify));
   const DrawResources *const objs = memo_on_objects(g_draw_resources);
   // banjo-nx (2026-10-28): banjo_renut_texture_slot_skip, not in the verify forms (they compare the whole way's words).
   const bool slot_skip = slot_fx && slot_fx == g_skip_fx && TextureSlotSkipOn() && !objects_verify &&
                          !PersistentSharedVerifyOn();
-  for (u32 bits = fetch_mask; bits; bits &= bits - 1) {
+  const bool first_pass = !(g_fill_prefetched && draw_fetches && FillFirstPassSkipOn());
+  for (u32 bits = first_pass ? fetch_mask : 0u; bits; bits &= bits - 1) {
     const u32 r = u32(std::countr_zero(bits));
     if (!draw_fetches) {
       slots.f[r] = DeviceTextureFetch(dev, r);
@@ -6321,6 +6605,10 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
     const SlotLast &last = g_slot_last[r];
     if (persistent && last.valid && last.va == va && SameBytes<24>(last.device, fetches[r].dword))
       continue;  // banjo-nx (2026-10-26): answered by the slot's last (most likely)
+    if (TextureMemo4WayOn() && DrawSmallKeepsOn() && banjo::renut_gpu::g_ab_off_plain != 506) {
+      PrefetchTextureMemoSet4(va, fetches[r]);
+      continue;
+    }
     const TextureSlotMemo &m = TextureMemoSlot(va, fetches[r]);
     if (m.va == va && m.fx.transition[0])
       __builtin_prefetch(&m.fx.transition[0]->layout);
@@ -6506,7 +6794,7 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
       }
       continue;
     }
-    TextureSlotMemo &m = TextureMemoSlot(texture_va, fetch);
+    TextureSlotMemo &m = TextureMemoSlotHot(texture_va, fetch);
     // The slot's last answer from here on: the memo's hit or the bind's (both store the same as the memo entry).
     auto keep_last = [&](const TextureSlotMemo &from) {
       if (!persistent)
@@ -6669,6 +6957,7 @@ inline u32 last_dim(const SharedConstants &sc, u32 r) {
   g_draw_sc_track = {};
   g_draw_sc_track.ready = true;
   g_draw_sc_clip_plane = false;  // deadpool-nx (deadpool_clip_plane_skip): the memset above
+  g_clip_kept_seq = 0;
   g_sc_dirty = kAllSharedLines;
 }
 [[gnu::always_inline]] inline SharedConstants &DrawSharedLocked() {
@@ -6950,21 +7239,23 @@ struct IndexKeyHash {
   }
 };
 struct CachedIndices {
+  PoolSpan copy;
+  u32 bytes = 0;
+  uint64_t last_used = 0;               // g_stream_cache_frame
+  uint64_t proven_flush = UINT64_MAX;   // banjo-nx: g_flush_serial the copy was last hashed equal in
   uint64_t whole_seen = UINT64_MAX;     // banjo-nx (2026-10-26, stage 2): as CachedStream's
   uint64_t whole_checked = UINT64_MAX;  // Wave 31: last g_flush_serial WholeRangeHeld scanned cards in
   uint64_t hash = 0;
   u32 stable = 0;  // frames in a row the range hashed the same
   u32 drops = 0;   // copies dropped because the guest range changed
   bool dynamic = false;
-  PoolSpan copy;
-  u32 bytes = 0, index_count = 0, lo = 0, max_index = 0;
+  u32 index_count = 0, lo = 0, max_index = 0;
   bool wide = false;
   bool whole = false;  // blur-nx (2026-11-18, #36): a whole buffer's entry (WholeIndexCopy), as CachedStream's
-  uint64_t last_used = 0;               // g_stream_cache_frame
   uint64_t checked_frame = UINT64_MAX;  // frame the range was last hashed or checked in
-  uint64_t proven_flush = UINT64_MAX;   // banjo-nx: g_flush_serial the copy was last hashed equal in
   uint64_t exact_frame = UINT64_MAX;    // banjo-nx: g_stream_cache_frame of its last exact check (repeat count)
 };
+static_assert(offsetof(CachedIndices, proven_flush) + sizeof(uint64_t) <= 64, "the hit's fields on line 0");
 using IndexCache = std::unordered_map<IndexKey, CachedIndices, IndexKeyHash>;
 IndexCache g_index_cache;
 EntryMemo<IndexCache, IndexKeyHash, 14> g_index_memo;  // banjo-nx: 16,384 slots (2026-10-23; 2,048 before)
@@ -8249,6 +8540,34 @@ struct WholeSighting {
 constexpr u32 kWholeSightingSlots = 65536;
 WholeSighting g_whole_sightings[kWholeSightingSlots];
 
+REXCVAR_DEFINE_BOOL(renut_whole_written_backoff, true, "Renut",
+                    "Renut's renderer: a whole vertex buffer refused its copy for written pages at 4 checks in a row is "
+                    "not looked at again for 8..128 frames; range copies handle it meanwhile. Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(WrittenBackoffOn, ::banjo::renut_gpu::kDsWrittenBackoffOn)
+bool WrittenBackoffOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_whole_written_backoff);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsWrittenBackoffOn, on);
+}
+void NoteWholeWritten(CachedStream &c, uint64_t seen_before) {
+  if (seen_before == UINT64_MAX || seen_before == g_flush_serial)
+    return;
+  if (c.whole_seen != g_flush_serial) {
+    c.written_streak = 0;
+    return;
+  }
+  if (c.written_last == g_stream_cache_frame)
+    return;
+  c.written_last = g_stream_cache_frame;
+  if (c.written_streak < UINT32_MAX)
+    ++c.written_streak;
+  const uint64_t wait = renut::gpu::WrittenBackoffFrames(c.written_streak, 4u, 8u, 128u);
+  if (wait) {
+    c.written_from = g_stream_cache_frame;
+    c.written_wait = wait;
+  }
+}
+
 CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs, bool *out_dirty = nullptr,
                               bool *out_not_in_cache = nullptr) {
   WholeLastStream &last = g_whole_last_stream[key.stream % kMaxVertexStreams];
@@ -8310,8 +8629,16 @@ CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs, 
     return ProveStreamCopy(key, c) ? &c : WholeMiss<CachedStream>(kWhyStreamDropped);
   if (c.dynamic || !banjo::renut_gpu::StoreCardsOn() || !banjo::renut_gpu::ExactStreamsOn())
     return WholeMiss<CachedStream>(kWhyStreamDynamic);
-  if (!WholeRangeHeld(key.guest, size_t(key.count) * key.stride, c.whole_seen, c.whole_checked))
+  const bool backoff = WrittenBackoffOn();
+  if (backoff && renut::gpu::RefusedRecently(c.written_from, g_stream_cache_frame, c.written_wait))
     return WholeMiss<CachedStream>(kWhyStreamWritten);
+  const uint64_t seen_before = c.whole_seen;
+  if (!WholeRangeHeld(key.guest, size_t(key.count) * key.stride, c.whole_seen, c.whole_checked)) {
+    if (backoff)
+      NoteWholeWritten(c, seen_before);
+    return WholeMiss<CachedStream>(kWhyStreamWritten);
+  }
+  c.written_streak = 0;
   const u32 bytes = key.count * hs.host_stride;
   // sasrt-nx (2026-12-02, sasrt_whole_no_overlap): not a copy of what a live whole copy mostly holds already, for a
   // copy of sasrt_whole_overlap_min_kb or more (2026-12-03: Ocean View's pools are 0.4-0.6 MB, and refusing their
@@ -8558,9 +8885,15 @@ constexpr u32 kExportAnswerFetch = 0, kExportAnswerCopy = 32, kExportAnswerIndex
 constexpr u32 kMeshStreams = 3;     // meshes of more streams take the old path
 // 2 MB. banjo-nx (2026-10-27): 8,192 (4,096 before): the console's city made about 340,000 objects per 10 s for about
 // 300,000 answers (each submesh is its own key: its base, count and first index).
-constexpr u32 kMeshEntries = 8192;
-// banjo-nx (2026-10-27, ARM pass): a hit within an interval reads lines 0-2 only (it read all four before: the streams,
-// the index copy and is32 sat on line 3 with the guest ranges, which only a new interval's proof reads).
+constexpr u32 kMeshEntries = 16384;
+REXCVAR_DEFINE_BOOL(renut_mesh_objects_16k, true, "Renut",
+                    "Renut's renderer: the mesh objects in 8,192 sets of two (16,384 entries, 5 MB), not 4,096. Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(MeshObjects16kOn, ::banjo::renut_gpu::kDsMeshObjects16k)
+bool MeshObjects16kOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_mesh_objects_16k);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMeshObjects16k, on);
+}
 struct alignas(64) MeshObject {
   // Line 0: the key.
   uint64_t hash = 0;  // 0: empty
@@ -8583,10 +8916,16 @@ struct alignas(64) MeshObject {
   const u8 *index_src = nullptr;
   u32 guest_bytes[kMeshStreams] = {};
   u32 index_bytes = 0;
+  // Line 4 (renut_mesh_bind_words): kept copy spans so a hit binds without reading CachedStream/CachedIndices records.
+  alignas(64) plume::RenderBuffer *bind_buffer[kMeshStreams] = {};
+  u32 bind_offset[kMeshStreams] = {};
+  u32 bind_bytes[kMeshStreams] = {};
+  plume::RenderBuffer *index_buffer = nullptr;
+  u32 index_offset = 0;
+  u32 index_view_bytes = 0;
 };
-static_assert(sizeof(MeshObject) == 256 && offsetof(MeshObject, words) == 64 && offsetof(MeshObject, gen) == 128 &&
-              offsetof(MeshObject, guest) == 192);
-// banjo-nx (2026-10-28, the heap): made at the first probe (2 MB that the geometry objects, on by default, never use).
+static_assert(sizeof(MeshObject) == 320 && offsetof(MeshObject, words) == 64 && offsetof(MeshObject, gen) == 128 &&
+              offsetof(MeshObject, guest) == 192 && offsetof(MeshObject, bind_buffer) == 256);
 MeshObject *g_mesh_objects = nullptr;
 uint64_t g_mesh_hits = 0, g_mesh_reproved = 0, g_mesh_kept = 0, g_mesh_stale = 0, g_mesh_misses = 0;
 [[gnu::always_inline]] inline bool MeshTwoWayOn() {
@@ -8597,6 +8936,64 @@ uint64_t g_mesh_other_way = 0;
 [[gnu::always_inline]] inline bool MeshReprovePrefetchOn() {
   static const bool on = REXCVAR_GET(renut_mesh_reprove_prefetch);
   return on && banjo::renut_gpu::g_ab_off_plain != 246;
+}
+REXCVAR_DEFINE_BOOL(renut_mesh_reprove_by_object, true, "Renut",
+                    "Renut's renderer: a mesh object proven again after a kick proves its parts' ranges by the store "
+                    "cards against its own interval, without reading the copies' records first. Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(MeshReproveByObjectOn, ::banjo::renut_gpu::kDsMeshReproveByObjectOn)
+bool MeshReproveByObjectOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_mesh_reprove_by_object);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMeshReproveByObjectOn, on);
+}
+REXCVAR_DEFINE_BOOL(renut_range_proof_memo, true, "Renut",
+                    "Renut's renderer: a mesh object's reproof takes a part's range as clean when already proven in this "
+                    "kick interval against an older interval. Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(RangeProofMemoOn, ::banjo::renut_gpu::kDsRangeProofMemo)
+bool RangeProofMemoOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_range_proof_memo);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsRangeProofMemo, on);
+}
+struct RangeProof {
+  uint64_t at = UINT64_MAX;
+  uint64_t since = 0;
+  const u8 *guest = nullptr;
+  u32 bytes = 0;
+};
+RangeProof g_range_proofs[32];
+bool PartClean(const u8 *guest, u32 bytes, uint64_t proven) {
+  if (!RangeProofMemoOn())
+    return PagesClean(guest, bytes, proven);
+  const uint64_t now = g_flush_serial;
+  RangeProof &r = g_range_proofs[(u32(uintptr_t(guest) >> 6) ^ bytes) * 0x9E3779B1u >> 27];
+  if (r.at == now && r.guest == guest && r.bytes == bytes && r.since <= proven)
+    return true;
+  if (!PagesClean(guest, bytes, proven))
+    return false;
+  r = {now, proven, guest, bytes};
+  return true;
+}
+REXCVAR_DEFINE_BOOL(renut_mesh_bind_words, true, "Renut",
+                    "Renut's renderer: a mesh object keeps its parts' copies' spans and binds without reading records.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(MeshBindWordsOn, ::banjo::renut_gpu::kDsMeshBindWords)
+bool MeshBindWordsOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_mesh_bind_words);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMeshBindWords, on);
+}
+struct MeshBind {
+  plume::RenderBuffer *buffer = nullptr;
+  u32 offset = 0;
+  u32 bytes = 0;
+};
+MeshBind g_mesh_binds[kMaxVertexStreams];
+bool g_mesh_binds_valid = false;
+inline void KeepSpan(const PoolSpan &copy, u32 bytes, plume::RenderBuffer *&buffer, u32 &offset, u32 &kept_bytes) {
+  const bool fits = copy.buffer && copy.offset <= UINT32_MAX;
+  buffer = fits ? copy.buffer : nullptr;
+  offset = fits ? u32(copy.offset) : 0u;
+  kept_bytes = fits ? bytes : 0u;
 }
 [[gnu::always_inline]] inline bool IbHeaderPrefetchOn() {
   static const bool on = REXCVAR_GET(renut_ib_header_prefetch);
@@ -8667,12 +9064,13 @@ bool MeshProbeMake(const GuestDevice &device, const DrawCall &call, const Shader
   // The entry's lines, while the index buffer's header comes in.
   if (!g_mesh_objects) [[unlikely]]
     g_mesh_objects = new MeshObject[kMeshEntries]();
-  p.entry = &g_mesh_objects[(h * 0x9E3779B97F4A7C15ull) >> 51];
-  static_assert(kMeshEntries == 1u << 13);
+  const u32 mesh_shift = MeshObjects16kOn() ? 50u : 51u;
+  p.entry = &g_mesh_objects[(h * 0x9E3779B97F4A7C15ull) >> mesh_shift];
+  static_assert(kMeshEntries == 1u << 14);
   for (u32 line = 0; line < sizeof(MeshObject); line += 64)
     __builtin_prefetch(reinterpret_cast<const char *>(p.entry) + line);
   if (MeshTwoWayOn())
-    __builtin_prefetch(&g_mesh_objects[((h * 0x9E3779B97F4A7C15ull) >> 51) ^ 1u]);
+    __builtin_prefetch(&g_mesh_objects[((h * 0x9E3779B97F4A7C15ull) >> mesh_shift) ^ 1u]);
   if (call.indexed) {
     if (!have_ib)
       return false;
@@ -8761,7 +9159,30 @@ bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &l
     return false;
   }
   if (e.proven_flush != g_flush_serial) {
-    if (MeshReprovePrefetchOn()) {
+    bool by_object = false;
+    if (MeshReproveByObjectOn() && e.proven_flush != UINT64_MAX && banjo::renut_gpu::StoreCardsOn() &&
+        !banjo::renut_gpu::StoreCardsVerifyOn()) {
+      by_object = true;
+      for (u32 i = 0; i < p.count && by_object; ++i)
+        if (!SparseStreamsOn() || e.copies[i])
+          by_object = PartClean(e.guest[i], e.guest_bytes[i], e.proven_flush);
+      if (by_object && call.indexed)
+        by_object = PartClean(e.index_src, e.index_bytes, e.proven_flush);
+      if (by_object) {
+        const uint64_t now = g_flush_serial, frame = g_stream_cache_frame;
+        for (u32 i = 0; i < p.count; ++i) {
+          if (CachedStream *c = e.copies[i]) {
+            c->last_used = frame;
+            c->proven_flush = now;
+          }
+        }
+        if (call.indexed) {
+          e.indices->last_used = frame;
+          e.indices->proven_flush = now;
+        }
+      }
+    }
+    if (!by_object && MeshReprovePrefetchOn()) {
       for (u32 i = 0; i < p.count; ++i) {
         if (e.copies[i])
           __builtin_prefetch(e.copies[i]);
@@ -8772,37 +9193,51 @@ bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &l
         PrefetchCards(e.index_src, e.index_bytes);
       }
     }
-    // The interval's proof of every part (and their use for the idle passes), as WholeStreamCopy / WholeIndexCopy do.
-    for (u32 i = 0; i < p.count; ++i) {
-      if (SparseStreamsOn() && !e.copies[i])
-        continue;  // deadpool-nx: none is kept without one (MeshObjectKeep), checked all the same
-      CachedStream &c = *e.copies[i];
-      c.last_used = g_stream_cache_frame;
-      if (!ProveCopyRange(e.guest[i], e.guest_bytes[i], c))
-        return false;  // (dropped: g_mesh_gen is raised; the old path decides)
-    }
-    if (call.indexed) {
-      CachedIndices &ci = *e.indices;
-      ci.last_used = g_stream_cache_frame;
-      if (!ProveCopyRange(e.index_src, e.index_bytes, ci))
-        return false;
+    if (!by_object) {
+      for (u32 i = 0; i < p.count; ++i) {
+        if (SparseStreamsOn() && !e.copies[i])
+          continue;  // deadpool-nx: none is kept without one (MeshObjectKeep), checked all the same
+        CachedStream &c = *e.copies[i];
+        c.last_used = g_stream_cache_frame;
+        if (!ProveCopyRange(e.guest[i], e.guest_bytes[i], c))
+          return false;  // (dropped: g_mesh_gen is raised; the old path decides)
+      }
+      if (call.indexed) {
+        CachedIndices &ci = *e.indices;
+        ci.last_used = g_stream_cache_frame;
+        if (!ProveCopyRange(e.index_src, e.index_bytes, ci))
+          return false;
+      }
     }
     e.proven_flush = g_flush_serial;
     ++g_mesh_reproved;
   }
+  bool binds = MeshBindWordsOn();
+  for (u32 i = 0; i < p.count && binds; ++i)
+    binds = !e.copies[i] || e.bind_buffer[i];
+  if (binds && call.indexed)
+    binds = e.index_buffer != nullptr;
   for (u32 i = 0; i < p.count; ++i) {
     copies[e.streams[i]] = e.copies[i];
-    if (!SparseStreamsOn() || e.copies[i])
+    if (binds)
+      g_mesh_binds[e.streams[i]] = {e.bind_buffer[i], e.bind_offset[i], e.bind_bytes[i]};
+    else if (!SparseStreamsOn() || e.copies[i])
       __builtin_prefetch(e.copies[i]);  // BindWholeStreams reads the copy's span
   }
+  g_mesh_binds_valid = binds;
   if (call.indexed) {
-    const CachedIndices &ci = *e.indices;
     g.indexed = true;
     g.index_count = call.count;
     g.first_index = call.start_index;
     g.base_vertex = call.base_vertex;
-    g.index_view = plume::RenderIndexBufferView(ci.copy.Ref(), ci.bytes,
-                                                e.is32 ? plume::RenderFormat::R32_UINT : plume::RenderFormat::R16_UINT);
+    const plume::RenderFormat index_format = e.is32 ? plume::RenderFormat::R32_UINT : plume::RenderFormat::R16_UINT;
+    if (binds) {
+      g.index_view = plume::RenderIndexBufferView(plume::RenderBufferReference(e.index_buffer, e.index_offset),
+                                                  e.index_view_bytes, index_format);
+    } else {
+      const CachedIndices &ci = *e.indices;
+      g.index_view = plume::RenderIndexBufferView(ci.copy.Ref(), ci.bytes, index_format);
+    }
   } else {
     g.vertex_count = call.count;
     g.first_vertex = call.start_vertex;
@@ -8840,11 +9275,21 @@ void MeshObjectKeep(const DrawCall &call, const MeshProbe &p, const HostVertexLa
     e.copies[i] = copies[p.streams[i]];
     e.guest[i] = keys[i].guest;
     e.guest_bytes[i] = keys[i].count * keys[i].stride;
+    if (const CachedStream *c = e.copies[i])
+      KeepSpan(c->copy, c->bytes, e.bind_buffer[i], e.bind_offset[i], e.bind_bytes[i]);
+    else
+      e.bind_buffer[i] = nullptr, e.bind_offset[i] = 0, e.bind_bytes[i] = 0;
   }
+  for (u32 i = p.count; i < kMeshStreams; ++i)
+    e.bind_buffer[i] = nullptr, e.bind_offset[i] = 0, e.bind_bytes[i] = 0;
   e.indices = call.indexed ? indices : nullptr;
   e.is32 = index_key.is32;
   e.index_src = index_key.src;
   e.index_bytes = index_key.count * (index_key.is32 ? 4u : 2u);
+  if (call.indexed && indices)
+    KeepSpan(indices->copy, indices->bytes, e.index_buffer, e.index_offset, e.index_view_bytes);
+  else
+    e.index_buffer = nullptr, e.index_offset = 0, e.index_view_bytes = 0;
   ++g_mesh_kept;
 }
 
@@ -9509,9 +9954,14 @@ static void FillMissingInputDefaults(void *cpu) {
 }
 
 bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies[kMaxVertexStreams], u32 base,
-                      u32 zero_stride_mask, const u32 stream_offsets[kMaxVertexStreams]) {
+                      u32 zero_stride_mask, const u32 stream_offsets[kMaxVertexStreams],
+                      const MeshBind *binds = nullptr) {
   plume::RenderCommandList *cmd = State().command_list;
   g_bound_stream_count = 0;
+  const auto span_ref = [&](u32 s) {
+    return binds ? plume::RenderBufferReference(binds[s].buffer, binds[s].offset) : copies[s]->copy.Ref();
+  };
+  const auto span_bytes = [&](u32 s) { return binds ? binds[s].bytes : copies[s]->bytes; };
   for (u32 left = layout.used_mask; left; left &= left - 1) {
     const u32 stream = u32(std::countr_zero(left));
     const HostVertexStream &hs = layout.streams[stream];
@@ -9520,7 +9970,7 @@ bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies
     if (SparseStreamsOn()) {
       // deadpool-nx (deadpool_whole_sparse_streams): a stream WholeGeometryTry left without a copy is zeros at stride 0
       // (as BindStreams' unfilled buffer), a stride-0 one its single vertex at stride 0 (BindStreams' 'constant').
-      if (!copies[stream]) {
+      if (binds ? !binds[stream].buffer : !copies[stream]) {
         if (!g_bound.empty_stream) {
           g_bound.empty_stream = Video::UploadsLocked().Allocate(kEmptyStreamSize, 16);
           if (!g_bound.empty_stream)
@@ -9533,31 +9983,35 @@ bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies
         continue;
       }
       if ((zero_stride_mask >> stream) & 1) {
-        const plume::RenderVertexBufferView view(copies[stream]->copy.Ref(), copies[stream]->bytes);
+        const plume::RenderVertexBufferView view(span_ref(stream), span_bytes(stream));
         const plume::RenderInputSlot slot(stream, 0, plume::RenderInputSlotClassification::PER_VERTEX_DATA);
         BindHashed(cmd, view, slot);
         continue;
       }
     }
     // From the draw's base vertex (Geometry::whole_base + whole_stream_offset[stream]).
-    plume::RenderBufferReference ref = copies[stream]->copy.Ref();
+    plume::RenderBufferReference ref = span_ref(stream);
+    const u32 cbytes = span_bytes(stream);
     const uint64_t skip = (uint64_t(base) + uint64_t(stream_offsets[stream])) * hs.host_stride;
-    if (skip >= copies[stream]->bytes)
+    if (skip >= cbytes)
       return false;
     ref.offset += skip;
-    const plume::RenderVertexBufferView view(ref, u32(copies[stream]->bytes - skip));
+    const plume::RenderVertexBufferView view(ref, u32(cbytes - skip));
     const plume::RenderInputSlot slot(stream, hs.host_stride, plume::RenderInputSlotClassification::PER_VERTEX_DATA);
     BindHashed(cmd, view, slot);
   }
-  if (!g_bound.zero_stream) {
-    g_bound.zero_stream = Video::UploadsLocked().Allocate(kZeroStreamSize, 16);
-    if (!g_bound.zero_stream)
-      return false;
-    FillMissingInputDefaults(g_bound.zero_stream.cpu);  // keflings-nx (2026-10-30)
+  if (!(g_bound.zero_bound && ZeroStreamOnceOn())) {
+    if (!g_bound.zero_stream) {
+      g_bound.zero_stream = Video::UploadsLocked().Allocate(kZeroStreamSize, 16);
+      if (!g_bound.zero_stream)
+        return false;
+      FillMissingInputDefaults(g_bound.zero_stream.cpu);  // keflings-nx (2026-10-30)
+    }
+    const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
+    const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
+    SetVertexBuffer(cmd, zero_view, zero_slot);
+    g_bound.zero_bound = true;
   }
-  const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
-  const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
-  SetVertexBuffer(cmd, zero_view, zero_slot);
   return true;
 }
 
@@ -9731,15 +10185,18 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     BindHashed(cmd, view, slot);
   }
 
-  if (!g_bound.zero_stream) {
-    g_bound.zero_stream = Video::UploadsLocked().Allocate(kZeroStreamSize, 16);
-    if (!g_bound.zero_stream)
-      return false;
-    FillMissingInputDefaults(g_bound.zero_stream.cpu);  // keflings-nx (2026-10-30)
+  if (!(g_bound.zero_bound && ZeroStreamOnceOn())) {
+    if (!g_bound.zero_stream) {
+      g_bound.zero_stream = Video::UploadsLocked().Allocate(kZeroStreamSize, 16);
+      if (!g_bound.zero_stream)
+        return false;
+      FillMissingInputDefaults(g_bound.zero_stream.cpu);  // keflings-nx (2026-10-30)
+    }
+    const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
+    const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
+    SetVertexBuffer(cmd, zero_view, zero_slot);
+    g_bound.zero_bound = true;
   }
-  const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
-  const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
-  SetVertexBuffer(cmd, zero_view, zero_slot);
   return true;
 }
 
@@ -10720,8 +11177,25 @@ struct TexelStepMemo {
   bool known = false;
 };
 TexelStepMemo g_texel_step_memo[256];
+REXCVAR_DEFINE_BOOL(renut_draw_small_keeps, true, "Renut",
+                    "Renut's renderer: five small keeps of pgr4-nx's second render-thread round (the sample mask and "
+                    "the memexport binding recorded only when they change on the list, the texel step test at scale "
+                    "code 0 from the slot's kept sizes, texture memo prefetches skipped when SlotLast matches). Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool DrawSmallKeepsOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_draw_small_keeps);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSmallKeeps, on);
+}
+
 bool TexelStepKnown(u32 slot, u32 code, u32 heights) {
 #if defined(PLUME_DEKO3D)
+  if ((code & 7u) == 0 && DrawSmallKeepsOn()) {
+    static const uint8_t *ok = nullptr;
+    static u32 count = 0;
+    if (!count) [[unlikely]]
+      ok = Video::TextureSlotDimsOkLocked(count);
+    return slot < count && ok[slot];
+  }
   const u32 *dims = Video::TextureSlotDimsLocked(slot);
   if (!dims[0] || !dims[1] || dims[0] > 16384 || dims[1] > 16384)
     return false;
@@ -13461,6 +13935,7 @@ const u8 *KickCopyOf(u32 physical, size_t bytes) {
 }  // namespace
 
 // Game thread, at a draw's capture: the vertex streams the device binds (as SasrtHashStreams finds them).
+bool SasrtKickNotesOn() { return KickCopiesOn(); }  // Port 710
 void SasrtNoteKickStreams(const u8 *device_bytes) {
   if (!KickCopiesOn() || !device_bytes)
     return;
@@ -14442,6 +14917,12 @@ struct FastState {
   bool declaration_from_va = false;  // the device's declaration (not the shader's own), kept while kFieldDecl is not set
   Targets targets;
   uint64_t surface_epoch = 0;
+  u32 target_words[d3d::kMaxRenderTargets + 1] = {};
+  bool target_words_valid = false;
+  u32 tex_bytes_mask = 0;
+  bool tex_bytes_valid = false;
+  uint64_t texture_bind_gen = 0;
+  uint64_t handed_none_gen = 0;  // pgr4-nx (A/B 533): g_handed_gen when the kept targets held no hand-over
   uint64_t sasrt_write_seq = 0;  // sasrt-nx (2026-10-29): g_surface_write_seq after the last draw (the EDRAM depth restore)
   ViewportState viewport;
   size_t viewport_tiles = 0;
@@ -14451,11 +14932,6 @@ struct FastState {
   bool textures_valid = false;
   u32 texture_mask = 0;
   uint64_t texture_frame = 0, texture_epoch = 0, depth_epoch = 0;
-  u32 texture_va[32] = {};
-  u32 texture_header[32][6] = {};
-  const TextureObject *texture_obj[32] = {};  // banjo-nx (2026-10-27, Phase A): the slots' objects at the last fill
-  BindEffects fx[32];
-  PipelineKey key{};
   // banjo-nx (2026-10-27, render thread night): the draw's key where it is (a pipeline cache entry's, or 'key' for one
   // made here: the full path's, a verify's): not copied out of the cache at every key change (about 200 bytes), and
   // whether its blend controls read the blend constant (DrawBlendConstant's loop only when they do).
@@ -14484,28 +14960,94 @@ struct FastState {
   bool shaders_fast = false;
   u32 draw_texture_mask = 0;
   // The words MakeKey reads of the device's render state and bools (FastRenderState), and the pipeline cache's tag for
-  // them with the targets' part of the key: banjo-nx (2026-10-27, setter rewrite) the number RenderStateIdLocked gives
-  // that content (the same words and targets, the same number), so a state the draws come back to finds its pipelines
-  // again; a number raised at every change before (A/B 28): the city's draws go back and forth between a few states,
-  // and 32 % of the fast draws made their key again (about 1,300 MakeKey and pipeline map lookups a frame).
+  // them with the targets' part of the key.
   bool rs_valid = false;
   u32 rs[20] = {};
   uint64_t rs_epoch = 1;
-  // deadpool-nx (deadpool_rs_key_words): the bools MakeKey reads (rs[10..17] & the draw's shaders' BoolSpecMask), as the
-  // number was taken for, and BoolSpecOn() then. Unused with the key off.
+  // deadpool-nx (deadpool_rs_key_words): the bools MakeKey reads (rs[10..17] & the draw's shaders' BoolSpecMask).
   u32 rs_masked_bools[8] = {};
   bool rs_bool_spec = false;
-  // banjo-nx (2026-10-27, render thread night, A/B 36): the fetch data the draw before bound (UploadVertexFetchData's
-  // copies in the upload chunk, its slots and address in the shared constants), kept for a draw with the same vertex
-  // shader, fetch constants and fetch slots in the same chunk, kick and command list: the same words, nothing to do.
+  // banjo-nx (2026-10-27, render thread night, A/B 36): the fetch data the draw before bound.
   bool fetch_kept = false;
   u32 fetch_kept_mask = 0;
   const void *fetch_kept_chunk = nullptr;
   uint64_t fetch_kept_flush = 0, fetch_kept_resets = 0, fetch_kept_list = 0, fetch_kept_export = 0;
-  // banjo-nx (2026-10-27, banjo_renut_fetch_cache): the kept data was the fetch cache's pool (proven for the kick: kept
-  // for the same kick whatever the upload chunk is now).
   bool fetch_kept_pool = false;
+  // pgr4-nx (2026-12-09): large arrays moved to the end so hot fields above stay contiguous.
+  u32 texture_va[32] = {};
+  u32 texture_header[32][6] = {};
+  const TextureObject *texture_obj[32] = {};
+  u8 tex_fetch_bytes[d3d::kTextureFetchSlots][24] = {};
+  u32 tex_word_bytes[d3d::kTextureFetchSlots] = {};
+  BindEffects fx[32];
+  PipelineKey key{};
 };
+
+// Ports 639/645/662: FastTargetWordsOn, TexSlotChunksOn, TexSlotsKeptOn.
+REXCVAR_DEFINE_BOOL(renut_texture_slot_chunks, true, "Renut",
+                    "Renut's renderer: a draw's textures are filled again only when a chunk of a slot it samples "
+                    "changed. Exact")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct TexSlotChunkTable {
+  ChainMask m[d3d::kTextureFetchSlots];
+};
+constexpr u32 kTextureFetchDeviceOffset = 1152;
+static_assert(FieldsOfRange(kTextureFetchDeviceOffset, 24 * d3d::kTextureFetchSlots) == kFieldFetch);
+constexpr TexSlotChunkTable MakeTexSlotChunkTable() {
+  TexSlotChunkTable t{};
+  for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
+    const ChainMask a = ChainMaskOf(kTextureFetchDeviceOffset + 24 * r, kTextureFetchDeviceOffset + 24 * r + 23);
+    const ChainMask b = ChainMaskOf(d3d::kDeviceOffsetTextures + 4 * r, d3d::kDeviceOffsetTextures + 4 * r + 3);
+    t.m[r].m[0] = a.m[0] | b.m[0];
+    t.m[r].m[1] = a.m[1] | b.m[1];
+  }
+  return t;
+}
+inline constexpr TexSlotChunkTable kTexSlotChunks = MakeTexSlotChunkTable();
+RENUT_SWITCH_HOT(TexSlotChunksOn, ::banjo::renut_gpu::kDsTexSlotChunksOn)
+bool TexSlotChunksOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_texture_slot_chunks);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTexSlotChunksOn,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 483);
+}
+REXCVAR_DEFINE_BOOL(renut_texture_slots_kept, true, "Renut",
+                    "Renut's renderer: at a fast draw's texture fill, slots with unchanged inputs keep their words. Exact")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(TexSlotsKeptOn, ::banjo::renut_gpu::kDsTexSlotsKept)
+bool TexSlotsKeptOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_texture_slots_kept);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTexSlotsKept, on);
+}
+[[gnu::always_inline]] inline void KeepTextureBytes(FastState &f, const u8 *device_state, u32 texture_mask) {
+  const u32 mask = texture_mask & ((1u << d3d::kTextureFetchSlots) - 1u);
+  for (u32 bits = mask; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    std::memcpy(f.tex_fetch_bytes[r], device_state + kTextureFetchDeviceOffset + 24 * r, 24);
+    std::memcpy(&f.tex_word_bytes[r], device_state + d3d::kDeviceOffsetTextures + 4 * r, 4);
+  }
+  f.tex_bytes_mask = mask;
+  f.tex_bytes_valid = true;
+}
+[[gnu::always_inline]] inline bool TextureBytesSame(const FastState &f, const u8 *device_state, u32 mask) {
+  if (!f.tex_bytes_valid || (mask & ~f.tex_bytes_mask) != 0)
+    return false;
+  for (u32 bits = mask; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    if (std::memcmp(f.tex_fetch_bytes[r], device_state + kTextureFetchDeviceOffset + 24 * r, 24) != 0 ||
+        std::memcmp(&f.tex_word_bytes[r], device_state + d3d::kDeviceOffsetTextures + 4 * r, 4) != 0)
+      return false;
+  }
+  return true;
+}
+REXCVAR_DEFINE_BOOL(renut_fast_target_words, true, "Renut",
+                    "Renut's renderer: fast draw re-gathers targets only when the five target words changed. Exact")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(FastTargetWordsOn, ::banjo::renut_gpu::kDsFastTargetWordsOn)
+bool FastTargetWordsOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fast_target_words);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFastTargetWordsOn,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 484);
+}
 
 // banjo-nx (2026-10-27): the render-state numbers by content (FastState::rs_epoch). Never two contents for one number:
 // a number is given once (g_rs_next_id) and an entry another content takes is a new number for it when it comes back.
@@ -14697,9 +15239,10 @@ inline bool PacketTargetsCurrent(const HostPacket &pk) {
 }
 constexpr u32 kHostPacketBits = 13;  // 8,192 packets, direct-mapped (a city frame draws ~4,800 states)
 HostPacket *g_host_packets = nullptr;
-inline bool HostPacketsOn() {
+RENUT_SWITCH_HOT(HostPacketsOn, ::banjo::renut_gpu::kDsHostPackets)
+bool HostPacketsOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_host_packets);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsHostPackets, on);
 }
 inline u32 HostPacketIndex(uint64_t key) { return u32((key * 0x9E3779B97F4A7C15ull) >> (64 - kHostPacketBits)); }
 // The slot of a key (the table made at first use).
@@ -14749,8 +15292,40 @@ inline void FastRenderState(const d3d::Device &dev, const u32 *booleans, u32 out
 // key MakeKey made and the pipeline GetPipelineLocked gave, while no prebuilt pipeline came in since.
 // banjo-nx (2026-10-28, total CPU): the pipeline first, with the words its check compares (line 0; it was after the key,
 // on line 3, which the entry's prefetch did not take), then the key's draw-time fields (line 1, KeyHot), then the key.
+// Port 743 (renut_provisional_keep_ms): keep provisional answers across prebuild epoch updates for this many ms.
+REXCVAR_DEFINE_INT32(renut_provisional_keep_ms, 250, "Renut",
+                     "Renut's renderer: a draw whose own shader variant is still being built keeps the generic one this "
+                     "many milliseconds before its pipeline is looked up again, instead of at every built pipeline. The "
+                     "same pixels; its own variant is used up to that much later. 0: as before")
+    .range(0, 5000)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline uint64_t ProvisionalTicks() {
+#if defined(__aarch64__)
+  uint64_t v;
+  asm volatile("mrs %0, cntpct_el0" : "=r"(v));  // (libnx armGetSystemTick)
+  return v;
+#else
+  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
+}
+uint64_t ProvisionalKeepTicks() {
+  static const uint64_t keep = [] {
+    const uint64_t ms = uint64_t(std::clamp(int(REXCVAR_GET(renut_provisional_keep_ms)), 0, 5000));
+#if defined(__aarch64__)
+    uint64_t hz;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    return ms * hz / 1000u;
+#else
+    return ms * 1'000'000ull;
+#endif
+  }();
+  return keep;
+}
+
 struct FastPipeline {
   plume::RenderPipeline *pipeline = nullptr;
+
   uint64_t rs_epoch = 0, layout_hash = 0, prebuild_epoch = 0, generation = 0;
   const ShaderCacheEntry *vs = nullptr, *ps = nullptr;
   u32 misc = 0;
@@ -14758,6 +15333,7 @@ struct FastPipeline {
   bool provisional = true;  // banjo-nx (2026-10-28): the answer holds only for its prebuild epoch (LastPipelineProvisional)
   uint8_t stamp = 0;  // blur-nx (2026-11-18, #16): g_fast_pipeline_stamp at its last use (the older way is replaced)
   KeyHot hot;
+  uint64_t made_ticks = 0;  // port 743: when a provisional answer was made (ProvisionalTicks)
   PipelineKey key{};
 };
 static_assert(offsetof(FastPipeline, hot) == 64, "FastPipeline: line 0 the check, line 1 the key's draw-time fields");
@@ -14882,9 +15458,14 @@ inline int FastMiss(u32 why) {
 // fetch constant (render thread).
 u32 FastTextureMaskGuess() { return g_fast.valid ? g_fast.texture_mask : 0u; }
 void PrefetchTextureMemoLocked(u32 va, const d3d::TextureFetchConstant &fetch) {
-  const TextureSlotMemo &m = TextureMemoSlot(va, TextureFetch::FromGuest(fetch));
-  __builtin_prefetch(&m);
-  __builtin_prefetch(reinterpret_cast<const char *>(&m) + 64);
+  const TextureFetch f = TextureFetch::FromGuest(fetch);
+  if (TextureMemo4WayOn()) {
+    PrefetchTextureMemoSet4(va, f);
+  } else {
+    const TextureSlotMemo &m = TextureMemoSlot(va, f);
+    __builtin_prefetch(&m);
+    __builtin_prefetch(reinterpret_cast<const char *>(&m) + 64);
+  }
 }
 
 // banjo-nx (2026-10-28, host packets): draw.h.
@@ -14919,9 +15500,11 @@ inline bool AsuraClearBindsClearedOnlyOn() {
   static const bool on = REXCVAR_GET(asura_renut_clear_binds_cleared_only);
   return on && banjo::renut_gpu::g_ab_off_plain != 420 && banjo::renut_gpu::g_ab_off_plain != 450;
 }
-bool ClearRepeatOn() {
+RENUT_SWITCH_HOT(ClearRepeatOn, ::banjo::renut_gpu::kDsClearRepeat)
+bool ClearRepeatOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_clear_repeat);
-  return on && banjo::renut_gpu::g_ab_off_plain != 67;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsClearRepeat,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 67);
 }
 // The levels the resolves since the last ones left, from level 0 as it is now: the same as at those resolves (only
 // resolves, each widening the region, wrote level 0 since; anything else that writes it flushes first). Outside the
@@ -15179,6 +15762,9 @@ void SetSampleMaskLocked(plume::RenderCommandList *cmd, const GuestDevice &devic
     if (mask == all)
       mask = 0xFFFFu;
   }
+  if (mask == g_bound.sample_mask && DrawSmallKeepsOn())
+    return;
+  g_bound.sample_mask = mask;
   banjo::renut_gpu::record::SetSampleMask(cmd, mask);
 #else
   (void)cmd;
@@ -15234,8 +15820,7 @@ bool TrySkipWatchdogsDepthRestoreDrawLocked(const GuestDevice &device, const Tar
     color->synced_view = nullptr;
   ++color->writes;
   PingPongNoteDrawWrite(color);
-  if (color->rr[0].dest_va | color->rr[1].dest_va | color->rr[2].dest_va | color->rr[3].dest_va)
-    RrNoteDrawWrite(color);
+  RrNoteDraw(color);
   color->write_seq = ++g_surface_write_seq;
   color->blur_draw_seq = g_surface_write_seq;
   g_blur_color_write_last = g_surface_write_seq;
@@ -15245,6 +15830,121 @@ bool TrySkipWatchdogsDepthRestoreDrawLocked(const GuestDevice &device, const Tar
               "(watchdogs_renut_depth_backup_skip_draw)",
               color->guest_va, owner->guest_va, owner->width, owner->height);
   return true;
+}
+
+REXCVAR_DEFINE_BOOL(renut_fetch_upload_memo, true, "Renut",
+                    "Renut's renderer: a draw's fetch data upload reused from an earlier draw of the same kick interval "
+                    "with the same fetch mask and words. Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(FetchUploadMemoOn, ::banjo::renut_gpu::kDsFetchUploadMemo)
+bool FetchUploadMemoOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fetch_upload_memo);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchUploadMemo, on);
+}
+constexpr u32 kFetchMemoSlots = 4;
+constexpr u32 kFetchMemoEntries = 32;
+struct FetchUploadMemo {
+  uint64_t flush = ~0ull, resets = ~0ull, list = ~0ull, export_gen = ~0ull;
+  const plume::RenderBuffer *chunk = nullptr;
+  UploadAllocation alloc;
+  uint64_t data = 0;
+  u32 mask = 0;
+  u32 bytes = 0;
+  bool pool = false;
+  u32 words[kFetchMemoSlots][2] = {};
+  u32 slots[kFetchMemoSlots] = {};
+  FetchRecordCopy copies[kFetchMemoSlots];
+};
+FetchUploadMemo g_fetch_upload_memo[kFetchMemoEntries];
+UploadAllocation UploadVertexFetchDataMemo(const GuestDevice &device, const DrawCall &call, u32 mask,
+                                           SharedConstants &sc, uint64_t list_generation,
+                                           uint64_t export_generation) {
+  const u32 n = u32(std::popcount(mask));
+  if (call.up_vertices || call.tessellation || n > kFetchMemoSlots)
+    return UploadVertexFetchData(device, call, mask, sc);
+  u32 words[kFetchMemoSlots][2] = {};
+  uint64_t h = uint64_t(mask) * 0x9E3779B97F4A7C15ull;
+  u32 k = 0;
+  for (u32 bits = mask; bits; bits &= bits - 1, ++k) {
+    const u32 index = 64 + u32(std::countr_zero(bits));
+    words[k][0] = device.VertexFetchWord(index, 0);
+    words[k][1] = device.VertexFetchWord(index, 1);
+    h = (h ^ words[k][0]) * 0xFF51AFD7ED558CCDull;
+    h = (h ^ words[k][1]) * 0xC4CEB9FE1A85EC53ull;
+  }
+  FetchUploadMemo &m = g_fetch_upload_memo[h >> 59];
+  const plume::RenderBuffer *const chunk_now = Video::UploadsLocked().CurrentBuffer();
+  const bool held = m.mask == mask && m.flush == g_flush_serial && m.resets == UploadRing::Resets() &&
+                    m.list == list_generation && m.export_gen == export_generation &&
+                    (m.pool || m.chunk == chunk_now) && std::memcmp(m.words, words, sizeof(words)) == 0;
+  if (held) {
+    k = 0;
+    for (u32 bits = mask; bits; bits &= bits - 1, ++k)
+      sc.vertex_fetch_slots[64 + std::countr_zero(bits)] = m.slots[k];
+    sc.vertex_fetch_data = m.data;
+    sc.vertex_fetch_bytes = m.bytes;
+    g_fetch_record.count = n;
+    g_fetch_record.unusable = false;
+    for (u32 i = 0; i < n; ++i)
+      g_fetch_record.copies[i] = m.copies[i];
+    g_fetch_from_pool = m.pool;
+    return m.alloc;
+  }
+  const UploadAllocation alloc = UploadVertexFetchData(device, call, mask, sc);
+  if (!alloc || g_fetch_record.unusable || g_fetch_record.count != n)
+    return alloc;
+  m.flush = g_flush_serial;
+  m.resets = UploadRing::Resets();
+  m.list = list_generation;
+  m.export_gen = export_generation;
+  m.chunk = alloc.ref.ref;
+  m.alloc = alloc;
+  m.data = sc.vertex_fetch_data;
+  m.bytes = sc.vertex_fetch_bytes;
+  m.mask = mask;
+  m.pool = g_fetch_from_pool;
+  std::memcpy(m.words, words, sizeof(words));
+  k = 0;
+  for (u32 bits = mask; bits; bits &= bits - 1, ++k)
+    m.slots[k] = sc.vertex_fetch_slots[64 + std::countr_zero(bits)];
+  for (u32 i = 0; i < n; ++i)
+    m.copies[i] = g_fetch_record.copies[i];
+  return alloc;
+}
+
+REXCVAR_DEFINE_BOOL(renut_fetch_none_kept, true, "Renut",
+                    "Renut's renderer: the fast path's fetch data section skipped for a vertex shader that fetches "
+                    "nothing by address after a draw that left no fetch words in the shared constants. Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(FetchNoneKeptOn, ::banjo::renut_gpu::kDsFetchNoneKept)
+bool FetchNoneKeptOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fetch_none_kept);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchNoneKept, on);
+}
+REXCVAR_DEFINE_BOOL(renut_fetch_same_kept, true, "Renut",
+                    "Renut's renderer: the fast path's fetch data section skipped for a draw whose fetch inputs are "
+                    "the draw before's and whose fetch data that draw kept. Exact.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(FetchSameKeptOn, ::banjo::renut_gpu::kDsFetchSameKeptOn)
+bool FetchSameKeptOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fetch_same_kept);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchSameKeptOn, on);
+}
+REXCVAR_DEFINE_BOOL(renut_fast_prefetches_late, true, "Renut",
+                    "Renut's renderer: the fast path leaves early slot/header/pipeline prefetches to FillTextures.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(FastPrefetchesLateOn, ::banjo::renut_gpu::kDsFastPrefetchesLate)
+bool FastPrefetchesLateOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fast_prefetches_late);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFastPrefetchesLate, on);
+}
+REXCVAR_DEFINE_BOOL(renut_target_writes_prefetch_off, true, "Renut",
+                    "Renut's renderer: the fast path does not prefetch its targets' write counters.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(TargetWritesPrefetchOffOn, ::banjo::renut_gpu::kDsTargetWritesPrefetchOff)
+bool TargetWritesPrefetchOffOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_target_writes_prefetch_off);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTargetWritesPrefetchOff, on);
 }
 
 int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
@@ -15280,7 +15980,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const bool point = call.primitive == kPointList;
   if (call.tessellation || (point && !PointFastDrawOn()))
     return FastMiss(kFastCall);
-  const u32 fields = chain.fields | g_skipped_chain_fields | FastForceFields();  // culdcept-nx: banjo_renut_diag_fast_force
+  const u32 forced_fields = FastForceFields();
+  const u32 fields = chain.fields | g_skipped_chain_fields | forced_fields;  // culdcept-nx: banjo_renut_diag_fast_force
   g_skipped_chain_fields = 0;
   // banjo-nx (2026-10-28, per-draw night): the predication is one of the viewport's inputs below (the viewport is all
   // that reads it); A/B 61's off half sends the draw the full way as before.
@@ -15294,7 +15995,12 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // and the target word stays; the surface epoch moves only once something looks the new header up: Angry Birds
   // Trilogy's re-pointed heap header, Blur's stack headers, port 174's "wrong view"), and after a smaller depth target
   // was kept when the depth control may have changed (as after a drop).
-  const bool targets_changed = (fields & kFieldTargets) || f.surface_epoch != SurfaceColorEpochLocked() ||
+  bool target_field = (fields & kFieldTargets) != 0;
+  if (target_field && !(forced_fields & kFieldTargets) && f.target_words_valid && FastTargetWordsOn() &&
+      std::memcmp(device_state + d3d::kDeviceOffsetRenderTargets, f.target_words, sizeof(f.target_words)) == 0) {
+    target_field = false;
+  }
+  const bool targets_changed = target_field || f.surface_epoch != SurfaceColorEpochLocked() ||
                                ((fields & kFieldDest) && TargetHeadersMovedLocked(device_state, f.targets)) ||
                                ((f.targets.depth_dropped || f.targets.depth_kept_smaller) &&
                                 (fields & kFieldViewPackets)) ||
@@ -15482,9 +16188,11 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   u32 whole_dirty_mask = 0;
   StreamSource whole_sources[kMaxVertexStreams];
   u32 whole_sources_mask = 0, whole_not_in_cache_mask = 0;
+  g_mesh_binds_valid = false;
   const bool whole = WholeGeometryLocked(device, call, *vs, shader_strides, declaration->layout,
                                          declaration->layout_hash, geometry, whole_copies, &whole_dirty_mask,
                                          whole_sources, &whole_sources_mask, &whole_not_in_cache_mask);
+  const bool mesh_binds = whole && g_mesh_binds_valid;
   if (!whole && !PrepareGeometry(device, call, geometry, !reads_vertex_id))
     return FastMiss(kFastGeometry);
   // banjo-nx (2026-10-27, render thread night, A/B 30): a whole-buffer draw whose vertex shader never reads the vertex
@@ -15521,25 +16229,38 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
   }
   const Targets &targets = targets_changed ? gathered : f.targets;
-  // ssasr-nx (2026-11-28, ssasr_handover_pingpong): a colour target holding a resolve left in its image goes the full way,
-  // whose HandOverBeforeDrawLocked may take the image at a covering draw (here BindTargets would draw the resolve).
-  if (targets.color_count && targets.colors[0] && targets.colors[0]->handed && SsasrPingPongOn()) [[unlikely]]
+  const bool unhanded = !targets_changed && f.handed_none_gen == g_handed_gen && KeptTargetsUnhandedOn();
+  uint64_t handed_none_gen = f.handed_none_gen;
+  if (!unhanded && targets.color_count && targets.colors[0] && targets.colors[0]->handed && SsasrPingPongOn())
+      [[unlikely]]
     return FastMiss(kFastSpecial);
-  // sasrt-nx (2026-10-29): the EDRAM depth restore (GatherTargets does it for gathered targets) for kept ones too, when another
-  // writer (a clear, a resolve, a draw of DrawStateLocked) moved the write sequence since.
   if (!targets_changed && targets.depth && g_surface_write_seq != f.sasrt_write_seq && banjo::renut_gpu::DepthRestoreOn()) {
     if (HostSurface *color = DepthRestoreSourceLocked(targets.depth))
       RestoreDepthFromColorLocked(targets.depth, color);
   }
-  DmcFullscreenTakeLocked(device, targets, device_ps, call, u32(device.dev().m_ValuesPacket.ColorMask));  // dmc_devil-nx
-  HandOverBeforeDrawLocked(targets, u32(device.dev().m_ControlPacket.DepthControl),
-                           u32(device.dev().m_ValuesPacket.StencilRefMask),
-                           u32(device.dev().m_ValuesPacket.ColorMask) & 0xFFFFu);  // dmc_devil-nx: MakeKey's mask
-  // banjo-nx (2026-10-28, cache-miss audit 2): the targets' write counters the draw bumps at its end (a miss there).
-  for (u32 i = 0; i < targets.color_count; ++i)
-    __builtin_prefetch(&targets.colors[i]->writes);
-  if (targets.depth)
-    __builtin_prefetch(&targets.depth->writes);
+  if (unhanded) {
+    const u32 depth_control = u32(device.dev().m_ControlPacket.DepthControl);
+    const bool writes = ((depth_control & 2) && (depth_control & 4)) ||
+                        DmcStencilWrites(depth_control, u32(device.dev().m_ValuesPacket.StencilRefMask));
+    g_handover_depth_readonly = banjo::renut_gpu::DepthHandOverSampledOn() && !writes;
+  } else {
+    DmcFullscreenTakeLocked(device, targets, device_ps, call, u32(device.dev().m_ValuesPacket.ColorMask));
+    HandOverBeforeDrawLocked(targets, u32(device.dev().m_ControlPacket.DepthControl),
+                             u32(device.dev().m_ValuesPacket.StencilRefMask),
+                             u32(device.dev().m_ValuesPacket.ColorMask) & 0xFFFFu);
+    bool none = true;
+    for (u32 i = 0; i < targets.color_count; ++i)
+      none &= !targets.colors[i] || !targets.colors[i]->handed;
+    if (targets.depth)
+      none &= !targets.depth->handed;
+    handed_none_gen = none ? g_handed_gen : 0;
+  }
+  if (!TargetWritesPrefetchOffOn()) {
+    for (u32 i = 0; i < targets.color_count; ++i)
+      __builtin_prefetch(&targets.colors[i]->writes);
+    if (targets.depth)
+      __builtin_prefetch(&targets.depth->writes);
+  }
 
   // The depth-only answer (DrawsWithoutPixelShader reads the shader, the targets and the colour mask and control).
   bool depth_only = f.depth_only;
@@ -15572,7 +16293,20 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   FastFetches fetch_storage;
   TextureFetch *const fetches = fetch_storage.f;
   // (A texture slot from 26 on is read through the vertex fetch constants' words.)
-  const bool textures_inputs = (fields & (kFieldFetch | kFieldTexWords)) ||
+  const u32 tex_field_bits = fields & (kFieldFetch | kFieldTexWords);
+  bool tex_fields = tex_field_bits != 0;
+  if (tex_fields && (tex_field_bits & forced_fields) == 0 && TexSlotChunksOn()) {
+    const u32 sampled = texture_mask & ((1u << d3d::kTextureFetchSlots) - 1u);
+    uint64_t m0 = 0, m1 = 0;
+    for (u32 bits = sampled; bits; bits &= bits - 1) {
+      const ChainMask &m = kTexSlotChunks.m[std::countr_zero(bits)];
+      m0 |= m.m[0];
+      m1 |= m.m[1];
+    }
+    if (((chain.changed[0] & m0) | (chain.changed[1] & m1)) == 0 || TextureBytesSame(f, device_state, sampled))
+      tex_fields = false;
+  }
+  const bool textures_inputs = tex_fields ||
                                ((fields & kFieldVertexFetch) && (texture_mask >> d3d::kTextureFetchSlots)) ||
                                entries_changed || depth_only != f.depth_only ||
                                targets_changed ||
@@ -15592,43 +16326,45 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const bool check_index = exports_pending && call.indexed && (!export_generation_same || !f.export_index_ok ||
                                                                (fields & kFieldIndex));
   const bool check_textures = exports_pending && (!export_generation_same || !f.export_textures_ok || textures_inputs);
+  const bool early_prefetch = ab != 178 && !FastPrefetchesLateOn();
   if (textures_inputs || check_textures || verify) {
     for (u32 bits = texture_mask; bits; bits &= bits - 1) {
       const u32 r = u32(std::countr_zero(bits));
       fetches[r] = DeviceTextureFetch(dev, r);
-      // banjo-nx (round 4, ARM): the header and the memo entry FillTextures reads for the slot, fetched now.
-      // banjo-nx (2026-10-27, Phase A): the slot's object's answer lines instead, when the recording gave it.
-      // banjo-nx (2026-11-21): A/B 178's off half, none of these, the headers' below nor the pipeline entry's.
-      if (ab == 178) {
+      if (!early_prefetch) {
       } else if (textures_inputs && r < d3d::kTextureFetchSlots && g_draw_resources &&
                  ((g_draw_resources->mask >> r) & 1)) {
         __builtin_prefetch(reinterpret_cast<const char *>(g_draw_resources->slot[r]) + 64);
         __builtin_prefetch(reinterpret_cast<const char *>(g_draw_resources->slot[r]) + 128);
       } else if (textures_inputs && r < d3d::kTextureFetchSlots) {
         const u32 va = SlotTextureVa(device, r);
-        if (const auto *header = va ? GuestPtr<const d3d::BaseTexture>(va) : nullptr)
-          __builtin_prefetch(&header->Format);
-        const TextureSlotMemo &m = TextureMemoSlot(va, fetches[r]);
-        __builtin_prefetch(&m);
-        __builtin_prefetch(reinterpret_cast<const char *>(&m) + 64);
+        const SlotLast &last = g_slot_last[r];
+        if (ab != 501 && last.valid && last.va == va && DrawSmallKeepsOn() && SameBytes<24>(last.device, fetches[r].dword)) {
+        } else if (TextureMemo4WayOn()) {
+          if (const auto *header = va ? GuestPtr<const d3d::BaseTexture>(va) : nullptr)
+            __builtin_prefetch(&header->Format);
+          PrefetchTextureMemoSet4(va, fetches[r]);
+        } else {
+          if (const auto *header = va ? GuestPtr<const d3d::BaseTexture>(va) : nullptr)
+            __builtin_prefetch(&header->Format);
+          const TextureSlotMemo &m = TextureMemoSlot(va, fetches[r]);
+          __builtin_prefetch(&m);
+          __builtin_prefetch(reinterpret_cast<const char *>(&m) + 64);
+        }
       }
     }
   }
-  // banjo-nx (2026-10-27, Phase A): the slots' objects as the recording gave them, every slot of the mask (else the
-  // headers, below).
   const u32 tex_slots_mask = texture_mask & ((1u << d3d::kTextureFetchSlots) - 1u);
   const bool tex_objects = memo_on_objects(g_draw_resources) && (g_draw_resources->mask & tex_slots_mask) == tex_slots_mask;
-  if (!textures_inputs && !tex_objects && ab != 178) {
+  if (!textures_inputs && !tex_objects && early_prefetch) {
     for (u32 bits = tex_slots_mask; bits; bits &= bits - 1) {
       const u32 va = f.texture_va[std::countr_zero(bits)];
       if (const auto *header = va ? GuestPtr<const d3d::BaseTexture>(va) : nullptr)
         __builtin_prefetch(&header->Format);
     }
   }
-  // banjo-nx (round 4, ARM): the pipeline cache's entry this draw most likely reads (its tag with the draw before's
-  // alpha test and render-state epoch), fetched now.
   if ((entries_changed || (fields & (kFieldBools | kFieldDest | kFieldViewPackets | kFieldDecl)) || targets_changed) &&
-      ab != 178) {
+      early_prefetch) {
     const ShaderCacheEntry *const guess_ps = depth_only ? nullptr : (device_ps ? device_ps->entry : nullptr);
     const u32 guess_misc = call.primitive | u32(geometry.per_instance) << 8 | f.alpha_test_func << 9 |
                            u32(ab) << 16;
@@ -15706,7 +16442,18 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     SetShared(sc, sc.point_state, kZero4);
     g_draw_sc_track.point = false;
   }
-  SetUserClipPlane(sc, device.dev(), vs->hash);  // rr6-nx / vivapinata-nx: plane 0 or zeros, every draw
+  if (ClipPlaneKeptOn() && g_clip_kept_seq && g_clip_kept_seq + 1 == chain.seq &&
+      !(fields & (kFieldViewPackets | kFieldBools))) {
+    if (verify) [[unlikely]] {
+      float plane[4];
+      ClipPlaneOf(device.dev(), plane);
+      if (std::memcmp(plane, sc.user_clip_planes[0], sizeof(plane)) != 0)
+        RGPU_WARN("renut_clip_plane_kept: the kept clip plane differs from the device's (VS {:016X})", vs->hash);
+    }
+  } else {
+    SetUserClipPlane(sc, device.dev(), vs->hash);
+  }
+  g_clip_kept_seq = chain.seq;
   if (g_draw_sc_track.memexport) {
     std::memset(sc.memexport_streams, 0, sizeof(sc.memexport_streams));
     MarkShared(sc, sc.memexport_streams, sizeof(sc.memexport_streams));
@@ -15735,18 +16482,72 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   if (skip_textures) {
     f.textures_valid = true;
     f.texture_mask = 0;
+    KeepTextureBytes(f, device_state, 0);
+    f.texture_bind_gen = g_texture_bind_gen;
     f.texture_frame = TextureFrameLocked();
     f.texture_epoch = g_texture_epoch;
     f.depth_epoch = g_depth_epoch;
     f.fx_float_sampled = f.fx_words_viewed = 0;
     f.layout_epoch = g_layout_epoch;
   } else if (textures_inputs) {
+    u32 keep_mask = 0;
+    if (f.textures_valid && f.tex_bytes_valid && !tex_objects && TexSlotsKeptOn() && ab != 492 &&
+        f.texture_frame == TextureFrameLocked() && f.texture_epoch == g_texture_epoch &&
+        f.depth_epoch == g_depth_epoch && f.texture_bind_gen == g_texture_bind_gen) {
+      const u32 candidates = texture_mask & f.tex_bytes_mask & ~g_fetch_3d_mask & ((1u << d3d::kTextureFetchSlots) - 1u);
+      for (u32 bits = candidates; bits; bits &= bits - 1) {
+        const u32 r = u32(std::countr_zero(bits));
+        const BindEffects &fx = f.fx[r];
+        if (fx.depth_source || fx.handover_surface || fx.handover_image)
+          continue;
+        if (std::memcmp(f.tex_fetch_bytes[r], device_state + kTextureFetchDeviceOffset + 24 * r, 24) != 0 ||
+            std::memcmp(&f.tex_word_bytes[r], device_state + d3d::kDeviceOffsetTextures + 4 * r, 4) != 0)
+          continue;
+        const auto *header = SlotHeader(f.texture_va[r]);
+        if (!header || !SameBytes<24>(f.texture_header[r], &header->Format))
+          continue;
+        keep_mask |= 1u << r;
+      }
+      if (keep_mask) {
+        for (u32 bits = keep_mask; bits; bits &= bits - 1) {
+          const BindEffects &fx = f.fx[std::countr_zero(bits)];
+          if (f.layout_epoch != g_layout_epoch)
+            for (HostTexture *tex : fx.transition)
+              if (tex && tex->layout != plume::RenderTextureLayout::SHADER_READ)
+                TransitionTextureLocked(tex, plume::RenderTextureLayout::SHADER_READ);
+          if (fx.float_sampled)
+            banjo::renut_gpu::CountDepthFloatSampled();
+          if (fx.words_viewed)
+            banjo::renut_gpu::CountDepthWords(true);
+        }
+      }
+    }
     bool all_memo = false;
+    const uint64_t bind_gen_before = g_texture_bind_gen;
     g_handover_targets = &targets;
-    FillTextures(device, texture_mask, sc, f.fx, &all_memo, fetches, nullptr);
+    g_fill_prefetched = ab != 178 && early_prefetch;
+    FillTextures(device, texture_mask & ~keep_mask, sc, f.fx, &all_memo, fetches, nullptr, nullptr, keep_mask);
+    g_fill_prefetched = false;
     g_handover_targets = nullptr;
     f.textures_valid = all_memo;
-    for (u32 bits = texture_mask & ((1u << d3d::kTextureFetchSlots) - 1u); bits && all_memo; bits &= bits - 1) {
+    if (keep_mask && verify) [[unlikely]] {
+      SharedConstants made{};
+      g_handover_targets = &targets;
+      FillTextures(device, keep_mask, made, nullptr, nullptr, fetches, nullptr);
+      g_handover_targets = nullptr;
+      for (u32 bits = keep_mask; bits; bits &= bits - 1) {
+        const u32 r = u32(std::countr_zero(bits));
+        if (made.texture_indices[0][r] != sc.texture_indices[0][r] ||
+            made.texture_indices[1][r] != sc.texture_indices[1][r] ||
+            made.texture_indices[2][r] != sc.texture_indices[2][r] || made.sampler_indices[r] != sc.sampler_indices[r]) {
+          for (u32 d = 0; d < 3; ++d)
+            SetShared(sc, sc.texture_indices[d][r], made.texture_indices[d][r]);
+          SetShared(sc, sc.sampler_indices[r], made.sampler_indices[r]);
+        }
+      }
+    }
+    f.texture_bind_gen = g_texture_bind_gen == bind_gen_before ? g_texture_bind_gen : 0;
+    for (u32 bits = texture_mask & ~keep_mask & ((1u << d3d::kTextureFetchSlots) - 1u); bits && all_memo; bits &= bits - 1) {
       const u32 r = u32(std::countr_zero(bits));
       const u32 va = SlotTextureVa(device, r);
       f.texture_va[r] = va;
@@ -15760,6 +16561,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
         f.textures_valid = false;
     }
     f.texture_mask = texture_mask;
+    KeepTextureBytes(f, device_state, texture_mask);
     f.texture_frame = TextureFrameLocked();
     f.texture_epoch = g_texture_epoch;
     f.depth_epoch = g_depth_epoch;
@@ -15933,88 +16735,114 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   g_base_draws += base_draw;  // banjo-nx (2026-10-27): the 10 s line's
   // Round 4: the bound fetch entries and the fetch data's words marked only where they changed (marking them all sent
   // their lines to the GPU again at every draw): the last draw's entries kept, zeroed, described again, compared.
-  constexpr u32 kBoundEntries = sizeof(SharedConstants::bound_fetch) / sizeof(SharedConstants::bound_fetch[0]);
-  static_assert(kBoundEntries <= 32);
-  const u32 old_entries = g_draw_sc_track.bound_entries;
-  u32 old_bound[kBoundEntries][sizeof(sc.bound_fetch[0]) / 4];
-  for (u32 bits = old_entries; bits; bits &= bits - 1) {
-    const u32 i = u32(std::countr_zero(bits));
-    std::memcpy(old_bound[i], sc.bound_fetch[i], sizeof(old_bound[i]));
-    std::memset(sc.bound_fetch[i], 0, sizeof(sc.bound_fetch[0]));
-  }
-  u32 bound_entries = 0;
-  const u32 fetch_mask = (vs->entry ? vs->entry->vertexFetchMemoryMask : 0) |
-                         DescribeBoundFetches(device, call, *vs, *declaration, shader_strides, sc, &bound_entries);
-  g_draw_sc_track.bound_entries = bound_entries;
-  for (u32 bits = old_entries | bound_entries; bits; bits &= bits - 1) {
-    const u32 i = u32(std::countr_zero(bits));
-    static constexpr u32 kZeroEntry[sizeof(sc.bound_fetch[0]) / 4] = {};
-    const void *was = ((old_entries >> i) & 1) ? static_cast<const void *>(old_bound[i]) : kZeroEntry;
-    if (!SameBytes<sizeof(sc.bound_fetch[0])>(was, sc.bound_fetch[i]))
-      MarkShared(sc, sc.bound_fetch[i], sizeof(sc.bound_fetch[0]));
-  }
-  for (u32 bits = g_draw_sc_track.fetch_slots & ~fetch_mask; bits; bits &= bits - 1)
-    SetShared(sc, sc.vertex_fetch_slots[64 + std::countr_zero(bits)], 0u);
-  g_draw_sc_track.fetch_slots = fetch_mask;
   plume::RenderCommandList *cmd = s.command_list;
-  const bool keep_fetch = f.fetch_kept && fetch_mask && fetch_mask == f.fetch_kept_mask && !entries_changed &&
+  const u32 vs_mem_mask = vs->entry ? vs->entry->vertexFetchMemoryMask : 0;
+  const bool fetch_none = FetchNoneKeptOn() && vs_mem_mask == 0 && !DrawSummaryOf(*vs).bound_fetches &&
+                          g_draw_sc_track.bound_entries == 0 && g_draw_sc_track.fetch_slots == 0 &&
+                          sc.vertex_fetch_data == 0 && sc.vertex_fetch_bytes == 0;
+  const bool fetch_same = !fetch_none && FetchSameKeptOn() && f.fetch_kept && f.fetch_kept_mask && !entries_changed &&
+                          declaration == f.declaration && shader_strides == f.shader_strides &&
                           !(fields & (kFieldFetch | kFieldVertexFetch | kFieldStreams | kFieldDecl)) &&
-                          !call.up_vertices &&
+                          !call.up_vertices && !call.tessellation &&
                           (f.fetch_kept_pool || f.fetch_kept_chunk == Video::UploadsLocked().CurrentBuffer()) &&
                           f.fetch_kept_flush == g_flush_serial && f.fetch_kept_resets == UploadRing::Resets() &&
                           f.fetch_kept_list == s.list_generation && f.fetch_kept_export == g_export_generation &&
                           ab != 36;
-  if (keep_fetch) {
-    ++g_fetch_kept_draws;  // banjo-nx (2026-10-27): the words and the binding the draw before left
-  } else if (fetch_mask == 0) {
+  u32 bound_entries = g_draw_sc_track.bound_entries;
+  u32 fetch_mask = 0;
+  bool keep_fetch = false;
+  if (fetch_none) {
     f.fetch_kept = false;
     g_fetch_record.count = 0;
     g_fetch_record.unusable = call.up_vertices != nullptr;
-    SetShared(sc, sc.vertex_fetch_data, uint64_t(0));
-    SetShared(sc, sc.vertex_fetch_bytes, 0u);
+  } else if (fetch_same && !verify) {
+    keep_fetch = true;
+    fetch_mask = f.fetch_kept_mask;
+    ++g_fetch_kept_draws;
   } else {
-    // Round 4: the words UploadVertexFetchData writes, kept to mark only those it changed.
-    u32 old_slots[32];
-    for (u32 bits = fetch_mask; bits; bits &= bits - 1) {
+    constexpr u32 kBoundEntries = sizeof(SharedConstants::bound_fetch) / sizeof(SharedConstants::bound_fetch[0]);
+    static_assert(kBoundEntries <= 32);
+    const u32 old_entries = g_draw_sc_track.bound_entries;
+    u32 old_bound[kBoundEntries][sizeof(sc.bound_fetch[0]) / 4];
+    for (u32 bits = old_entries; bits; bits &= bits - 1) {
       const u32 i = u32(std::countr_zero(bits));
-      old_slots[i] = sc.vertex_fetch_slots[64 + i];
+      std::memcpy(old_bound[i], sc.bound_fetch[i], sizeof(old_bound[i]));
+      std::memset(sc.bound_fetch[i], 0, sizeof(sc.bound_fetch[0]));
     }
-    const uint64_t old_data = sc.vertex_fetch_data;
-    const u32 old_bytes = sc.vertex_fetch_bytes;
-    const UploadAllocation fetch_alloc = UploadVertexFetchData(device, call, fetch_mask, sc);
-    if (!fetch_alloc)
-      return -1;
-    f.fetch_kept = !g_fetch_record.unusable;  // not through an export window or with Draw*UP data
-    f.fetch_kept_mask = fetch_mask;
-    f.fetch_kept_chunk = fetch_alloc.ref.ref;
-    f.fetch_kept_pool = g_fetch_from_pool;
-    f.fetch_kept_flush = g_flush_serial;
-    f.fetch_kept_resets = UploadRing::Resets();
-    f.fetch_kept_list = s.list_generation;
-    f.fetch_kept_export = g_export_generation;
-    for (u32 bits = fetch_mask; bits; bits &= bits - 1) {
+    bound_entries = 0;
+    fetch_mask = vs_mem_mask | DescribeBoundFetches(device, call, *vs, *declaration, shader_strides, sc, &bound_entries);
+    g_draw_sc_track.bound_entries = bound_entries;
+    for (u32 bits = old_entries | bound_entries; bits; bits &= bits - 1) {
       const u32 i = u32(std::countr_zero(bits));
-      if (sc.vertex_fetch_slots[64 + i] != old_slots[i])
-        MarkShared(sc, &sc.vertex_fetch_slots[64 + i], 4);
+      static constexpr u32 kZeroEntry[sizeof(sc.bound_fetch[0]) / 4] = {};
+      const void *was = ((old_entries >> i) & 1) ? static_cast<const void *>(old_bound[i]) : kZeroEntry;
+      if (!SameBytes<sizeof(sc.bound_fetch[0])>(was, sc.bound_fetch[i]))
+        MarkShared(sc, sc.bound_fetch[i], sizeof(sc.bound_fetch[0]));
     }
-    if (sc.vertex_fetch_bytes != old_bytes)
-      MarkShared(sc, &sc.vertex_fetch_bytes, sizeof(sc.vertex_fetch_bytes));
+    for (u32 bits = g_draw_sc_track.fetch_slots & ~fetch_mask; bits; bits &= bits - 1)
+      SetShared(sc, sc.vertex_fetch_slots[64 + std::countr_zero(bits)], 0u);
+    g_draw_sc_track.fetch_slots = fetch_mask;
+    keep_fetch = f.fetch_kept && fetch_mask && fetch_mask == f.fetch_kept_mask && !entries_changed &&
+                 !(fields & (kFieldFetch | kFieldVertexFetch | kFieldStreams | kFieldDecl)) &&
+                 !call.up_vertices &&
+                 (f.fetch_kept_pool || f.fetch_kept_chunk == Video::UploadsLocked().CurrentBuffer()) &&
+                 f.fetch_kept_flush == g_flush_serial && f.fetch_kept_resets == UploadRing::Resets() &&
+                 f.fetch_kept_list == s.list_generation && f.fetch_kept_export == g_export_generation &&
+                 ab != 36;
+    if (keep_fetch) {
+      ++g_fetch_kept_draws;
+    } else if (fetch_mask == 0) {
+      f.fetch_kept = false;
+      g_fetch_record.count = 0;
+      g_fetch_record.unusable = call.up_vertices != nullptr;
+      SetShared(sc, sc.vertex_fetch_data, uint64_t(0));
+      SetShared(sc, sc.vertex_fetch_bytes, 0u);
+    } else {
+      u32 old_slots[32];
+      for (u32 bits = fetch_mask; bits; bits &= bits - 1) {
+        const u32 i = u32(std::countr_zero(bits));
+        old_slots[i] = sc.vertex_fetch_slots[64 + i];
+      }
+      const uint64_t old_data = sc.vertex_fetch_data;
+      const u32 old_bytes = sc.vertex_fetch_bytes;
+      const UploadAllocation fetch_alloc =
+          FetchUploadMemoOn()
+              ? UploadVertexFetchDataMemo(device, call, fetch_mask, sc, s.list_generation, g_export_generation)
+              : UploadVertexFetchData(device, call, fetch_mask, sc);
+      if (!fetch_alloc)
+        return -1;
+      f.fetch_kept = !g_fetch_record.unusable;
+      f.fetch_kept_mask = fetch_mask;
+      f.fetch_kept_chunk = fetch_alloc.ref.ref;
+      f.fetch_kept_pool = g_fetch_from_pool;
+      f.fetch_kept_flush = g_flush_serial;
+      f.fetch_kept_resets = UploadRing::Resets();
+      f.fetch_kept_list = s.list_generation;
+      f.fetch_kept_export = g_export_generation;
+      for (u32 bits = fetch_mask; bits; bits &= bits - 1) {
+        const u32 i = u32(std::countr_zero(bits));
+        if (sc.vertex_fetch_slots[64 + i] != old_slots[i])
+          MarkShared(sc, &sc.vertex_fetch_slots[64 + i], 4);
+      }
+      if (sc.vertex_fetch_bytes != old_bytes)
+        MarkShared(sc, &sc.vertex_fetch_bytes, sizeof(sc.vertex_fetch_bytes));
 #if defined(PLUME_DEKO3D)
-    if (sc.vertex_fetch_data) {
-      const uint64_t address = sc.vertex_fetch_data;
-      const uint64_t base = address & ~uint64_t(0xFF);
-      banjo::renut_gpu::record::BindFetchData(cmd, base, u32(address - base) + sc.vertex_fetch_bytes);
-      sc.vertex_fetch_data = old_data;  // the word as it was, so that SetShared marks its line only if it changes
-      SetShared(sc, sc.vertex_fetch_data, address - base);
-    } else if (old_data != 0) {
-      MarkShared(sc, &sc.vertex_fetch_data, sizeof(sc.vertex_fetch_data));
-    }
+      if (sc.vertex_fetch_data) {
+        const uint64_t address = sc.vertex_fetch_data;
+        const uint64_t base = address & ~uint64_t(0xFF);
+        banjo::renut_gpu::record::BindFetchData(cmd, base, u32(address - base) + sc.vertex_fetch_bytes);
+        sc.vertex_fetch_data = old_data;
+        SetShared(sc, sc.vertex_fetch_data, address - base);
+      } else if (old_data != 0) {
+        MarkShared(sc, &sc.vertex_fetch_data, sizeof(sc.vertex_fetch_data));
+      }
 #else
-    if (sc.vertex_fetch_data != old_data)
-      MarkShared(sc, &sc.vertex_fetch_data, sizeof(sc.vertex_fetch_data));
+      if (sc.vertex_fetch_data != old_data)
+        MarkShared(sc, &sc.vertex_fetch_data, sizeof(sc.vertex_fetch_data));
 #endif
+    }
+    CheckBoundFetchEndians(sc, bound_entries);  // pgr3-nx (2026-12-02)
   }
-  CheckBoundFetchEndians(sc, bound_entries);  // pgr3-nx (2026-12-02)
 
   // The float constants (the groups the recording says changed), then the shared constants' marked lines.
   static constexpr u32 kNoRegisters[8] = {};
@@ -16046,8 +16874,11 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     PushFloatConstants(cmd, ps_constants, ps_used, g_bound.pushed_ps, ps ? ps->entry : nullptr,
                        g_pushed_buffers.address + kPushedFloatStride, ps ? DrawSummaryOf(*ps) : SummaryOf(kNoRegisters));
   }
-  g_bound.vs_constants.replay = 0;
-  g_bound.ps_constants.replay = 0;
+  if (g_bound.upload_replay_set) {
+    g_bound.vs_constants.replay = 0;
+    g_bound.ps_constants.replay = 0;
+    g_bound.upload_replay_set = false;
+  }
   banjo::renut_gpu::CountPushedConstants(1, 2);
   plume::RenderBuffer *memexport = MemExportBufferLocked(s);
   if (!memexport)
@@ -16060,7 +16891,11 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     memexport_address = memexport->getDeviceAddress();
   }
   SetShared(sc, sc.memexport_address, memexport_address);
-  banjo::renut_gpu::record::BindMemExport(cmd, memexport);
+  if (memexport != g_bound.memexport || memexport_address != g_bound.memexport_address || !DrawSmallKeepsOn()) {
+    banjo::renut_gpu::record::BindMemExport(cmd, memexport);
+    g_bound.memexport = memexport;
+    g_bound.memexport_address = memexport_address;
+  }
   PushSharedConstants(cmd, sc);
   // Port 458 (the cache-key audit, gap 2): the buffer's fetch slot lines are this draw's now, not the zeros
   // DrawStateLocked's fetch_slots_skip takes them for (it would leave them unpushed and drop their dirty marks).
@@ -16297,8 +17132,12 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
              !FetchSpecDiffers(e.key, fetch_spec);  // banjo_gpu_fetch_spec; vivapinata-nx (2026-11-12): every draw
     };
     // banjo-nx (2026-10-28, per-draw night, A/B 63): the prebuild epoch only for a provisional answer.
-    const auto answers = [&](const FastPipeline &e) {
-      return same_inputs(e) && (e.prebuild_epoch == prebuild_epoch || (!e.provisional && ab_off != 63)) &&
+    const auto answers = [&](const FastPipeline &e) __attribute__((always_inline)) {
+      // Port 743: a provisional one also while it is younger than renut_provisional_keep_ms (not in the verify mode,
+      // which makes each pipeline again and compares).
+      return same_inputs(e) &&
+             (e.prebuild_epoch == prebuild_epoch || (!e.provisional && ab_off != 63) ||
+              (e.provisional && ab_off != 63 && !verify && ProvisionalTicks() - e.made_ticks < ProvisionalKeepTicks())) &&
              e.generation == g_fast_pipeline_generation;
     };
     FastPipeline *cp = &g_fast_pipelines[fp_index];
@@ -16364,6 +17203,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       f.blend_used = c.blend_used;
       f.pipeline = GetPipelineLocked(c.key, {host_vs, draw_host_ps, &declaration->layout});
       c.provisional = LastPipelineProvisionalLocked();  // banjo-nx (2026-10-28)
+      if (c.provisional)
+        c.made_ticks = ProvisionalTicks();  // port 743
       c.rs_epoch = f.rs_epoch;
       c.vs = vs->entry;
       c.ps = ps_entry;
@@ -16471,7 +17312,12 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       g_bound.depth_bias_set = false;  // rr6-nx: after an internal pass, whose pipeline set its own bias
     {
       ::renut::gpu::census::Scope pipeline_scope(::renut::gpu::census::kSetPipeline);  // blur-nx (2026-11-17)
-      cmd->setPipeline(pipeline);
+#if defined(PLUME_DEKO3D)
+      if (OpsInline(cmd))
+        banjo::renut_gpu::record::detail::SetPipeline(pipeline);
+      else
+#endif
+        cmd->setPipeline(pipeline);
     }
     g_bound.pipeline = pipeline;
   }
@@ -16522,7 +17368,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // constant empty streams (one call with the runtime value left LTO no specialised copy of BindStreams for the fast
   // path: one 14 KB copy at every draw).
   if (whole ? !BindWholeStreams(declaration->layout, whole_copies, base_draw ? 0u : geometry.whole_base,
-                                geometry.zero_stride_mask, geometry.whole_stream_offset)
+                                geometry.zero_stride_mask, geometry.whole_stream_offset,
+                                mesh_binds ? g_mesh_binds : nullptr)
             : export_streams ? !BindStreams(device, call, *vs, shader_strides, declaration->layout,
                                             declaration->layout_hash, geometry, export_gpu_streams, whole_sources,
                                             whole_copies, whole_dirty_mask, whole_sources_mask,
@@ -16548,9 +17395,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       if (!fast_color_seq)
         fast_color_seq = ++g_surface_write_seq;
       ++targets.colors[i]->writes;  // (a fast draw is never a ping-pong cover: its write ends the target's strip token)
-      if (targets.colors[i]->rr[0].dest_va | targets.colors[i]->rr[1].dest_va | targets.colors[i]->rr[2].dest_va |
-          targets.colors[i]->rr[3].dest_va)
-        RrNoteDrawWrite(targets.colors[i]);  // ssasr-nx (2026-12-01, ssasr_resolve_dirty_rect)
+      RrNoteDraw(targets.colors[i]);  // ssasr-nx / pgr4-nx (A/B 509)
       targets.colors[i]->write_seq = fast_color_seq;  // sasrt-nx: the EDRAM depth restore
       targets.colors[i]->blur_draw_seq = fast_color_seq;  // blur-nx (2026-11-10, port 76; its key 216)
       g_blur_color_write_last = fast_color_seq;  // blur-nx (2026-11-11, port 76; its key 220)
@@ -16623,17 +17468,34 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
     SetIndexBuffer(cmd, index_view);
     ::renut::gpu::census::Scope draw_scope(::renut::gpu::census::kHostDraw);  // blur-nx (2026-11-17)
-    cmd->drawIndexedInstanced(geometry.index_count, geometry.instance_count, first_index,
-                              whole ? (base_draw ? int32_t(geometry.whole_base) : 0) : geometry.base_vertex, 0);
+#if defined(PLUME_DEKO3D)
+    if (OpsInline(cmd))
+      banjo::renut_gpu::record::detail::DrawIndexed(geometry.index_count, geometry.instance_count, first_index,
+                                                    whole ? (base_draw ? int32_t(geometry.whole_base) : 0)
+                                                          : geometry.base_vertex,
+                                                    0);
+    else
+#endif
+      cmd->drawIndexedInstanced(geometry.index_count, geometry.instance_count, first_index,
+                                whole ? (base_draw ? int32_t(geometry.whole_base) : 0) : geometry.base_vertex, 0);
   } else {
     ::renut::gpu::census::Scope draw_scope(::renut::gpu::census::kHostDraw);  // blur-nx (2026-11-17)
-    cmd->drawInstanced(geometry.vertex_count, geometry.instance_count, base_draw ? geometry.whole_base : 0u, 0);
+#if defined(PLUME_DEKO3D)
+    if (OpsInline(cmd))
+      banjo::renut_gpu::record::detail::Draw(geometry.vertex_count, geometry.instance_count,
+                                             base_draw ? geometry.whole_base : 0u, 0);
+    else
+#endif
+      cmd->drawInstanced(geometry.vertex_count, geometry.instance_count, base_draw ? geometry.whole_base : 0u, 0);
   }
   f.seq = chain.seq;
   if (targets_changed) {
     f.targets = targets;
     f.surface_epoch = SurfaceColorEpochLocked();
+    std::memcpy(f.target_words, device_state + d3d::kDeviceOffsetRenderTargets, sizeof(f.target_words));
+    f.target_words_valid = true;
   }
+  f.handed_none_gen = handed_none_gen;
   f.vs = vs;
   f.ps = device_ps;
   f.host_vs = host_vs;
@@ -16742,6 +17604,10 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
   }
   f.targets = targets;
   f.surface_epoch = SurfaceColorEpochLocked();
+  f.target_words_valid = false;
+  f.tex_bytes_valid = false;
+  f.texture_bind_gen = 0;
+  f.handed_none_gen = 0;
   f.sasrt_write_seq = g_surface_write_seq;  // sasrt-nx (2026-10-29): the EDRAM depth restore (FastDrawLocked)
   f.viewport = viewport;
   f.viewport_tiles = g_tiles.size();
@@ -16772,9 +17638,9 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
 }  // namespace
 
 // banjo-nx (2026-10-27, banjo_renut_diag_draw_kinds).
-bool DrawKindsCensusOn() {
+bool DrawKindsCensusOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_diag_draw_kinds);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsDrawKindsCensusOn, on);
 }
 void NoteDrawKind(uint64_t ticks) {
   DrawKindStats &k = g_kind_stats[g_last_draw_kind];
@@ -19049,7 +19915,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
 // Port 394 (renut-ultimate, hardened on the way in): cut only when every triangle after that one reads past the range
 // too (the batch's dead quads, a suffix of the list). A list with a triangle wholly in range after one that is not (no
 // such list in ssasr-nx) is drawn whole, as before, and counted ("kept whole"): the 360 would draw that triangle.
-REXCVAR_DEFINE_BOOL(ssasr_oob_triangles, true, "SSASR/GPU",
+REXCVAR_DEFINE_BOOL(ssasr_oob_triangles, false, "SSASR/GPU",
                     "An indexed triangle list whose indices run past its vertex buffer's fetch range (the particle "
                     "batch: 41040 indices over the live particles' vertices) drawn up to its first triangle that does, "
                     "as the 360's zero fetches leave it; false: drawn whole, the GPU reading past the converted "
@@ -19937,6 +20803,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
   if (persistent_sc)
     g_draw_sc_track.point = call.primitive == kPointList;
   SetUserClipPlane(sc, dev, vs ? vs->hash : 0);  // rr6-nx / vivapinata-nx: plane 0 or zeros, every draw
+  g_clip_kept_seq = 0;
 
   Geometry geometry;
   // banjo-nx (2026-10-26): as a new block's, then the tessellated draw's words (into a copy, set below).
@@ -20168,8 +21035,10 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
                      call.tessellation, false);
 #if defined(PLUME_DEKO3D)
   // banjo-nx (deko3d renderer): the deko3d shaders write memexport through a binding of the buffer itself.
-  if (memexport && IsDeko3D())
+  if (memexport && IsDeko3D()) {
     banjo::renut_gpu::record::BindMemExport(s.command_list, memexport);
+    g_bound.memexport = nullptr;  // pgr4-nx (A/B 504): the fast path binds again at its next draw
+  }
 #endif
   UploadAllocation sc_alloc;
   if (pushed) {
@@ -20657,9 +21526,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
     if ((key.color_mask >> (4 * i)) & 0xF) {
       ++targets.colors[i]->writes;
       PingPongNoteDrawWrite(targets.colors[i]);  // ssasr-nx (2026-11-28, ssasr_handover_pingpong)
-      if (targets.colors[i]->rr[0].dest_va | targets.colors[i]->rr[1].dest_va | targets.colors[i]->rr[2].dest_va |
-          targets.colors[i]->rr[3].dest_va)
-        RrNoteDrawWrite(targets.colors[i]);  // ssasr-nx (2026-12-01, ssasr_resolve_dirty_rect)
+      RrNoteDraw(targets.colors[i]);  // ssasr-nx / pgr4-nx (A/B 509)
       targets.colors[i]->write_seq = ++g_surface_write_seq;  // sasrt-nx: the EDRAM depth restore
       targets.colors[i]->blur_draw_seq = g_surface_write_seq;  // blur-nx (2026-11-10, port 76; its key 216)
       g_blur_color_write_last = g_surface_write_seq;  // blur-nx (2026-11-11, port 76; its key 220)
@@ -21251,9 +22118,9 @@ void CompleteMemExportsLocked(uint32_t slot) {
 } // namespace detail
 
 // banjo-nx (2026-10-26, banjo_renut_diag_unleashed_census): see draw.h.
-bool UnleashedCensusOn() {
+bool UnleashedCensusOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_diag_unleashed_census);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsUnleashedCensusOn, on);
 }
 namespace {
 struct HookResourceShard {
@@ -23183,8 +24050,10 @@ void UnhandLocked(HostTexture &d) {
   if (!d.handed_from)
     return;
   BumpTextureBindings(d);  // banjo-nx (2026-10-27): its bindings' answer changes
-  if (d.handed_from->handed)
+  if (d.handed_from->handed) {
     --d.handed_from->handed;
+    ++g_handed_gen;
+  }
   d.handed_from = nullptr;
   std::erase(g_handed, &d);
 }
@@ -23488,6 +24357,7 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
   d->handed_writes = s->writes;
   d->handed_color = !s->depth;
   ++s->handed;
+  ++g_handed_gen;
   g_handed.push_back(d);
   ++g_texture_epoch;
   BumpTextureBindings(*d);  // banjo-nx (2026-10-27)
@@ -23835,6 +24705,13 @@ REXCVAR_DEFINE_BOOL(renut_restore_zcull_drop, true, "Renut",
                     "could cull the draws that test the restored depth (Theft4-NX: GTA IV's light volumes). false: kept, "
                     "as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 595 (2026-12-08; renut_restore_clear_skip): see ClearTargetsLocked.
+REXCVAR_DEFINE_BOOL(renut_restore_clear_skip, true, "Renut",
+                    "The EDRAM depth restore (sasrt_renut_depth_restore) is left out before a clear of the depth target's "
+                    "depth and stencil with no colour target that covers the whole target (every pixel it would write "
+                    "is overwritten; the colour counts as restored from). false: drawn first, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+uint64_t g_restore_clear_skips = 0;  // port 595
 // Port 428 (2026-11-30; Theft4-NX's 00683a5 / U5b): the half-tile swap in guest pixels.
 REXCVAR_DEFINE_BOOL(renut_restore_guest_tiles, true, "Renut",
                     "The EDRAM depth restore swaps the two halves of each 80-pixel tile column in guest pixels, at any "
@@ -25036,8 +25913,29 @@ void ClearTargetsLocked(const u32 *target_words, const float *viewport, u32 flag
   SyncBound(s);
   if (!target_words)  // blur-nx (2026-11-13, #55): was a null device state
     return;
+  // Port 595 (renut_restore_clear_skip): a clear of depth and stencil with no colour target gathers its depth target
+  // without the EDRAM depth restore (restored_from_seq held at its top meanwhile, so DepthRestoreSourceLocked finds no
+  // source), then draws the restore below unless the clear covers the whole target.
+  static const bool restore_clear_skip = REXCVAR_GET(renut_restore_clear_skip);
+  HostSurface *held_depth = nullptr;
+  uint64_t held_restored = 0;
+  if ((flags & 0x3Fu) == 0x30u && !target_words[0] && restore_clear_skip && banjo::renut_gpu::DepthRestoreOn()) {
+    held_depth = GetHostSurfaceLocked(target_words[4]);  // GatherTargetsWords' depth (kDeviceOffsetDepthStencil)
+    if (held_depth && held_depth->depth) {
+      held_restored = held_depth->restored_from_seq;
+      held_depth->restored_from_seq = ~uint64_t(0);
+    } else {
+      held_depth = nullptr;
+    }
+  }
   Targets targets;
-  if (!GatherTargetsWords(target_words, targets))
+  const bool gathered = GatherTargetsWords(target_words, targets);
+  HostSurface *restore_from = nullptr;
+  if (held_depth) {
+    held_depth->restored_from_seq = held_restored;
+    restore_from = targets.depth == held_depth ? DepthRestoreSourceLocked(held_depth) : nullptr;
+  }
+  if (!gathered)
     return;
   if (DrawLogFrameLocked(TextureFrameLocked())) {  // culdcept-nx (2026-11-19): the draw log's window takes clears too
     const HostSurface *c0 = targets.color_count ? targets.colors[0] : nullptr;
@@ -25068,6 +25966,17 @@ void ClearTargetsLocked(const u32 *target_words, const float *viewport, u32 flag
     r.y2 = std::min(r.y2, vy2);
   }
   const plume::RenderRect clear_rect = ClampRect(&r, targets.width, targets.height);
+  if (restore_from) {  // port 595: what GatherTargetsWords would have drawn, unless the clear overwrites all of it
+    if (clear_rect.left <= 0 && clear_rect.top <= 0 && clear_rect.right >= int32_t(held_depth->width) &&
+        clear_rect.bottom >= int32_t(held_depth->height)) {
+      held_depth->restored_from_seq = restore_from->write_seq;  // as RestoreDepthFromColorLocked notes it
+      if (++g_restore_clear_skips % 1000 == 1)
+        RGPU_INFO("[renut] renut_restore_clear_skip: {} EDRAM depth restores left out before a whole depth and "
+                  "stencil clear", g_restore_clear_skips);
+    } else {
+      RestoreDepthFromColorLocked(held_depth, restore_from);
+    }
+  }
   if (clear_rect.right <= clear_rect.left || clear_rect.bottom <= clear_rect.top)
     return;
   static const bool uid_diag = REXCVAR_GET(ssasr_diag_ui_depth_rect);
@@ -26245,7 +27154,7 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
           HostSurface::RrEntry *e = rr_entry;
           if (e && prev_sig != 0 && e->sig == prev_sig && e->x1 == src.x1 && e->y1 == src.y1 && e->x2 == src.x2 &&
               e->y2 == src.y2 && e->dest_x == dest_x && e->dest_y == dest_y && e->generation == surface->generation &&
-              surface->writes - e->writes == e->tracked) {
+              surface->writes - e->writes == surface->rr_notes - e->notes_base) {
             const int32_t l = std::max(rect.left, e->left), tp = std::max(rect.top, e->top);
             const int32_t r = std::min(rect.right, e->right), b = std::min(rect.bottom, e->bottom);
             if (e->right <= e->left || r <= l || b <= tp) {
@@ -26506,7 +27415,10 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
             surface->rr_next = (surface->rr_next + 1) & 3;
           }
           *rr_entry = HostSurface::RrEntry{dest_texture_va, sig, src.x1, src.y1, src.x2, src.y2, dest_x, dest_y,
-                                           surface->generation, surface->writes, 0, 0, 0, 0, 0};
+                                           surface->generation, surface->writes, surface->rr_notes, 0, 0, 0, 0};
+          const uint8_t bit = uint8_t(1u << u32(rr_entry - surface->rr));
+          surface->rr_live = dest_texture_va ? uint8_t(surface->rr_live | bit) : uint8_t(surface->rr_live & ~bit);
+          surface->rr_open = dest_texture_va ? uint8_t(surface->rr_open | bit) : uint8_t(surface->rr_open & ~bit);
           static auto rr_next_log = std::chrono::steady_clock::now() + std::chrono::seconds(10);
           if (const auto now = std::chrono::steady_clock::now(); now >= rr_next_log) {
             rr_next_log = now + std::chrono::seconds(10);

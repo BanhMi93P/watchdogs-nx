@@ -670,7 +670,7 @@ bool BindingsLockFree() {
 // Under g_bindings_mutex.
 void NoteLastBindingFast(u32 shader_va, u32 id) {
   if (g_last_binding_fast_full.load(std::memory_order_relaxed)) {
-    g_last_binding_gen.fetch_add(1, std::memory_order_release);  // ssasr-nx (batch 5 H9): the map changed
+    g_last_binding_gen.fetch_add(1, std::memory_order_release), NoteDrawBindingsChanged();
     return;
   }
   const uint64_t entry = (uint64_t(shader_va) << 32) | id;
@@ -679,13 +679,13 @@ void NoteLastBindingFast(u32 shader_va, u32 id) {
     if (e == 0 || u32(e >> 32) == shader_va) {
       if (e != entry) {
         g_last_binding_fast[slot].store(entry, std::memory_order_release);
-        g_last_binding_gen.fetch_add(1, std::memory_order_release);  // ssasr-nx (batch 5 H9)
+        g_last_binding_gen.fetch_add(1, std::memory_order_release), NoteDrawBindingsChanged();
       }
       return;
     }
   }
   g_last_binding_fast_full.store(true, std::memory_order_release);
-  g_last_binding_gen.fetch_add(1, std::memory_order_release);  // ssasr-nx (batch 5 H9)
+  g_last_binding_gen.fetch_add(1, std::memory_order_release), NoteDrawBindingsChanged();
 }
 
 u32 InternBinding(u32 shader_va, const VertexDeclarationRecord &declaration, const u32 (&strides)[d3d::kMaxStreams]) {

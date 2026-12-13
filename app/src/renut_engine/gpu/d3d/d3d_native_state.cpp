@@ -9,6 +9,7 @@
  * packets, which N&B's D3D writes into the ring, are left out.
  */
 #include "renut_engine/gpu/d3d/d3d_native.h"
+#include "renut_engine/gpu/banjo_renut_tuning.h"  // SSASR_NO_AB-safe tuning header
 #include <rex/latched_switch.h>  // port 459
 #include "renut_engine/gpu/ssasr_host50.h"  // ssasr-nx (2026-11-26, batch 4)
 #include "renut_engine/gpu/host_batch.h"  // blur-nx (2026-11-18, the Renut host batch: the census's #35)
@@ -1148,6 +1149,93 @@ void TagResourceFence(Device device, u32 resource, bool read_fence) {
   // buffers run on the host (command_buffers.h), so the list is left out.
 }
 
+}  // namespace renut::gpu::native
+REXCVAR_DECLARE(bool, renut_header_prefetch_ahead);
+REXCVAR_DECLARE(bool, renut_stream_prev_prefetch);
+REXCVAR_DECLARE(bool, renut_set_texture_batch);
+REXCVAR_DECLARE(bool, renut_setter_hot_line);
+namespace renut::gpu::native {
+struct alignas(64) HeaderSeq {
+  static constexpr u32 kMax = 16384;
+  u32 *cur = a, *prev = b;
+  u32 n = 0, prev_n = 0, at = 0;
+  int8_t prefetch = -1;
+  int8_t stream_prev = -1;
+  int8_t texture_batch = -1;
+  int8_t h72 = -1;
+  alignas(64) u32 a[kMax] = {};
+  u32 b[kMax] = {};
+};
+HeaderSeq g_header_seq;
+
+void RefreshSetterHot() {
+  SetterHot &h = g_setter_hot;
+  SyncSetterHot();
+  h.fixed_states = ::ssasr::host50::On(11);
+  h.fixed_samplers = ::ssasr::host50::On(10);
+  h.on = REXCVAR_GET(renut_setter_hot_line);
+}
+[[gnu::cold, gnu::noinline]] void RefreshSetterLatches() {
+  HeaderSeq &s = g_header_seq;
+  s.prefetch = REXCVAR_GET(renut_header_prefetch_ahead) ? 1 : 0;
+  s.stream_prev = REXCVAR_GET(renut_stream_prev_prefetch) ? 1 : 0;
+  s.texture_batch = REXCVAR_GET(renut_set_texture_batch) ? 1 : 0;
+  s.h72 = ::ssasr::host50::On(::ssasr::host50::H(72)) ? 1 : 0;
+  RefreshSetterHot();
+}
+[[gnu::always_inline]] inline const HeaderSeq &SetterLatches() {
+  if (g_header_seq.prefetch < 0) [[unlikely]]
+    RefreshSetterLatches();
+  return g_header_seq;
+}
+[[gnu::always_inline]] inline void HeaderSeqNote(const Device &d, u32 va) {
+  if (d.slot < kTouchSlots)
+    return;
+  HeaderSeq &s = g_header_seq;
+  if (s.n < HeaderSeq::kMax) {
+    __builtin_prefetch(s.cur + s.n + 16, 1);
+    __builtin_prefetch(s.prev + s.at + 16);
+    s.cur[s.n++] = va;
+  }
+  if (s.prefetch <= 0) {
+    if (s.prefetch == 0)
+      return;
+    RefreshSetterLatches();
+    if (!s.prefetch)
+      return;
+  }
+  u32 i = s.at;
+  if (i >= s.prev_n || s.prev[i] != va) {
+    const u32 lo = i > 4 ? i - 4 : 0;
+    const u32 hi = i + 12 < s.prev_n ? i + 12 : s.prev_n;
+    u32 j = lo;
+    while (j < hi && s.prev[j] != va)
+      ++j;
+    if (j >= hi) {
+      s.at = i + 1;
+      return;
+    }
+    i = j;
+  }
+  s.at = i + 1;
+  if (i + 1 < s.prev_n) {
+    if (const auto *next = GuestPtr<const u8>(s.prev[i + 1])) {
+      __builtin_prefetch(next);
+      __builtin_prefetch(next + 48);
+    }
+  }
+}
+void HeaderSeqFrame() {
+  HeaderSeq &s = g_header_seq;
+  u32 *const t = s.prev;
+  s.prev = s.cur;
+  s.cur = t;
+  s.prev_n = s.n;
+  s.n = 0;
+  s.at = 0;
+  RefreshSetterLatches();
+}
+
 // void D3DDevice_SetTexture(D3DDevice*, DWORD Sampler, D3DBaseTexture*,
 //     UINT64 PendingMask3) [0x821FE558]. The fetch constant takes the texture's
 // header, keeping the sampler state bits; its mip range is narrowed by the
@@ -1155,10 +1243,10 @@ void TagResourceFence(Device device, u32 resource, bool read_fence) {
 [[gnu::hot]] void SetTexture(Device device, u32 sampler, u32 texture) {
   if (!device || sampler >= kTextureSamplers)
     return;
+  HeaderSeqNote(device, texture);
+  const HeaderSeq &latch = SetterLatches();
   const u32 previous = device.W(off::Textures + sampler * 4);
-  // ssasr-nx (2026-11-27, batch 5 H72): the previous texture's header line asked for now (TagResourceFence reads and
-  // may write its fence words at the end: a miss on a random header line, behind this one's own work).
-  if (previous && previous != texture && ::ssasr::host50::On(::ssasr::host50::H(72)))
+  if (previous && previous != texture && latch.h72 > 0)
     __builtin_prefetch(GuestPtr<const u8>(previous) + 8);
   if (const auto *header = GuestPtr<const be_u32>(texture)) {
     const u32 t0 = header[7];   // +0x1C, the header's fetch constant
@@ -1173,6 +1261,27 @@ void TagResourceFence(Device device, u32 resource, bool read_fence) {
     const u32 f4 = device.W(Fetch(sampler, 4));
     const u32 f5 = device.W(Fetch(sampler, 5));
     const u32 mip_base = (t5 & 0x1FFFFE00u) + (((t5 >> 20) + 0x200u) & 0x1000u);
+    if (latch.texture_batch > 0 && SetterField(g_setter_hot.touch_compare, g_touch_compare) &&
+        device.slot != SetterField(g_setter_hot.log_slot, g_log_slot)) {
+      u32 dword4 = (t4 & 0x3FC) | (f4 & 0xFFFFFC03u);
+      u32 max_level = device.B(kMaxMipLevel + sampler);
+      if (Extract(t4, 2, 4) > max_level)
+        max_level = Extract(t4, 2, 4);
+      dword4 = Insert(dword4, max_level, 2, 4);
+      u32 min_level = device.B(kMinMipLevel + sampler);
+      const u32 texture_min = Extract(t4, 6, 4);
+      if (texture_min < min_level)
+        min_level = texture_min;
+      dword4 = Insert(dword4, min_level, 6, 4);
+      const u32 words[6] = {(t0 & ~0x3FFC00u) | (f0 & 0x3FFC00u), (GpuAddress(t1) & ~0x800u) | (f1 & 0x800u), t2,
+                            (t3 & ~0x7FF80000u) | (f3 & 0x7FF80000u), dword4, (mip_base & ~0x1FFu) | (f5 & 0x1FFu)};
+      device.SetWordsCompared(Fetch(sampler, 0), words);
+      device.Dirty(kPendingFetch, FetchBit(sampler));
+      device.SetW(off::Textures + sampler * 4, texture);
+      if (previous)
+        TagResourceFence(device, previous, false);
+      return;
+    }
     device.SetW(Fetch(sampler, 2), t2);
     u32 dword4 = (t4 & 0x3FC) | (f4 & 0xFFFFFC03u);
     device.SetW(Fetch(sampler, 4), dword4);
@@ -1206,11 +1315,37 @@ void TagResourceFence(Device device, u32 resource, bool read_fence) {
     TagResourceFence(device, previous, false);
 }
 
+}  // namespace renut::gpu::native
+REXCVAR_DEFINE_BOOL(renut_stream_prev_prefetch, true, "Renut",
+                    "Renut's renderer: SetStreamSource asks for the previous vertex buffer's header line before it "
+                    "reads the new one's, so the fence update's miss overlaps. A hint only.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_header_prefetch_ahead, true, "Renut",
+                    "Renut's renderer: each texture, vertex buffer and index buffer setter on the drawing device asks "
+                    "for the guest header the next such call will read, from the last frame's sequence of them. A hint only.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_setter_hot_line, true, "Renut",
+                    "Renut's renderer: the setters' switches and globals read from one cache line. Off: as before.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_set_texture_batch, true, "Renut",
+                    "Renut's renderer: SetTexture works out the sampler's six fetch words first and writes the changed "
+                    "ones as a group, marking their lines once. Off: one compared write at a time, as before.")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+namespace renut::gpu::native {
+
 // void D3DDevice_SetStreamSource(D3DDevice*, UINT StreamNumber, D3DVertexBuffer*,
 //     UINT OffsetInBytes, UINT Stride, UINT64 PendingMask3) [0x821F9438]
 [[gnu::hot]] void SetStreamSource(Device device, u32 stream, u32 vertex_buffer, u32 offset, u32 stride) {
   if (!device || stream >= 16)
     return;
+  HeaderSeqNote(device, vertex_buffer);
+  {
+    const bool v = SetterLatches().stream_prev > 0;
+    const u32 prev_va = device.W(off::StreamSources + stream * 4);
+    if (v && prev_va && prev_va != vertex_buffer)
+      if (const auto *prev = GuestPtr<const u8>(prev_va))
+        __builtin_prefetch(prev + 8);
+  }
   if (const auto *buffer = GuestPtr<const be_u32>(vertex_buffer)) {
     // Stream n is VertexFetch[17 - n], in fetch constant (95 - n) / 3.
     const u32 fetch = off::VertexFetch + (17 - stream) * 8;
@@ -1232,7 +1367,9 @@ void TagResourceFence(Device device, u32 resource, bool read_fence) {
 [[gnu::hot]] void SetIndices(Device device, u32 index_buffer) {
   if (!device)
     return;
-  if (const u32 previous = device.W(off::IndexBuffer))
+  const u32 previous = device.W(off::IndexBuffer);
+  HeaderSeqNote(device, previous);
+  if (previous)
     TagResourceFence(device, previous, false);
   device.SetW(off::IndexBuffer, index_buffer);
 }

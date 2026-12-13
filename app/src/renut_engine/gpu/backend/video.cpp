@@ -337,6 +337,9 @@ bool BuildNullTexture(VideoState &s) {
     plume::Deko3DViewQuerySize(s.null_texture.get(), s.null_texture_view.get(), null_dims.data());
 #endif
     s.texture_slot_dims.assign(kTextureDescriptorCount, null_dims);
+    s.texture_slot_dims_ok.assign(
+        kTextureDescriptorCount,
+        uint8_t(null_dims[0] && null_dims[1] && null_dims[0] <= 16384 && null_dims[1] <= 16384));
     NoteTextureSlotDims(s, kNullTexture3DSlot, s.null_texture_3d.get(), s.null_texture_3d_view.get());
     NoteTextureSlotDims(s, kNullTextureCubeSlot, s.null_texture_cube.get(), s.null_texture_cube_view.get());
   }
@@ -2005,9 +2008,7 @@ void Video::KickLocked() {
 #endif
 }
 
-plume::RenderCommandList *Video::CommandListLocked() {
-  return State().command_list;
-}
+// (Video::CommandListLocked: inline in video.h)
 
 bool Video::RingCleanerActive() {
   return detail::UseRingCleaner();
@@ -2042,10 +2043,7 @@ void Video::WaitPendingVertexFills() {
     detail::RingCleaner::Instance().Wait(UINT64_MAX);
 }
 
-UploadRing &Video::UploadsLocked() {
-  auto &s = State();
-  return s.uploads[s.frame];
-}
+// (Video::UploadsLocked: inline in video.h)
 
 // ssasr-nx (2026-12-01, the Sunshine Tour shader work): a slot's query size noted as its descriptor is written.
 namespace {
@@ -2061,7 +2059,9 @@ void NoteTextureSlotDims(VideoState &s, uint32_t slot, plume::RenderTexture *tex
 #endif
   if (s.texture_slot_dims[slot] != dims) {
     s.texture_slot_dims[slot] = dims;
-    ++s.texture_slot_dims_epoch;
+    if (slot < s.texture_slot_dims_ok.size())
+      s.texture_slot_dims_ok[slot] = uint8_t(dims[0] && dims[1] && dims[0] <= 16384 && dims[1] <= 16384);
+    ++g_texture_slot_dims_epoch;
   }
 }
 }  // namespace
@@ -2072,7 +2072,13 @@ const uint32_t *Video::TextureSlotDimsLocked(uint32_t slot) {
   return slot < s.texture_slot_dims.size() ? s.texture_slot_dims[slot].data() : kNone;
 }
 
-uint64_t Video::TextureSlotDimsEpochLocked() { return State().texture_slot_dims_epoch; }
+const uint8_t *Video::TextureSlotDimsOkLocked(uint32_t &count) {
+  auto &s = State();
+  count = uint32_t(s.texture_slot_dims_ok.size());
+  return s.texture_slot_dims_ok.data();
+}
+
+uint64_t g_texture_slot_dims_epoch = 0;
 
 uint32_t Video::AllocateTextureSlotLocked() {
   auto &s = State();
