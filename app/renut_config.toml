@@ -1,4 +1,4 @@
-# Watch Dogs (Title ID 555308B7, Title Update 1, XDK 2.0.21256.16384) - ReXGlue codegen configuration.
+# Watch Dogs (Title ID 555308B7, Title Update 4, 0.0.4.6, XDK 2.0.21256.16384) - ReXGlue codegen configuration.
 # Keeps internal target/project name "renut" so CMake, post-codegen passes and Renut glue work seamlessly.
 
 includes = [
@@ -26,7 +26,7 @@ fp_copy_forwarding = true
 div_inline = true
 fp_moves_modeless = true
 
-# Register-diet keys: kept OFF for initial Watch Dogs TU1 bring-up until audited on Watch Dogs codegen:
+# Register-diet keys: kept OFF for Watch Dogs until audited on codegen:
 # non_volatile_as_local = true
 # elide_lr_stores = true
 # non_argument_as_local = true

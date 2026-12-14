@@ -213,7 +213,7 @@ struct ControlPacket {
 };
 static_assert(sizeof(ControlPacket) == 48);
 
-// Public D3DDevice (0x2B00 bytes) followed by the CDevice-private tail of the 0x6080-byte allocation (Watch Dogs TU1 XDK 21256).
+// Public D3DDevice (0x2B00 bytes) followed by the CDevice-private tail of the 0x6080-byte allocation (Watch Dogs TU4 XDK 21256).
 constexpr u32 kDeviceAllocSize = 0x6080;
 constexpr u32 kDeviceAlignment = 0x80;
 
@@ -264,7 +264,7 @@ static_assert(offsetof(Device, m_PointPacket) == 0x2A50);
 static_assert(offsetof(Device, m_MaxAnisotropy) == 0x2A70);
 static_assert(offsetof(Device, m_ZFilter) == 0x2A8A);
 
-// CDevice-private fields Direct3D_CreateDevice initialises (Watch Dogs TU1 XDK 2.0.21256, sub_824CDC60).
+// CDevice-private fields Direct3D_CreateDevice initialises (Watch Dogs TU4 XDK 2.0.21256, sub_824CDC60).
 constexpr u32 kDeviceOffsetCreationThreadId = 11016;  // GetCurrentThreadId()
 constexpr u32 kDeviceOffsetIsTitleProcess = 11020;    // KeGetCurrentProcessType() == 2
 constexpr u32 kDeviceOffsetBehaviorFlags = 24392;     // Direct3D_CreateDevice arg 4

@@ -50,6 +50,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import codegen_stamp  # noqa: E402  (port 762)
+
 
 def gen_file(gen, suffix):
     """renut-ultimate (2026-11-19, port 186; found by sasrt-nx's sync): the generator names its files after the project
@@ -149,11 +152,22 @@ def main():
         sys.exit('post_codegen: out/renut_image.bin is older than app/assets/default.xex: run the code generator with '
                  'REXGLUE_DUMP_IMAGE set (tools\\pc_env.bat does) so it writes the dump again')
     os.environ.setdefault('REXSDK_DIR', os.path.join(ROOT, 'sdk'))
+    # Port 762: warn when post_codegen runs over code processed by other versions of its steps, and restore pch.
+    tools_now = codegen_stamp.digest(os.path.join(ROOT, 'tools'))
+    tree = codegen_stamp.state(gen, tools_now)
+    if tree == 'other':
+        print(codegen_stamp.WARNING, flush=True)
+        if os.environ.get('RENUT_POST_CODEGEN_STRICT') == '1':
+            sys.exit(1)
+    if codegen_stamp.header(gen, tree) and tree == 'other':
+        print('post_codegen: the generated header put back as it was before any step (post_codegen.pch)', flush=True)
     # cpu_aggressive (2026-10-16): the late rewrites below change statements the analyses parse (r1l for ctx.r1,
     # REX_LR_WRITE_SAME, computed gotos, hoisted checks): on a tree that was processed before they are taken back out
     # first, so every analysis sees the text it was written for. On a fresh codegen these find nothing.
     # blur-nx (2026-11-11, CPU batch 1): the DC ZVA pairs come out before the cards (store_cards.py finds a dcbz by its
     # memset, and tools/localize_native.py knows the memset's store, not REX_DCBZ128).
+    run(tool('tiny_calls.py'), '--gen', gen, '--restore')  # game-code idea 254: the very last step
+    run(tool('late_forms.py'), '--gen', gen, '--restore')  # game-code batch 4: the one before it
     run(tool('interlocked.py'), '--gen', gen, '--restore')  # game-code idea 207: the last step
     run(tool('byte_loops.py'), '--gen', gen, '--restore')  # game-code ideas 181 to 185: a late step too
     run(tool('vec_unaligned_loads.py'), '--gen', gen, '--restore')  # game-code ideas 159, 179: a late step too
@@ -213,7 +227,7 @@ def main():
     run(tool('fp_sign_ops.py'), '--gen', gen)
     run(tool('leaf_dead_stores.py'), '--gen', gen, '--image', IMAGE)
     run(tool('single_floats.py'), '--gen', gen)
-    run(tool('inline_memcalls.py'), '--gen', gen, '--memcpy', '838C7210', '--memset', '838C7770')
+    run(tool('inline_memcalls.py'), '--gen', gen, '--memcpy', '83952810', '--memset', '83952D40')
     run(tool('vec_unaligned_stores.py'), '--gen', gen)
     # blur-nx (2026-11-11): stvewx / stvehx lanes read from the register, not stored to the stack and loaded back (the
     # A57 cannot forward the wider store; sdk/include/rex/ppc/vec_lane.h, checked on the device by the forms
@@ -391,6 +405,10 @@ def main():
     # renut-ultimate (2026-12-13, game-code idea 207): the interlocked loops (reference counts, locks) as one pair of
     # exclusives on the Switch.
     run(tool('interlocked.py'), '--gen', gen)
+    # renut-ultimate (2026-12-14, game-code batch 4): stack arithmetic/range, shared fallback on promoted calls, shifts & cntlzw.
+    run(tool('late_forms.py'), '--gen', gen)
+    # renut-ultimate (2026-12-14, game-code idea 254): tiny functions inlined as text in hot copies.
+    run(tool('tiny_calls.py'), '--gen', gen)
     config = open(os.path.join(APP, 'renut_config.toml'), encoding='utf-8').read()
     extras = [name for key, name in (('non_volatile_as_local', 'non-volatile locals'), ('non_argument_as_local', 'non-argument locals'),
                                      ('fp_mode_lookahead', 'fp mode lookahead'), ('div_inline', 'CPU rounds 1-3'))
@@ -406,8 +424,11 @@ def main():
     if old_text != text:
         with open(path, 'w', encoding='utf-8', newline='\n') as f:
             f.write(text)
+    codegen_stamp.note(gen, tools_now, tree)  # port 762
     keep_unchanged_times(gen)
     print('post_codegen: optimised codegen steps done')
+    if tree == 'other':
+        print(codegen_stamp.WARNING, flush=True)
 
 
 def keep_unchanged_times(gen):

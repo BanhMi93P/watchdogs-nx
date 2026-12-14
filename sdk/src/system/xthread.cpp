@@ -37,6 +37,7 @@
 #include <rex/system/xevent.h>
 #include <rex/system/xmutant.h>
 #include <rex/system/xthread.h>
+#include <rex/kernel/guest_block_hook.h>  // game-code batch 4, idea 256
 #include <rex/thread.h>
 #include <rex/vec128.h>
 
@@ -1859,6 +1860,7 @@ extern "C" bool RexSwitchSetCustomGuestThreadPlacement(int preferred_core, uint3
   bool ok = true;
   if (core_mask) ok = RexSwitchSetCurrentThreadMask(preferred_core, core_mask) && ok;
   if (priority >= 0) ok = RexSwitchSetCurrentThreadPriorityOk(priority) && ok;
+  rex::kernel::NextWaitGateGeneration();
   return ok;
 #else
   (void)preferred_core;

@@ -38,6 +38,12 @@ bool VirtualFileSystem::RegisterDevice(std::unique_ptr<Device> device) {
   return true;
 }
 
+bool VirtualFileSystem::RegisterDeviceFront(std::unique_ptr<Device> device) {
+  auto global_lock = global_critical_region_.Acquire();
+  devices_.insert(devices_.begin(), std::move(device));
+  return true;
+}
+
 bool VirtualFileSystem::UnregisterDevice(const std::string_view path) {
   auto global_lock = global_critical_region_.Acquire();
   for (auto it = devices_.begin(); it != devices_.end(); ++it) {

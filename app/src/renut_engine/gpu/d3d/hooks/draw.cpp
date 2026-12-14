@@ -66,7 +66,7 @@ namespace {
 constexpr u32 kE_OUTOFMEMORY = 0x8007000Eu;
 // D3DVIEWPORT9 {0, 0, 0xFFFF, 0xFFFF, 0.0, 1.0} in N&B's data (unk_82001744):
 // the whole surface.
-constexpr u32 kFullViewport = 0x82000C94;  // Watch Dogs TU1 {0, 0, 65535, 65535, 0.0f, 1.0f} (sub_824D90C0/sub_824D9660)
+constexpr u32 kFullViewport = 0x82000C84;  // Watch Dogs TU4 {0, 0, 65535, 65535, 0.0f, 1.0f} (sub_824E8FC0/sub_824E9560)
 // D3DRS_HIZWRITEENABLE's index in the render state table.
 constexpr u32 kRenderStateHiZWriteEnable = 97;
 
@@ -646,7 +646,7 @@ void D3DDevice_SetPixelShader_hook(u32 device, u32 shader) {
 } // namespace
 
 // ---------------------------------------------------------------------------
-// Watch Dogs TU1 draw, Begin/EndVertices, ClearF, Resolve & Tiling hooks (XDK 21256)
+// Watch Dogs TU4 draw, Begin/EndVertices, ClearF, Resolve & Tiling hooks (XDK 21256)
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -682,13 +682,13 @@ void WdEndVertices_hook(u32 device) {
 
 }  // namespace
 
-WD_RENUT_HOOK(sub_82416B80, D3DDevice_DrawVertices_hook);         // D3DDevice_DrawVertices
-WD_RENUT_HOOK(sub_82415BA0, D3DDevice_DrawIndexedVertices_hook);  // D3DDevice_DrawIndexedVertices
-WD_RENUT_HOOK(sub_824D8910, D3DDevice_BeginVertices_hook);        // D3DDevice_BeginVertices
-WD_RENUT_HOOK(sub_824D8900, WdEndVertices_hook);                  // D3DDevice_EndVertices
+WD_RENUT_HOOK(sub_82426BB8, D3DDevice_DrawVertices_hook);         // D3DDevice_DrawVertices
+WD_RENUT_HOOK(sub_82425BD8, D3DDevice_DrawIndexedVertices_hook);  // D3DDevice_DrawIndexedVertices
+WD_RENUT_HOOK(sub_824E8810, D3DDevice_BeginVertices_hook);        // D3DDevice_BeginVertices
+WD_RENUT_HOOK(sub_824E8800, WdEndVertices_hook);                  // D3DDevice_EndVertices
 
 // void D3DDevice_ClearF(...) [sub_824CBA60]: Z in f1 (r7's slot), Stencil in r8.
-WD_RENUT_HOOK_RAW(sub_824CBA60) {
+WD_RENUT_HOOK_RAW(sub_824DB960) {
   const u32 device = ctx.r3.u32, flags = ctx.r4.u32, rect_va = ctx.r5.u32, color_va = ctx.r6.u32;
   ClearRect rect;
   const bool has_rect = rect_va && ReadRect(rect_va, rect);
@@ -697,11 +697,11 @@ WD_RENUT_HOOK_RAW(sub_824CBA60) {
     ReadVector4(color_va, color);
   QueueHostClear(device, flags, has_rect ? &rect : nullptr, color, float(ctx.f1.f64), ctx.r8.u32);
   ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
-  __imp__sub_824CBA60(ctx, base);
+  __imp__sub_824DB960(ctx, base);
 }
 
 // void D3DDevice_Resolve(...) [sub_824D38A8]: ClearZ in f1, ClearStencil at +92, pParameters at +100.
-WD_RENUT_HOOK_RAW(sub_824D38A8) {
+WD_RENUT_HOOK_RAW(sub_824E37A8) {
   const u32 device = ctx.r3.u32, flags = ctx.r4.u32, rect_va = ctx.r5.u32, dest_texture = ctx.r6.u32;
   const u32 point_va = ctx.r7.u32, dest_level = ctx.r8.u32, dest_slice = ctx.r9.u32,
             color_va = ctx.r10.u32;
@@ -716,14 +716,14 @@ WD_RENUT_HOOK_RAW(sub_824D38A8) {
   QueueHostResolve(device, flags, has_rect ? &rect : nullptr, dest_texture, dest_x, dest_y,
                    dest_level, dest_slice, color_va, float(ctx.f1.f64), clear_stencil);
   ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
-  __imp__sub_824D38A8(ctx, base);
+  __imp__sub_824E37A8(ctx, base);
 }
 
-WD_RENUT_HOOK_RAW(sub_824D90C0) {  // D3DDevice_BeginTiling
+WD_RENUT_HOOK_RAW(sub_824E8FC0) {  // D3DDevice_BeginTiling
   BeginTilingImpl(ctx.r3.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r4.u32, float(ctx.f1.f64),
                   ctx.r9.u32);
 }
-WD_RENUT_HOOK_RAW(sub_824D9660) {  // D3DDevice_EndTiling
+WD_RENUT_HOOK_RAW(sub_824E9560) {  // D3DDevice_EndTiling
   ctx.r3.u64 = EndTilingImpl(ctx.r3.u32, true, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32,
                              float(ctx.f1.f64), ctx.r9.u32, ctx.r10.u32);
 }

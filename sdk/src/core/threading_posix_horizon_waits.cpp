@@ -79,6 +79,7 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC,
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/sys_counters.h>
+#include <rex/thread/semaphore_word.h>  // game-code batch 4, idea 255
 #include <rex/thread/timer_queue.h>
 
 #include <sched.h>
@@ -201,6 +202,13 @@ REXCVAR_DEFINE_BOOL(thread_mutant_release_lockfree, true, "Threading",
                     "tw2de_nx: 1.2-1.4 us a release saved, 1,450 releases a "
                     "frame. false = the mutex at every "
                     "release, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// Game-code batch 4, idea 255 (2026-12-14): rex/thread/semaphore_word.h says how.
+REXCVAR_DEFINE_BOOL(thread_semaphore_fast, true, "Threading",
+                    "A wait that finds a semaphore's unit, a poll that finds none and a release nobody waits for change one "
+                    "atomic word, without the condition's mutex (exact; not with thread_semaphore_address_wait). false = the "
+                    "mutex at every wait and release, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace {
@@ -659,6 +667,11 @@ public:
   // dispatches the callback and decides what to do next).
   virtual WaitResult Wait(std::chrono::milliseconds timeout, // virtual: port 65
                           const std::atomic<bool> *interrupt = nullptr) {
+    if (slow_hooks_) {
+      if (TryFastAcquire()) return WaitResult::kSuccess;
+      if (timeout.count() == 0 && FastEmpty()) return WaitResult::kTimeout;
+    }
+    SlowSection slow_section(this);
     bool executed;
     auto predicate = [this, interrupt] {
       return this->signaled() ||
@@ -908,6 +921,20 @@ public:
     // multi_mutex_ + vector churn whenever a handle is already signaled or
     // timeout == 0). For wait_all == false (WaitAny), check LikelySignaled()
     // lock-free and lock only a candidate handle's mutex_ (zero SortedMultiLock).
+    struct MultiSlowSections {
+      PosixConditionBase *const *handles;
+      size_t count;
+      MultiSlowSections(PosixConditionBase *const *h, size_t n) : handles(h), count(n) {
+        for (size_t i = 0; i < count; ++i) {
+          if (handles[i]->slow_hooks_) handles[i]->SlowEnter();
+        }
+      }
+      ~MultiSlowSections() {
+        for (size_t i = 0; i < count; ++i) {
+          if (handles[i]->slow_hooks_) handles[i]->SlowLeave();
+        }
+      }
+    } slow_sections(handles, count);
     if (!wait_all) {
       auto [condition_met, first_signaled] = try_acquire_any();
       if (condition_met) {
@@ -1080,6 +1107,22 @@ protected:
   inline virtual bool LikelySignaled() const { return true; }
   inline virtual bool signaled() const = 0;
   inline virtual void post_execution() = 0;
+  bool slow_hooks_ = false;
+  virtual void SlowEnter() {}
+  virtual void SlowLeave() {}
+  virtual bool TryFastAcquire() { return false; }
+  virtual bool FastEmpty() const { return false; }
+  struct SlowSection {
+    PosixConditionBase *c;
+    explicit SlowSection(PosixConditionBase *cond) : c(cond->slow_hooks_ ? cond : nullptr) {
+      if (c) c->SlowEnter();
+    }
+    ~SlowSection() {
+      if (c) c->SlowLeave();
+    }
+    SlowSection(const SlowSection &) = delete;
+    SlowSection &operator=(const SlowSection &) = delete;
+  };
   // thread_signal_skip_idle: the notify of a state change, given the waiter
   // count read under mutex_ together with that change. Without a waiter there
   // is nothing to wake and the syscall is skipped (counted for the profiler).
@@ -1281,15 +1324,22 @@ private:
 template <> class PosixCondition<Semaphore> : public PosixConditionBase {
 public:
   PosixCondition(uint32_t initial_count, uint32_t maximum_count)
-      : count_(initial_count), maximum_count_(maximum_count) {
+      : count_(initial_count), maximum_count_(maximum_count), word_(initial_count, maximum_count) {
 #if defined(__SWITCH__)
     has_count_ = initial_count > 0; // blur-nx (2026-11-17, audit #10)
+    fast_ = REXCVAR_GET(thread_semaphore_fast) && !AddressWaitOn() && maximum_count <= SemaphoreWord::kMost;
+#else
+    fast_ = REXCVAR_GET(thread_semaphore_fast) && maximum_count <= SemaphoreWord::kMost;
 #endif
+    slow_hooks_ = fast_;
   }
 
   bool Signal() override { return Release(1, nullptr); }
 
+  SemaphoreWord *fast_word() { return fast_ ? &word_ : nullptr; }
+
   bool Release(uint32_t release_count, int *out_previous_count) {
+    if (fast_) return FastRelease(release_count, out_previous_count);  // game-code batch 4, idea 255
 #if defined(__SWITCH__)
     // blur-nx (2026-11-17, the Renut audit's #10,
     // thread_semaphore_address_wait): port 65's address wait for semaphores.
@@ -1333,20 +1383,7 @@ public:
     __atomic_store_n(&count_, count_ + release_count, __ATOMIC_SEQ_CST);
     const uint32_t waiters = cond_waiters_;
     lock.unlock();
-    static std::atomic<int8_t> wake_one_latch{0};  // port 459: latched without a guard // port 192
-    const bool wake_one = ::rex::LatchedFlag(wake_one_latch, [&] { return bool(REXCVAR_GET(thread_semaphore_wake_one)); });
-    if (wake_one && waiters != 0) {
-      // One wake per count, at most one per blocked thread. A woken thread
-      // checks the count under mutex_, so a wake that finds it taken by a
-      // thread that never blocked is harmless: that thread took the count
-      // instead.
-      for (uint32_t i = 0, n = std::min(release_count, waiters); i < n; ++i) {
-        cond_.notify_one();
-      }
-    } else {
-      WakeWaiters(waiters); // nobody blocked: counted as an idle signal
-                            // (thread_signal_skip_idle)
-    }
+    WakeFor(release_count, waiters);
     NotifyMulti();
     return true;
   }
@@ -1419,12 +1456,50 @@ public:
 #endif
 
 private:
-  inline bool LikelySignaled() const override {
-    return __atomic_load_n(&count_, __ATOMIC_SEQ_CST) > 0;
+  void SlowEnter() override { word_.Enter(); }
+  void SlowLeave() override { word_.Leave(); }
+  bool TryFastAcquire() override { return word_.TryTake(); }
+  bool FastEmpty() const override { return word_.Empty(); }
+  bool FastRelease(uint32_t release_count, int *out_previous_count) {
+    switch (word_.TryGive(release_count, out_previous_count)) {
+      case SemaphoreWord::Give::kDone:
+        REX_SYS_COUNT(rex::syscount::kSignalIdle, 1);
+        return true;
+      case SemaphoreWord::Give::kLimit:
+        return false;
+      case SemaphoreWord::Give::kSlow:
+        break;
+    }
+    uint32_t waiters;
+    {
+      auto lock = std::unique_lock<std::mutex>(mutex_);
+      if (!word_.GiveLocked(release_count, out_previous_count)) return false;
+      waiters = cond_waiters_;
+    }
+    WakeFor(release_count, waiters);
+    NotifyMulti();
+    return true;
   }
-  inline bool signaled() const override { return count_ > 0; }
+  void WakeFor(uint32_t release_count, uint32_t waiters) {
+    static std::atomic<int8_t> wake_one_latch{0};  // port 459: latched without a guard // port 192
+    const bool wake_one = ::rex::LatchedFlag(wake_one_latch, [&] { return bool(REXCVAR_GET(thread_semaphore_wake_one)); });
+    if (wake_one && waiters != 0) {
+      for (uint32_t i = 0, n = std::min(release_count, waiters); i < n; ++i) {
+        cond_.notify_one();
+      }
+    } else {
+      WakeWaiters(waiters);
+    }
+  }
+  inline bool LikelySignaled() const override {
+    return fast_ ? word_.Count() > 0 : __atomic_load_n(&count_, __ATOMIC_SEQ_CST) > 0;
+  }
+  inline bool signaled() const override { return fast_ ? word_.Count() > 0 : count_ > 0; }
   inline void post_execution() override {
-    __atomic_store_n(&count_, count_ - 1, __ATOMIC_SEQ_CST);
+    if (fast_)
+      __atomic_store_n(&count_, word_.TakeLocked(), __ATOMIC_SEQ_CST);
+    else
+      __atomic_store_n(&count_, count_ - 1, __ATOMIC_SEQ_CST);
 #if defined(__SWITCH__)
     has_count_ = count_ > 0; // blur-nx (2026-11-17, audit #10)
     if (AddressWaitOn()) {
@@ -1466,6 +1541,8 @@ private:
 #endif
   uint32_t count_;
   const uint32_t maximum_count_;
+  bool fast_ = false;
+  SemaphoreWord word_;
 };
 
 template <> class PosixCondition<Mutant> : public PosixConditionBase {
@@ -1742,7 +1819,9 @@ std::atomic<uint64_t> g_stacks_peak{0}; // ... their most at once
 // sets up in every new thread.
 extern "C" char __tls_start[];
 extern "C" char __tls_end[];
-extern "C" size_t __tls_align;
+// (the linker script puts it behind sections of any alignment: read through its address, not by a scaled offset, which a
+// hidden symbol would get; rex/platform.h, game-code idea 258)
+extern "C" __attribute__((visibility("default"))) size_t __tls_align;
 
 // What threadCreate takes from the top of a stack it is handed (libnx,
 // kernel/thread.c): the TLS segment and the newlib reent, rounded up to the TLS
@@ -3013,6 +3092,7 @@ std::unique_ptr<Event> Event::CreateAutoResetEvent(bool initial_state) {
 
 class PosixSemaphore : public PosixConditionHandle<Semaphore> {
 public:
+  SemaphoreWord *fast_word() override { return handle_.fast_word(); }  // game-code batch 4, idea 255
   PosixSemaphore(int initial_count, int maximum_count)
       : PosixConditionHandle(static_cast<uint32_t>(initial_count),
                              static_cast<uint32_t>(maximum_count)) {}

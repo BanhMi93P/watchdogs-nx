@@ -40,6 +40,21 @@
   // blur-nx (2026-11-13, #38 / #66's census, PC only): 26 the copies' flushes with a run pending (the 16:05 census
   // counted every flush, an empty one too), 33 of them on a page Renut reads, 34 of those that wrote the card.
   REX_NX_CENSUS_IF(page != 0x100000u, 26);
+#if defined(REX_CARD_BIT_TEST)  // Batch 4 (game-code ideas 234, 245, 251): exclude sentinel 0x100000u & mark via RexQuietCardMark
+  if ((page - 0x80000u) < 0x80000u) {
+    u8* const card = (u8*)(base + page);
+    if (*(volatile const u8*)card) {
+#if defined(__SWITCH__) && defined(REX_QUIET_CARDS)
+      __asm__ volatile("adr x17, 1f\n\tb RexQuietCardMark_%w0\n1:" : : "r"(page << 12), "m"(*(const unsigned char(*)[])base) : "x17");
+#elif defined(__aarch64__)
+      __asm__ volatile("strb wzr, [%0]" : : "r"(card));
+#else
+      *card = 0;
+#endif
+    }
+  }
+  return;
+#endif
   if (page - 0x9FFFFu <= 0x60000u || page - 0x7EFFFu <= 0x1000u) {
     u8* const card = (u8*)(base + page);
     REX_NX_CENSUS(33);

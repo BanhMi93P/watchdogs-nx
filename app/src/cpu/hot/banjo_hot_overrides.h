@@ -6,7 +6,7 @@
 #include <cmath>
 #include <cstring>
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 8
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 3
 REX_EXTERN(__imp__KeSetEvent);
 REX_EXTERN(__imp__KeWaitForMultipleObjects);
 REX_EXTERN(__imp__XAudioSubmitRenderDriverFrame);
@@ -95,14 +95,14 @@ namespace w38_detail {
 
 }  // namespace w38_detail
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 1
-namespace n_82531F48 {
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 8
+namespace n_82542590 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
-}  // namespace n_82531F48
+}  // namespace n_82542590
 
 // sub_82531F48: stores {0, bswap32(Load32(*(r4+8)))} at *r3 (equivalent to writing little-endian bytes of *(u32*)*(r4+8)).
 template <>
-[[gnu::always_inline]] inline bool TryCustomOverride<&n_82531F48::Native>(PPCContext& ctx, uint8_t* base) {
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_82542590::Native>(PPCContext& ctx, uint8_t* base) {
   const uint32_t out = ctx.r3.u32;
   const uint32_t src_obj = ctx.r4.u32;
   if (!::banjo::hand::detail::Straight(out, 8u) || !::banjo::hand::detail::Straight(src_obj + 8u, 4u)) [[unlikely]] {
@@ -120,13 +120,13 @@ template <>
   return true;
 }
 
-namespace n_824202D8 {
+namespace n_82430308 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
-}  // namespace n_824202D8
+}  // namespace n_82430308
 
 // sub_824202D8: Sphere-vs-Frustum test (6 base planes + extra planes at f+96, count at f+284).
 template <>
-[[gnu::always_inline]] inline bool TryCustomOverride<&n_824202D8::Native>(PPCContext& ctx, uint8_t* base) {
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_82430308::Native>(PPCContext& ctx, uint8_t* base) {
   const uint32_t f_va = ctx.r3.u32;
   const uint32_t s_va = ctx.r4.u32;
   if (!::banjo::hand::detail::Straight(f_va, 288u) || !::banjo::hand::detail::Straight(s_va, 16u)) [[unlikely]] {
@@ -171,20 +171,17 @@ template <>
   ctx.r3.u64 = 1u;
   return true;
 }
-#endif  // BANJO_HOT_SHARD_ID == 1
+#endif  // BANJO_HOT_SHARD_ID == 8
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 2
-namespace n_824FC570 {
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 11
+namespace n_8250C098 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
-}  // namespace n_824FC570
-namespace n_836DB8C8 {
-BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
-}  // namespace n_836DB8C8
+}  // namespace n_8250C098
 
 // sub_824FC570 (Rank #15): linear _stricmp scan over {entries[+16], count[+12], *str_pool[+28]} with hoisted pointers
 // and 1st-character fast reject.
 template <>
-[[gnu::always_inline]] inline bool TryCustomOverride<&n_824FC570::Native>(PPCContext& ctx, uint8_t* base) {
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_8250C098::Native>(PPCContext& ctx, uint8_t* base) {
   const uint32_t tbl = ctx.r3.u32;
   const uint32_t key_va = ctx.r4.u32;
   if (!::banjo::hand::detail::Straight(tbl, 32u) || !::banjo::hand::detail::Straight(key_va, 1u)) [[unlikely]] {
@@ -235,10 +232,16 @@ template <>
   ctx.r3.s64 = -1;
   return true;
 }
+#endif  // BANJO_HOT_SHARD_ID == 11
+
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 6
+namespace n_837653D8 {
+BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
+}  // namespace n_837653D8
 
 // sub_836DB8C8 (Rank #117): intrusive list linear search matching 64-bit key at *(node + 8), advancing *iter.
 template <>
-[[gnu::always_inline]] inline bool TryCustomOverride<&n_836DB8C8::Native>(PPCContext& ctx, uint8_t* base) {
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_837653D8::Native>(PPCContext& ctx, uint8_t* base) {
   const uint32_t out_va = ctx.r3.u32;
   const uint32_t iter_va = ctx.r4.u32;
   const uint32_t end_va = ctx.r5.u32;
@@ -277,16 +280,16 @@ template <>
   Card(base, out_va, 4u);
   return true;
 }
-#endif  // BANJO_HOT_SHARD_ID == 2
+#endif  // BANJO_HOT_SHARD_ID == 6
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 3
-namespace n_82414460 {
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 4
+namespace n_82424498 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
-}  // namespace n_82414460
+}  // namespace n_82424498
 
 // sub_82414460 (Rank #63): Disrupt MPMC lock-free ring dequeue with C++ atomics and power-of-2 fast modulo.
 template <>
-[[gnu::always_inline]] inline bool TryCustomOverride<&n_82414460::Native>(PPCContext& ctx, uint8_t* base) {
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_82424498::Native>(PPCContext& ctx, uint8_t* base) {
   if (w38_detail::GuardRejectsAtomic()) [[unlikely]] {
     return false;
   }
@@ -330,16 +333,16 @@ template <>
   ctx.r3.u64 = 0u;
   return true;
 }
-#endif  // BANJO_HOT_SHARD_ID == 3
+#endif  // BANJO_HOT_SHARD_ID == 4
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 4
-namespace n_82413B98 {
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 8
+namespace n_82423BC8 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
-}  // namespace n_82413B98
+}  // namespace n_82423BC8
 
 // sub_82413B98 (Rank #23): Disrupt job queue selector (inlines sub_82412CC8 comparison).
 template <>
-[[gnu::always_inline]] inline bool TryCustomOverride<&n_82413B98::Native>(PPCContext& ctx, uint8_t* base) {
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_82423BC8::Native>(PPCContext& ctx, uint8_t* base) {
   const uint32_t mgr = ctx.r3.u32;
   const uint32_t pref = ctx.r4.u32;
   const uint32_t widx = ctx.r5.u32;
@@ -404,16 +407,16 @@ template <>
   ctx.r3.u64 = best;
   return true;
 }
-#endif  // BANJO_HOT_SHARD_ID == 4
+#endif  // BANJO_HOT_SHARD_ID == 8
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 6
-namespace n_832F2B70 {
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 10
+namespace n_83374F68 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
-}  // namespace n_832F2B70
+}  // namespace n_83374F68
 
 // sub_832F2B70 (Rank #77): Disrupt 2048-slot lock-free work-stealing ring push without dummy failed CAS writes.
 template <>
-[[gnu::always_inline]] inline bool TryCustomOverride<&n_832F2B70::Native>(PPCContext& ctx, uint8_t* base) {
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_83374F68::Native>(PPCContext& ctx, uint8_t* base) {
   if (w38_detail::GuardRejectsAtomic()) [[unlikely]] {
     return false;
   }
@@ -450,16 +453,16 @@ template <>
     }
   }
 }
-#endif  // BANJO_HOT_SHARD_ID == 6
+#endif  // BANJO_HOT_SHARD_ID == 10
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 8
-namespace n_8333ED90 {
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 2
+namespace n_833B4930 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
-}  // namespace n_8333ED90
+}  // namespace n_833B4930
 
 // sub_8333ED90 (Rank #81): open-addressed Murmur3-finalizer hash table lookup (8-byte {key, val} slots).
 template <>
-[[gnu::always_inline]] inline bool TryCustomOverride<&n_8333ED90::Native>(PPCContext& ctx, uint8_t* base) {
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_833B4930::Native>(PPCContext& ctx, uint8_t* base) {
   const uint32_t out_va = ctx.r3.u32;
   const uint32_t tbl_va = ctx.r4.u32;
   const uint32_t key = ctx.r5.u32;
@@ -505,14 +508,16 @@ template <>
   ctx.r3.u64 = out_va;
   return true;
 }
+#endif  // BANJO_HOT_SHARD_ID == 2
 
-namespace n_8393D190 {
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 3
+namespace n_839C8420 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
-}  // namespace n_8393D190
+}  // namespace n_839C8420
 
 // sub_8393D190 (Rank #34): XAudio2 256x6 float transpose + ring submit + spin count.
 template <>
-[[gnu::always_inline]] inline bool TryCustomOverride<&n_8393D190::Native>(PPCContext& ctx, uint8_t* base) {
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_839C8420::Native>(PPCContext& ctx, uint8_t* base) {
   if (w38_detail::GuardRejectsAtomic()) [[unlikely]] {
     return false;
   }
@@ -543,7 +548,7 @@ template <>
     ctx.r3.u64 = ::banjo::hand::wd_detail::Load32(base, obj + 76u);
     ctx.r4.s64 = 1;
     ctx.r5.s64 = 0;
-    ctx.lr = 0x8393D1C0u;
+    ctx.lr = 0x839C8450u;
     __imp__KeSetEvent(ctx, base);
   }
   const uint32_t ev0 = ::banjo::hand::wd_detail::Load32(base, obj + 84u);
@@ -563,7 +568,7 @@ template <>
   ctx.r8.s64 = 0;
   ctx.r9.s64 = 0;
   ctx.r10.u64 = frame + 352u;
-  ctx.lr = 0x8393D20Cu;
+  ctx.lr = 0x839C849Cu;
   __imp__KeWaitForMultipleObjects(ctx, base);
 
   if (ctx.r3.u32 == 1u) {
@@ -629,7 +634,7 @@ template <>
     ctx.r30.u64 = dst_base;
     ctx.r3.u64 = ::banjo::hand::wd_detail::Load32(base, obj + 68u);
     ctx.r4.u64 = dst_base;
-    ctx.lr = 0x8393D274u;
+    ctx.lr = 0x839C8504u;
     __imp__XAudioSubmitRenderDriverFrame(ctx, base);
 
     for (;;) {
@@ -647,16 +652,16 @@ template <>
   ctx.lr = saved_lr;
   return true;
 }
-#endif  // BANJO_HOT_SHARD_ID == 8
+#endif  // BANJO_HOT_SHARD_ID == 3
 
 #if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 10
-namespace n_838F9DC8 {
+namespace n_83985098 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
-}  // namespace n_838F9DC8
+}  // namespace n_83985098
 
 // sub_838F9DC8 (Rank #17): XDK LZX make_decode_table on host arrays with bulk Card() marks.
 template <>
-[[gnu::always_inline]] inline bool TryCustomOverride<&n_838F9DC8::Native>(PPCContext& ctx, uint8_t* base) {
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_83985098::Native>(PPCContext& ctx, uint8_t* base) {
   const uint32_t nsyms = ctx.r4.u32;
   const uint32_t len_va = ctx.r5.u32;
   const uint32_t nbits = ctx.r6.u32 & 0xFFu;
@@ -767,14 +772,14 @@ template <>
 }
 #endif  // BANJO_HOT_SHARD_ID == 10
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 11
-namespace n_8241AA60 {
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 7
+namespace n_8242AA90 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
-}  // namespace n_8241AA60
+}  // namespace n_8242AA90
 
 // sub_8241AA60 (Rank #125): binary lower_bound over 16-byte entries keyed by u64 at +0.
 template <>
-[[gnu::always_inline]] inline bool TryCustomOverride<&n_8241AA60::Native>(PPCContext& ctx, uint8_t* base) {
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_8242AA90::Native>(PPCContext& ctx, uint8_t* base) {
   uint32_t first = ctx.r3.u32;
   const uint32_t last = ctx.r4.u32;
   const uint32_t key_va = ctx.r5.u32;
@@ -803,6 +808,6 @@ template <>
   ctx.r3.u64 = first;
   return true;
 }
-#endif  // BANJO_HOT_SHARD_ID == 11
+#endif  // BANJO_HOT_SHARD_ID == 7
 
 }  // namespace banjo::hot

@@ -32,6 +32,7 @@ class VirtualFileSystem {
   ~VirtualFileSystem();
 
   bool RegisterDevice(std::unique_ptr<Device> device);
+  bool RegisterDeviceFront(std::unique_ptr<Device> device);
   bool UnregisterDevice(const std::string_view path);
 
   bool RegisterSymbolicLink(const std::string_view path, const std::string_view target);

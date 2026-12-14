@@ -161,6 +161,45 @@ option(BLUR_CARD_VIEWS_ONLY "The generated tree's store cards only for Renut's v
 if(BLUR_CARD_VIEWS_ONLY)
     add_compile_definitions(REX_CARD_VIEWS_ONLY)
 endif()
+# Batch 4 (2026-12-14; Ports 764-766, renut_nx_ultimate_base):
+option(RENUT_CARD_BIT_TEST "Store cards: the test is the address's sign bit (exact but for the device registers' window)" ON)
+if(RENUT_CARD_BIT_TEST)
+    add_compile_definitions(REX_CARD_BIT_TEST)
+endif()
+option(RENUT_QUIET_CARDS "Switch: cards cleared by one assembly routine that keeps every register (exact)" ON)
+if(RENUT_QUIET_CARDS)
+    add_compile_definitions(REX_QUIET_CARDS)
+endif()
+option(RENUT_INDIRECT_SHARED "Switch: calls through pointers share their slow ways, a small table in front of the big one (exact)" ON)
+if(RENUT_INDIRECT_SHARED)
+    add_compile_definitions(REX_INDIRECT_SHARED)
+endif()
+option(RENUT_QUIET_TEXT "Switch: the text loops' shared halves in assembly, seven registers (exact)" ON)
+if(RENUT_QUIET_TEXT)
+    add_compile_definitions(REX_TEXT_ALL_QUIET)
+else()
+    add_compile_definitions(REX_TEXT_PLAIN_CALLS)
+endif()
+option(RENUT_INTERLOCKED_PAIR "Switch: interlocked adds give both their values out of the loop (exact)" ON)
+if(NOT RENUT_INTERLOCKED_PAIR)
+    add_compile_definitions(REX_INTERLOCKED_SUM_AGAIN)
+endif()
+option(RENUT_TINY_CALLS "The copies' calls of tiny functions inline (exact)" ON)
+if(NOT RENUT_TINY_CALLS)
+    add_compile_definitions(REX_TINY_CALLS_OFF)
+endif()
+option(RENUT_HIDDEN_SYMBOLS "Switch: the program's own symbols hidden (exact)" ON)
+if(NOT RENUT_HIDDEN_SYMBOLS)
+    add_compile_definitions(REX_DEFAULT_VISIBILITY)
+endif()
+option(RENUT_STACK_RANGE "Switch: the compiler is told where guest stacks lie and that they are aligned (exact)" ON)
+if(NOT RENUT_STACK_RANGE)
+    add_compile_definitions(REX_STACK_RANGE_OFF)
+endif()
+option(RENUT_LATE_FORMS_CHECK "PC test builds: log a stack outside its range or a store into the device registers' window" OFF)
+if(RENUT_LATE_FORMS_CHECK)
+    add_compile_definitions(REX_STACK_RANGE_CHECK REX_CARD_WINDOW_LOOK)
+endif()
 include(generated/rexglue.cmake)
 # Port 158 (from fnxf_xiii, its note of 2026-10-26): the function registration (generated/renut_register.cpp, one
 # function of about 44,000 SetFunction calls, run once at start) without optimisation in the Switch build. GCC's
@@ -932,7 +971,8 @@ if(REXGLUE_PLATFORM_SWITCH)
             "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/core/threading_switch.cpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/ui/switch_perf.cpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/core/exception_handler_switch.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/core/fiber_switch.cpp")
+            "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/core/fiber_switch.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/core/quiet_calls_switch.cpp")
     endif()
     if(BANJO_SWITCH_LTO)
         set(_banjo_lto_compile -flto -fno-fat-lto-objects)
@@ -1203,7 +1243,7 @@ if(REXGLUE_PLATFORM_SWITCH)
     rexglue_switch_add_nro(renut
         NAME "${RENUT_GAME_NAME}"  # port 193: set once, above
         AUTHOR "Bánh Mì"
-        VERSION "1.0.0"
+        VERSION "1.0.1"
         ${RENUT_ICON_ARG})
 endif()
 

@@ -93,7 +93,13 @@ Result __real_bqDequeueBuffer(Binder* b, bool async, u32 width, u32 height, s32 
 void __real_svcSleepThread(s64 nano);
 }
 
+#include <rex/sys_counters.h>  // game-code batch 4, idea 260
+
 // banjo-nx (as futari-nx): declared here rather than through rex/cvar.h (this file is built without fmt's include path).
+namespace rex::syscount {
+std::atomic<bool> g_switch_counting{true};
+}  // namespace rex::syscount
+
 namespace rex::cvar {
 std::string GetFlagByName(std::string_view name);
 }  // namespace rex::cvar
@@ -153,7 +159,7 @@ namespace {
 // banjo-nx (2026-11-01, the public build; port 230): whether rex_profile.log is written (logging on, or stack
 // sampling).
 bool g_write_reports = true;
-std::atomic<bool> g_perf_add_on{true};  // port 459: RexSwitchPerfAdd's counting, g_write_reports once latched
+std::atomic<bool>& g_perf_add_on = rex::syscount::g_switch_counting;  // port 459 + idea 260
 
 // In <NRO folder>/logs/rex/ (switch_crash_hooks.c computes it at startup).
 std::string ReportPath() {

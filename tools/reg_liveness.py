@@ -440,6 +440,8 @@ def main():
     tails = collections.defaultdict(set)
     direct = collections.Counter()
     ind_at = {}                                    # caller -> [(node index, A, T)] of its indirect calls (stage 1d)
+    # renut-ultimate (2026-12-14, game-code idea 252; docs/game-code-ideas.md): second/third targets of promoted calls.
+    extra_at = collections.defaultdict(list)
     for addr, nodes in parsed.items():
         if not any(node.call or node.indirect for node in nodes):
             continue
@@ -467,6 +469,7 @@ def main():
                 out_t |= live_t[s]
             # For this site's own hand-over: after a tail call the caller returns, so its LiveOut is live after it.
             here.append((i, callee, known, out_a, ALL if node.tail else out_t))
+            extra_at[addr] += [(i, t, kn, out_a, ALL if node.tail else out_t) for t, kn in node.extra]
             if not known:
                 continue
             if node.tail:
@@ -542,6 +545,19 @@ def main():
                         skipped['r' if b < 32 else 'f' if b < 64 else 'v'] += 1
         if rows:
             out_sites['%08X' % addr] = rows
+    out_extra = {}  # game-code idea 252
+    for addr, here in extra_at.items():
+        rows = []
+        for i, callee, known, out_a, out_t in here:
+            if known:
+                after = out_a | (live_out.get(addr, ALL) & out_t)
+                skip = ALL & ~(ue.get(callee, ALL) | after)
+                if skip:
+                    rows.append([i, '%08X' % callee, '%x' % skip, '%x' % after])
+        if rows:
+            out_extra['%08X' % addr] = rows
+    print('reg_liveness: %d further targets of promoted calls with registers that need not be handed over (game-code idea 252)' %
+          sum(len(v) for v in out_extra.values()))
     # sasrt-nx (2026-11-12, stage 1d): an indirect call (and the fallback of a promoted one) reaches a function through
     # a pointer, which reads no scratch vector register on entry (INDIRECT_USE): those dead after the call need not be
     # handed over.
@@ -569,7 +585,7 @@ def main():
     with open(OUT_JSON + '.tmp', 'w') as f:
         json.dump({'gen': os.path.abspath(a.gen), 'stamp': tree_stamp(a.gen),
                    'live_out': {'%08X' % k: '%x' % v for k, v in sorted(live_out.items())},
-                   'sites': out_sites, 'indirect': out_ind}, f)
+                   'sites': out_sites, 'extra': out_extra, 'indirect': out_ind}, f)
     os.replace(OUT_JSON + '.tmp', OUT_JSON)
 
 

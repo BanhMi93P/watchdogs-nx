@@ -10,7 +10,7 @@
 
 <h1 align=center>Watch Dogs — Nintendo Switch (deko3d)</h1>
 
-<p align=center>Static recompilation of <b>Watch Dogs (Xbox 360, TU1, Title ID <code>555308B7</code>)</b> running natively on Nintendo Switch via <b>ReXGlue</b> and <b>reNut's deko3d backend</b> (<code>watchdogs_nx.nro</code>), built with <b>ARM64 LTO</b> and real <b>on-console Switch PGO</b>.</p>
+<p align=center>Static recompilation of <b>Watch Dogs (Xbox 360, TU4 <code>v0.0.4.6</code>, Title ID <code>555308B7</code>)</b> running natively on Nintendo Switch via <b>ReXGlue</b> and <b>reNut's deko3d backend</b> (<code>watchdogs_nx.nro</code> v1.0.1), built with <b>ARM64 LTO</b> and Batch 4 CPU optimizations.</p>
 
 > [!NOTE]
 > **You need your own copy of the game.** This repository contains no game files, no shaders, and no recompiled code generated from the game. Everything derived from your copy is generated on your own PC when building.
@@ -21,7 +21,7 @@
 
 1. [How to Install](#how-to-install)
 2. [Sphaira 39-Bit NSP Forwarder & 4-Core Unlock](#sphaira-39-bit-nsp-forwarder--4-core-unlock)
-3. [Multi-Disc Setup, Title Update (TU1) & Optional DLC Installer](#multi-disc-setup-title-update-tu1--optional-dlc-installer)
+3. [Multi-Disc Setup, Included Title Update 4 (TU4) & Optional DLC Installer](#multi-disc-setup-included-title-update-4-tu4--optional-dlc-installer)
 4. [Verified File Sizes & Checksums](#verified-file-sizes--checksums)
 5. [Controls (Nintendo Switch)](#controls-nintendo-switch)
 6. [In-Game Settings Menu & Graphics Tuning](#in-game-settings-menu--graphics-tuning)
@@ -36,26 +36,26 @@
 ## How to Install
 
 > [!IMPORTANT]
-> **Required Xbox 360 Game Version:** You must use the matching Xbox 360 retail 2-disc release listed below with **Title Update 1 (TU1)** — other regional/media versions will **not** match the binary addresses:
+> **Required Xbox 360 Game Version:** You must supply the matching Xbox 360 retail 2-disc release listed below — **Title Update 4 (`TU4 v0.0.4.6`) is already included** in the release `Update/` folder, so **no separate Title Update download or installation is required**:
 > - **Title:** `Watch Dogs` — Xbox 360 Retail (`Disc 1` Install Disc + `Disc 2` Play Disc)
 > - **Title ID:** `555308B7`
 > - **Media ID:** `3547CA94`
-> - **Required Title Update:** **Title Update 1 (TU1)** — `tu00000003_00000000` (`555308B7` / `3547CA94`)
+> - **Included Update:** **Title Update 4 (`TU4 v0.0.4.6`)** — pre-bundled in `Update/` (`game.xex`, `patch.dat`, `patch.fat`)
 >
 > Verify your files against [Verified File Sizes & Checksums](#verified-file-sizes--checksums) below.
 
-Copy the release package contents to `sdmc:/switch/watchdogs-nx/`, then copy your extracted Xbox 360 **Watch Dogs** game discs into `disc1/` (install disc) and `disc2/` (play disc) directly beside `watchdogs_nx.nro`, along with Title Update 1 (`Update/`):
+Copy the release package contents (including the pre-bundled `Update/` folder) to `sdmc:/switch/watchdogs-nx/`, then copy your extracted Xbox 360 **Watch Dogs** game discs into `disc1/` (install disc) and `disc2/` (play disc) directly beside `watchdogs_nx.nro`:
 
 ```text
 sdmc:/switch/watchdogs-nx/
-  watchdogs_nx.nro           <- Main Switch executable (ARM64 LTO + on-console PGO)
+  watchdogs_nx.nro           <- Main Switch executable (v1.0.1, ARM64 LTO + Batch 4)
   watchdogs_nx.toml          <- Tuned Nintendo Switch configuration
   deko3d_glsl.bin            <- Pre-translated GLSL shader package (13,964 shaders)
   deko3d_shaders.bin         <- Precompiled Maxwell DKSH shader cache
   deko3d_shaders.bin.idx     <- Precompiled shader cache index
+  Update/                    <- Included TU4 files (game.xex, patch.dat, patch.fat) — no separate install needed
   disc1/                     <- Xbox 360 Disc 1 install disc (installation1/, installation2/, default.xex)
   disc2/                     <- Xbox 360 Disc 2 play disc (game.xex, default.xex, early_loc.xml, ...)
-  Update/                    <- Place raw TU1 STFS package (tu00000003_00000000) or extracted TU1 files (disc001/game.xex)
   dlc/                       <- Optional: place raw Watch Dogs Xbox 360 STFS DLC packages here
 ```
 
@@ -81,14 +81,14 @@ sdmc:/switch/watchdogs-nx/
 
 ---
 
-## Multi-Disc Setup, Title Update (TU1) & Optional DLC Installer
+## Multi-Disc Setup, Included Title Update 4 (TU4) & Optional DLC Installer
 
-Watch Dogs on Xbox 360 ships across two discs plus Title Update 1 (`555308B7`):
+Watch Dogs on Xbox 360 ships across two base discs, and **v1.0.1 includes Title Update 4 (`TU4 v0.0.4.6`, `555308B7`) directly inside `Update/`**:
 
 - **Multi-Disc Mounting (`disc1/` + `disc2/`):** Place Disc 1's install data (`installation1/`, `installation2/`) in `sdmc:/switch/watchdogs-nx/disc1/` and Disc 2 (the play disc containing `game.xex` and `early_loc.xml`) in `sdmc:/switch/watchdogs-nx/disc2/` right beside `watchdogs_nx.nro`. On startup, the runtime automatically mounts `installation1/` and `installation2/` to `\Device\Harddisk0\Partition1`.
-- **Required Title Update (`Update/`):** **Title Update 1 (TU1 — `tu00000003_00000000`, `17.14 MiB`, Title ID `555308B7` / Media ID `3547CA94`)**. Copy either the raw TU1 STFS package (`tu00000003_00000000`) or extracted TU1 files (`disc001/game.xex`) into `sdmc:/switch/watchdogs-nx/Update/`.
+- **Included Title Update 4 (`Update/`):** **TU4 (`v0.0.4.6`)** (`game.xex`, `patch.dat`, `patch.fat`) ships in `sdmc:/switch/watchdogs-nx/Update/`. On boot, the runtime automatically loads `Update/game.xex` and priority-mounts `Update/` ahead of the base disc layers on `\Device\Harddisk0\Partition1` — **no manual Title Update download or STFS extraction is needed**, preventing the Xbox Live Title Update prompt and satisfying the TU4 requirement for Bad Blood and Season Pass.
 - **Supported Optional DLC (`dlc/`):** Copy any raw Xbox 360 STFS DLC packages (**`Watch Dogs - Bad Blood [Part 1]`**, **`Watch Dogs - Bad Blood [Part 2]`**, **`Watch Dogs - Digital Trip Conspiracy!`**, **`Watch Dogs - Season pass`**, **`Watch Dogs - ULC Pack`**) into `sdmc:/switch/watchdogs-nx/dlc/`.
-- **Automatic First-Boot Installer:** On launch, the built-in startup installer (`watchdogs_startup_overlay.cpp`) scans `Update/` and `dlc/`, extracts and verifies all packages, writes the required content headers under `555308B7`, and deletes processed raw STFS files once verified to save SD space (set `watchdogs_keep_stfs = true` to keep source packages).
+- **Automatic First-Boot DLC Installer:** On launch, the built-in startup installer (`watchdogs_startup_overlay.cpp`) skips STFS title updates when built-in TU4 `Update/` is present, scans `dlc/`, extracts and verifies all DLC packages, writes the required content headers under `555308B7`, and deletes processed raw STFS files once verified to save SD space (set `watchdogs_keep_stfs = true` to keep source packages).
 
 ---
 
@@ -102,16 +102,15 @@ Use the tables below to verify that your release files and patched Xbox 360 exec
 
 | File | Size | SHA-256 | MD5 |
 | --- | --- | --- | --- |
-| `watchdogs-nx-v1.0.0.zip` | `308,361,777 B` (`294.08 MiB`) | `c858fac787c68c9641731a1fb0ee467be2de5bf35834aa1586dfeec2044bdab1` | `c898e316ab183e356dd717c1e3f54f61` |
-| `watchdogs_nx.nro` (PGO + LTO) | `185,106,485 B` (`176.53 MiB`) | `6cbe25067bc3ccf4f7690238dec3a36dd28a8d4e7eda8d099f6936edbc05ff93` | `4a752116fec00b020c7ff7d280123d16` |
-| `watchdogs_nx.toml` | `5,725 B` | `8c08c7d27f24a7a28dfeed01b081cafd49c4e5f2bb4312734dcf8b0f09dbefa6` | `42aac9d22e0b09d201bbf0bf4bd0ce16` |
+| `watchdogs_nx.nro` (`v1.0.1`, ARM64 LTO) | `195,317,813 B` (`186.27 MiB`) | `2dea481b10f2816fb7adbfb61e8ac9a83061e7e0055ed28e5d78395f62764825` | `1ea5bb2c01b920bfd0e526ea4f0cfad5` |
+| `watchdogs_nx.toml` | `5,725 B` | `44f1262c088914cd9e1190dd216edf248bf673302622ffa2946b5c104312cdc6` | `da1de1720158c80b9af5aac736a080e2` |
 | `deko3d_glsl.bin` (`13,964` shaders) | `59,325,792 B` (`56.58 MiB`) | `549e5c67e3211c3f5c06be889c2a9615f7330ab21efa0754006883e18bf78bb2` | `0cfe1c84cc8860120b5766b1c64bbccf` |
 | `deko3d_shaders.bin` (Maxwell DKSH) | `556,632,888 B` (`530.85 MiB`) | `81240b2bb22b07d83d3b0f3817116f116d40b91032933f499a8b357df15b5a24` | `b68eed2e1ee8a84ef64379bece21a590` |
 | `deko3d_shaders.bin.idx` | `778,704 B` (`0.74 MiB`) | `a608fcb8d214109f1b4f9a4f340164bb39b17370557deeb650acc777c4754fd8` | `1d18bed77aefbd22c6d4ab29f393f375` |
 
 </div>
 
-### Tested Base Executables (`disc1/`, `disc2/`) & Required Title Update (`Update/`)
+### Tested Base Executables (`disc1/`, `disc2/`) & Included Title Update 4 (`Update/`)
 
 <div align="center">
 
@@ -120,8 +119,9 @@ Use the tables below to verify that your release files and patched Xbox 360 exec
 | `disc2/game.xex` | Base Disc 2 (`555308B7` / `3547CA94`) | `13,598,720 B` (`12.97 MiB`) | `2a003e7cd7e06b2da2d8faf371dff24e404c37ca5705cc196a61c03f242cd0c9` | `10ae5e367d124ba68ae89b1828519457` |
 | `disc2/default.xex` | Base Disc 2 Launcher (`555308B7`) | `2,007,040 B` (`1.91 MiB`) | `a0e77d0a69f76ba2150777a3834f04e08c4f78285a48c9384b5a53353d91dc83` | `09bc76475f03b771c838a033d0957c62` |
 | `disc1/default.xex` | Base Disc 1 Installer (`555308B7`) | `2,007,040 B` (`1.91 MiB`) | `ec2a2e0507d1bd882625150dce0b4ab13fcfc6647ef5a48f7f37deb4acd34d81` | `e51379f2c3c9a99994b7f9e21a836f2f` |
-| `Update/tu00000003_00000000` | Title Update 1 (`555308B7` / `3547CA94`) | `17,977,344 B` (`17.14 MiB`) | `5ac790737c6f34520ad04eeaa796d76f5f1a927c2a76e88fbd82dcd449ca8efe` | `5875a90eceaff42271def4f8ab25c055` |
-| `Update/disc001/game.xex` | Extracted TU1 Patched Executable (`555308B7`) | `13,619,200 B` (`12.99 MiB`) | `10317dbc0ef008f29fd820ed4e5a16442922848efc1257c6d4f8f7fd6a064c59` | `1da53e68583be32d10ad92a677cc2d8d` |
+| `Update/game.xex` | Included TU4 `v0.0.4.6` (`555308B7` / `54A95DF1`) | `13,891,584 B` (`13.25 MiB`) | `02e589e369f7d7bb25023d7e2f4fca8f1fc9de47a16f2b1fe2b38622a1c681e0` | `779da49a569be22ebc29079cbc4b02ab` |
+| `Update/patch.dat` | Included TU4 Patch Data | `15,545,720 B` (`14.83 MiB`) | `f95637ac1b8281770568fcfdb3059c6e280fd72e9b1f13132499df9a8062c344` | `9f0ba8701f95178f8c8b344fc5802d17` |
+| `Update/patch.fat` | Included TU4 Patch Index | `14,404 B` | `7f47200acbd4aae7d80944d414bea93e19c087c1420435ce44c0c1f0b4079f65` | `c79c33023030500a59268346eeaa481a` |
 
 </div>
 
@@ -214,23 +214,23 @@ Higher GPU and RAM clocks on Switch often require **Nintendo Switch OC Suite / E
 
 ## How It Works
 
-- **Static Recompilation with ARM64 LTO + On-Console Switch PGO:** [ReXGlue](https://github.com/rexglue/rexglue-sdk) statically recompiles **Watch Dogs TU1 (`game.xex`)** into C++ compiled with **ARM64 LTO**, **`359`** register-localized hot functions (`10` curated + `349` bulk in-place), **Port 755 Game-Code Batch 3** (`dot_merge.py` matrix/dot-product NEON merges, `vec_unaligned_loads.py`, 8-byte `byte_loops.py`, single-pair `ldxr`/`stxr` `interlocked.py`, and `card_groups.py`), and **profile-guided optimization trained directly on Switch hardware** (`894` merged `.gcda` files covering game code, GPU backend, and SDK with `0` coverage mismatches).
+- **Static Recompilation with ARM64 LTO & Batch 4 CPU Optimizations:** [ReXGlue](https://github.com/rexglue/rexglue-sdk) statically recompiles **Watch Dogs TU4 (`game.xex`, `v0.0.4.6`)** (`169,554` functions, `0` veneers) into C++ compiled with **ARM64 LTO**, **`318`** register-localized hot functions (`11` curated + `307` bulk across `12` shards), **Port 755 Game-Code Batch 3** (`dot_merge.py`, `vec_unaligned_loads.py`, `byte_loops.py`, `interlocked.py`, `card_groups.py`), and **Batch 4 (`Ports 762 & 764–766`)** (`RexQuietCardMark`, `SemaphoreWord` direct futex wait/wake, shared indirect call trampolines + `2048`-entry function table, `late_forms.py` 64-bit stack range annotations across `128,159` forms, `tiny_calls.py` inlining, quiet text loops, inline `memcpy`/`memset`, and hidden symbol visibility).
 - **Disrupt Engine Native Hooks & Kernels:** Hand-written ARM64/NEON kernels (`watchdogs_hand_natives.h`, `watchdogs_wave38_natives.cpp`) for LZX decompression and hot inner loops, paired with native `CRenderConfig`, `CRealtreeConfig`, `CEngineConfig::CPhysicConfig`, `CTrafficConfig`, and `CCivilianOptimizationSettings` tuning (`device.cpp`).
 - **deko3d GPU Backend & Real Occlusion Queries:** Ships with `13,964` pre-translated GLSL shaders (`deko3d_glsl.bin`) and precompiled Maxwell microcode (`deko3d_shaders.bin`) with `0` runtime `uam` stalls, hardware GPU occlusion queries timed via direct `cntpct_el0` reads (`OcclusionNowNs`), `rr6_frames_ahead = 2` render pipelining, and zero-overhead `< 8 KB` stream checks in `SameAsProven`.
-- **4-Core Horizon Scheduling:** Pins `Main XThread` to Core `0` and `renut render` to Core `1`, while unlocking Disrupt worker threads (`@838CA2A8=0xF@2`), streaming (`@83939668`/`@839396C8=0xE@3`), and `rnbg ring cleaner=0xE@2` across free CPU headroom without stealing priority from Main/Render.
+- **4-Core Horizon Scheduling:** Pins `Main XThread` to Core `0` and `renut render` to Core `1`, while unlocking Disrupt worker threads (`@83955598=0xF@2`), streaming (`@839C48F0`/`@839C4950=0xE@3`), and `rnbg ring cleaner=0xE@2` across free CPU headroom without stealing priority from Main/Render.
 
 ---
 
 ## Build
 
-Requires Windows with LLVM Clang, Visual Studio Build Tools, [devkitPro](https://devkitpro.org) (`devkitA64`, `libnx`, `deko3d`), Python 3.11+, and your own legally obtained Xbox 360 copy of Watch Dogs (TU1). See [docs/building.md](docs/building.md) and [tools/build_switch_watchdogs.ps1](tools/build_switch_watchdogs.ps1) for full build details.
+Requires Windows with LLVM Clang, Visual Studio Build Tools, [devkitPro](https://devkitpro.org) (`devkitA64`, `libnx`, `deko3d`), Python 3.11+, and your own legally obtained Xbox 360 copy of Watch Dogs (plus TU4 `game.xex`). See [docs/building.md](docs/building.md) and [tools/build_switch_watchdogs.ps1](tools/build_switch_watchdogs.ps1) for full build details.
 
 <div align="center">
 
 | Folder | Contents |
 | --- | --- |
-| `app/` | Watch Dogs runtime hooks, Disrupt Engine config & native kernels, multi-disc / TU1 / DLC startup installer, game menu, reNut deko3d renderer, and codegen configs |
-| `sdk/` | ReXGlue SDK with the Nintendo Switch (Horizon OS) layer, PPC intrinsics (`byte_loops.h`, `interlocked.h`, `vec_matrix.h`, `vec_unaligned_loads.h`), and codegen |
+| `app/` | Watch Dogs runtime hooks, Disrupt Engine config & native kernels, multi-disc / TU4 / DLC startup installer, game menu, reNut deko3d renderer, and codegen configs |
+| `sdk/` | ReXGlue SDK with the Nintendo Switch (Horizon OS) layer, PPC intrinsics (`byte_loops.h`, `interlocked.h`, `vec_matrix.h`, `vec_unaligned_loads.h`, `semaphore_word.h`), and codegen |
 | `tools/` | Switch LTO/PGO build script (`build_switch_watchdogs.ps1`), post-codegen optimization passes (`post_codegen.py`), `pgo_merge.py`, and shader tools |
 | `docs/` | Porting notes, build guide, and renderer references |
 
@@ -240,8 +240,8 @@ Requires Windows with LLVM Clang, Visual Studio Build Tools, [devkitPro](https:/
 
 ## Contributors
 
-- **[BanhMi93P](https://github.com/BanhMi93P)** — Watch Dogs Nintendo Switch port, Disrupt Engine tuning & native hooks, multi-disc / TU1 / DLC installer, Switch LTO/PGO builds, and console benchmarking.
-- **[ChanseyIsTheBest](https://github.com/ChanseyIsTheBest)** — [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base) (Renut deko3d renderer, universal Xbox 360/Switch fixes, post-codegen & Port 755 game-code optimizations, and Switch PGO/LTO pipeline).
+- **[BanhMi93P](https://github.com/BanhMi93P)** — Watch Dogs Nintendo Switch port, TU4 migration & `Update/` VFS integration, Disrupt Engine tuning & native hooks, multi-disc / DLC installer, Switch LTO/PGO builds, and console benchmarking.
+- **[ChanseyIsTheBest](https://github.com/ChanseyIsTheBest)** — [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base) (Renut deko3d renderer, universal Xbox 360/Switch fixes, post-codegen & Port 755 / Batch 4 Ports 762 & 764–766 game-code optimizations, and Switch PGO/LTO pipeline).
 - **[StevensND](https://github.com/StevensND)** — Switch CPU/GPU performance optimizations adapted from [nfsmw-nx](https://github.com/StevensND/nfsmw-nx) (4-core thread mask scheduling, direct small-range `SameAsProven` hashing, direct `cntpct_el0` timing, and on-console PGO tuning workflow).
 
 ### Upstream Projects & Libraries
@@ -255,6 +255,6 @@ Requires Windows with LLVM Clang, Visual Studio Build Tools, [devkitPro](https:/
 
 ## Legal
 
-This project has no affiliation with Ubisoft, Microsoft, or Nintendo. This repository contains **no game files, no decrypted executables, no copyrighted assets, and no recompiled game code**. Users must supply their own legally obtained copy of Watch Dogs for Xbox 360 (plus TU1). Running homebrew on Nintendo Switch requires custom firmware; you are solely responsible for how you use it.
+This project has no affiliation with Ubisoft, Microsoft, or Nintendo. This repository contains **no game files, no decrypted executables, no copyrighted assets, and no recompiled game code**. Users must supply their own legally obtained copy of Watch Dogs for Xbox 360. Running homebrew on Nintendo Switch requires custom firmware; you are solely responsible for how you use it.
 
 Source code is licensed under **GPL-3.0** ([LICENSE](LICENSE)); the SDK retains its **BSD-3-Clause** license and shader tools keep **MIT** licensing (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).

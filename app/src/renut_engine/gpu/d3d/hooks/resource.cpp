@@ -4,7 +4,7 @@
  *          N&B's D3D (d3d_native.h).
  *
  * Surfaces are the renderer's records, with EDRAM allocated by a port of
- * D3D's allocator (sub_8264A160 / MarkBits). The other resources D3D creates
+ * D3D's allocator (sub_82EA3678 / MarkBits). The other resources D3D creates
  * (CreateTexture, CreateVertexBuffer, CreateIndexBuffer, the level surfaces
  * and volumes) get their headers from the records heap and their data from
  * the guest physical heap, where N&B's XMemAlloc would put them (its physical
@@ -58,7 +58,7 @@ using namespace renut::gpu;
 // memory of resources N&B's code allocated itself.
 // katamari-nx: Beautiful Katamari's XMemFree is sub_824CAB98 (the hardware-device init frees with
 // `lis r4,0xB1800000; li r3,0; bl` to it where N&B's calls sub_822089F0).
-REX_IMPORT(__imp__sub_824CAB98, GameXMemFree, void(u32, u32));
+REX_IMPORT(__imp__sub_824DAA98, GameXMemFree, void(u32, u32));
 // The kernel's physical memory, as XPhysicalAlloc / XPhysicalFree use it.
 REX_IMPORT(__imp__MmAllocatePhysicalMemoryEx, MmAllocatePhysicalMemoryEx,
            u32(u32, u32, u32, u32, u32, u32));
@@ -160,7 +160,7 @@ void FreeHeader(u32 va) {
 // the alignment from bits 24-27, the protection from bits 28-29), then
 // XPhysicalAlloc (0x826F1FB8), which asks the kernel. 0 on failure.
 #if !defined(WATCHDOGS_RENUT_HOOKS)
-constexpr u32 kGameNoLargePagesVa = 0x8315DFE0;  // XPhysicalAlloc drops MEM_LARGE_PAGES while set
+constexpr u32 kGameNoLargePagesVa = 0x831E76F8;  // XPhysicalAlloc drops MEM_LARGE_PAGES while set
 #endif
 
 u32 AllocPhysical(u32 size, u32 attributes) {
@@ -192,7 +192,7 @@ void FreePhysical(u32 va) {
 
 // The GPU format table (word_82005200): per D3D format low 6 bits, bits per
 // pixel in the low byte, flags in the high one.
-constexpr u32 kFormatTable = 0x8200C7D0;  // Watch Dogs TU1 format table
+constexpr u32 kFormatTable = 0x8200C7D0;  // Watch Dogs TU4 format table
 
 u16 FormatTableEntry(u32 format) {
   const auto *table = GuestPtr<const be_u16>(kFormatTable);
@@ -208,7 +208,7 @@ std::atomic<u32> g_wd_hiz_owner{0};
 inline u32 LoadHiZOwner() { return g_wd_hiz_owner.load(std::memory_order_acquire); }
 inline void StoreHiZOwner(u32 v) { g_wd_hiz_owner.store(v, std::memory_order_release); }
 #else
-constexpr u32 kHiZOwnerVa = 0x8315E830;
+constexpr u32 kHiZOwnerVa = 0x831DE0F0;
 inline u32 LoadHiZOwner() {
   const auto *p = GuestPtr<const be_u32>(kHiZOwnerVa);
   return p ? u32(*p) : 0;
@@ -1822,8 +1822,8 @@ u32 AddRefResource(u32 resource) {
 
 } // namespace renut::gpu::native
 
-// Watch Dogs TU1 (XDK 2.0.21256.16384): D3DResource_Destroy releases host resource tracking.
-WD_RENUT_HOOK_RAW(sub_82414BC0) {  // D3DResource_Destroy
+// Watch Dogs TU4 (XDK 2.0.21256.16384): D3DResource_Destroy releases host resource tracking.
+WD_RENUT_HOOK_RAW(sub_82424BF8) {  // D3DResource_Destroy
   const u32 resource = ctx.r3.u32;
   ReleaseCommandBuffer(resource);
   render_thread::Queue([resource] {
@@ -1834,5 +1834,5 @@ WD_RENUT_HOOK_RAW(sub_82414BC0) {  // D3DResource_Destroy
   });
   ForgetInPlaceShader(resource);
   ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
-  __imp__sub_82414BC0(ctx, base);
+  __imp__sub_82424BF8(ctx, base);
 }

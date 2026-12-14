@@ -3,7 +3,7 @@
  * @brief   N&B's D3D state-setting calls, natively (see d3d_native.h).
  *
  * The render and sampler state setters are the functions of N&B's state
- * tables (off_82E506F0, 101 render states; off_82E50BD0, 20 sampler states:
+ * tables (off_82B454F0, 101 render states; off_82E50BD0, 20 sampler states:
  * getter, setter, default), each ported from its disassembly. The rest are
  * D3DDevice_Set* and the CDevice internals they share. Their register
  * packets, which N&B's D3D writes into the ring, are left out.
@@ -32,7 +32,7 @@ constexpr u32 kPendingStates = 2;   // the register packets
 constexpr u32 kPendingFetch = 3;    // fetch constants, tessellation, points
 constexpr u32 kPendingMisc = 4;     // m_MiscPacket and friends
 
-// Render state storage in the CDevice-private area (Watch Dogs TU1 XDK 21256).
+// Render state storage in the CDevice-private area (Watch Dogs TU4 XDK 21256).
 constexpr u32 kBlendState = 0x2FF8;       // D3D blend: src 0-4, op 5-7, dest 8-12, alpha at 16+
 constexpr u32 kBlendFlags = 0x2FFC;       // 31 blend enable, 30 separate alpha, HiZ fields
 constexpr u32 kScissorTestEnable = 0x3000;
@@ -799,8 +799,8 @@ constexpr SamplerStateFn kSamplerStateFns[kSamplerStates] = {
 };
 
 // N&B's state tables: {getter, setter, default} per state.
-constexpr u32 kRenderStateTable = 0x83FF0930;   // Watch Dogs TU1 (sub_824DF9B0)
-constexpr u32 kSamplerStateTable = 0x83FF0DF0;  // Watch Dogs TU1 (sub_824DF9B0)
+constexpr u32 kRenderStateTable = 0x84082708;   // Watch Dogs TU4 (sub_824EF8B0)
+constexpr u32 kSamplerStateTable = 0x84082BC8;  // Watch Dogs TU4 (sub_824EF8B0)
 constexpr u32 kTextureSamplers = 26;
 
 u32 TableWord(u32 table, u32 index, u32 field) {
@@ -1750,7 +1750,7 @@ namespace {
 
 // Per D3DFORMAT (low 6 bits) its format description; 0xF00 marks a float
 // depth format (word_82005200).
-constexpr u32 kFormatTable = 0x8200C7D0;  // Watch Dogs TU1 format table
+constexpr u32 kFormatTable = 0x8200C7D0;  // Watch Dogs TU4 format table
 // The register packets between RB_COPY_CONTROL and RB_COPY_DEST_INFO.
 constexpr u32 kCopyControl = 0x2A18;
 constexpr u32 kCopyDestInfo = 0x2A24;

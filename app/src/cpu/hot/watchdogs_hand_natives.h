@@ -79,7 +79,7 @@ namespace wd_detail {
 
 // sub_838C7698 - XDK short/medium memcpy: r3 = dst, r4 = src, r5 = n.
 // Unlike sub_838C7210 (memcpy_large), does NOT store r3 at -8(r1) and leaves r3 untouched.
-namespace n_838C7698 {
+namespace n_83952C98 {
 
 template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
@@ -109,7 +109,7 @@ template <class S>
 
 // sub_838CB050 - XDK ASCII _stricmp: r3 = s1, r4 = s2; returns (int64_t)diff in r3.
 // Note: checks c2 == 0 BEFORE lowercasing c1 ("A" vs "" returns 'A', not 'a').
-namespace n_838CB050 {
+namespace n_83956330 {
 
 template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
@@ -148,7 +148,7 @@ template <class S>
 
 // sub_83507AE0 - Lehmer hash bucket lookup:
 // r3 = out_pair ({table, node} or {0, 0}), r4 = table, r5 = key_ptr.
-namespace n_83507AE0 {
+namespace n_828229C0 {
 
 template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
@@ -189,7 +189,7 @@ template <class S>
 
 // sub_82525948 - Buffer resize/alloc (via sub_82522F00) + fill n bytes:
 // r3 = obj, r4 = fill_byte, r5 = n; calls sub_82522F00(obj, obj->size + obj->extra) then memsets dst[0..n).
-namespace n_82525948 {
+namespace n_82532B00 {
 
 template <class C, class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
@@ -217,8 +217,8 @@ template <class C, class S>
   ctx.r4.u64 = uint64_t(wd_detail::Load32(base, obj + 4u) + wd_detail::Load32(base, obj));
   ctx.r30.u64 = fill;
   ctx.r31.u64 = n;
-  ctx.lr = 0x82525974u;
-  C::sub_82522F00(ctx, base, s);
+  ctx.lr = 0x82532B2Cu;
+  C::sub_8252F190(ctx, base, s);
   if (s.Stopped()) {
     ctx.r1.u32 = r1_orig;
     ctx.r30.u64 = saved_r30;
@@ -264,7 +264,7 @@ template <class C, class S>
 
 // sub_824246A8 - Lock-free pool pop: r3 = pool (16-byte aligned), r4 = optional out_count_ptr.
 // Avoids bouncing 16 bytes through guest stack -32(r1) with store cards and eliminates dummy stdcx/lwarx CAS writes.
-namespace n_824246A8 {
+namespace n_82434650 {
 
 template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
@@ -320,7 +320,7 @@ template <class S>
 
 // sub_8251FD50 - Lock-free pool push: r3 = pool, r4 = node_off, r5 = slot_off, r6 = inc_count.
 // Uses atomic release store for next[slot_off] and a single 64-bit CAS without guest stack bounce.
-namespace n_8251FD50 {
+namespace n_8252B8F8 {
 
 template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
@@ -410,8 +410,8 @@ template <bool kInterleave, class C, class S>
   ctx.r3.u64 = frame + 80u;
   ctx.r4.u64 = obj;
   ctx.r5.u64 = total_floats;
-  ctx.lr = kInterleave ? 0x8398BAFCu : 0x8398BBC4u;
-  C::sub_839863F0(ctx, base, s);
+  ctx.lr = kInterleave ? 0x83A16594u : 0x83A1665Cu;
+  C::sub_83A10F28(ctx, base, s);
   auto restore = [&] {
     ctx.r1.u32 = r1_orig;
     ctx.r28.u64 = s28;
@@ -600,8 +600,8 @@ template <bool kInterleave, class C, class S>
       ctx.r3.u64 = buf_a;
       ctx.r4.u64 = buf_tmp;
       ctx.r5.u64 = bytes;
-      ctx.lr = kInterleave ? 0x8398BB6Cu : 0x8398BC34u;
-      C::sub_83A64520(ctx, base, s);
+      ctx.lr = kInterleave ? 0x83A16604u : 0x83A166CCu;
+      C::sub_83AEEEE0(ctx, base, s);
       if (s.Stopped()) {
         restore();
         return true;
@@ -622,14 +622,14 @@ template <bool kInterleave, class C, class S>
 
 }  // namespace audio_deint
 
-namespace n_8398BAB8 {
+namespace n_83A16550 {
 template <class C, class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
   return audio_deint::TransposeAudio<true, C, S>(ctx, base, s);
 }
 }  // namespace n_8398BAB8
 
-namespace n_8398BB80 {
+namespace n_83A16618 {
 template <class C, class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
   return audio_deint::TransposeAudio<false, C, S>(ctx, base, s);
@@ -638,7 +638,7 @@ template <class C, class S>
 
 // sub_8241A750 - XDK vectorized XMemSet: r3 = dst, r4 = fill_byte, r5 = n.
 // Saves r29-r31 & lr at [r1-32, r1-4), leaves r3/r29/r30/r31 untouched, fills [dst, dst+n) with r4.u8.
-namespace n_8241A750 {
+namespace n_8242A788 {
 
 template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
@@ -954,14 +954,14 @@ template <bool kPcm16, class S>
 
 }  // namespace wd_audio_mix
 
-namespace n_839414D8 {
+namespace n_839CC760 {
 template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
   return wd_audio_mix::Run<false, S>(ctx, base, s);
 }
 }  // namespace n_839414D8
 
-namespace n_839437E0 {
+namespace n_839CEA68 {
 template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
   return wd_audio_mix::Run<true, S>(ctx, base, s);
@@ -1270,14 +1270,14 @@ template <class S>
 
 }  // namespace wd_audio_mix_6ch
 
-namespace n_83940CD0 {
+namespace n_839CBF58 {
 template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
   return wd_audio_mix_6ch::RunMono<S>(ctx, base, s);
 }
 }  // namespace n_83940CD0
 
-namespace n_839410E0 {
+namespace n_839CC368 {
 template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
   return wd_audio_mix_6ch::RunStereo<S>(ctx, base, s);
@@ -1285,7 +1285,7 @@ template <class S>
 }  // namespace n_839410E0
 
 // Wave 31: IEEE 802.3 CRC32 (poly 0xEDB88320, LUT @ 0x83FF27A0) using ARMv8 hardware crc32 instructions.
-namespace n_82545200 {
+namespace n_82555478 {
 template <class S>
 [[gnu::always_inline]] inline bool Compute(uint8_t* base, uint32_t ptr, int32_t len, S& s, uint64_t& out_r3) {
   if (!On(kWdHashLookup)) [[unlikely]] return false;
@@ -1340,7 +1340,7 @@ template <class S>
 }  // namespace n_82545200
 
 // Wave 31: XDK memmove (234 direct callers; replaces scalar backward overlap loop with std::memmove).
-namespace n_838C82D0 {
+namespace n_839535C0 {
 template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
   if (!On(kMemcpy)) [[unlikely]] return false;
@@ -1361,7 +1361,7 @@ template <class S>
 }  // namespace n_838C82D0
 
 // Wave 31: 128-byte unaligned VMX block copy loop (#28 in hot_functions.txt).
-namespace n_838EFB80 {
+namespace n_8397AE50 {
 template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
   if (!On(kMemcpy)) [[unlikely]] return false;
@@ -1392,7 +1392,7 @@ template <class S>
 
 // Wave 32: Stereo interleaved int16 -> float32 fixed-point 32.32 linear resampler (sub_839479D0).
 // Eliminates 16 VectorMaskL shuffle-table loads + 80 ctx reg spills per 8 stereo frames on XT@83939668.
-namespace n_839479D0 {
+namespace n_839D2B18 {
 template <class S>
 [[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
   if (!On(kWdAudioMix)) [[unlikely]] return false;
@@ -1472,7 +1472,7 @@ template <class S>
 }  // namespace n_839479D0
 
 // Wave 32: 6-channel (5.1) interleaved float32 linear resampler with history buffer (sub_83945010).
-namespace n_83945010 {
+namespace n_839D0158 {
 template <class S>
 [[gnu::always_inline]] inline bool Run(PPCContext& __restrict ctx, uint8_t* base, uint32_t state_va, S& s) {
   if (!On(kWdAudioMix)) [[unlikely]] return false;
@@ -1625,7 +1625,7 @@ template <class S>
 // ============================================================================
 
 // Wave 33: XMemCpy (sub_838E3810; 43+ callers incl. audio n_8392A218/n_8392B900 & streaming).
-namespace n_838E3810 {
+namespace n_8396EAE0 {
 template <class S>
 [[gnu::always_inline]] inline bool Run(uint8_t* base, uint32_t dst, uint32_t src, uint32_t len, S& s) {
   if (!On(kMemcpy)) [[unlikely]] return false;
@@ -1658,7 +1658,7 @@ template <class S>
 // Wave 33: Pure-leaf AABB-vs-Frustum visibility test (sub_8241F768; inlined in n_8241F828.h).
 
 // Wave 33: Pure-leaf LZ77/deflate longest_match (sub_82424E48, Rank #2 overall; inlined in n_82424F90 & n_82425208).
-namespace n_82424E48 {
+namespace n_82434DF0 {
 template <class S>
 [[gnu::always_inline]] inline bool Run(uint8_t* base, uint32_t s_va, uint32_t cur_match, uint32_t chain_len, S& s) {
   if (!On(kWdHashLookup)) [[unlikely]] return false;
@@ -1745,7 +1745,7 @@ template <class S>
 }  // namespace n_82424E48
 
 // Wave 33: Pure-leaf binary search over sorted 8-byte {BE u16 key, ...} entries (sub_836ED278, Rank #61).
-namespace n_836ED278 {
+namespace n_8377A9B8 {
 template <class S>
 [[gnu::always_inline]] inline bool Compute(uint8_t* base, uint32_t table_va, uint32_t key_va, uint32_t idx, S& s,
                                            uint64_t& out_r3) {
@@ -1787,7 +1787,7 @@ template <class S>
 }  // namespace n_836ED278
 
 // Wave 33: Entity/asset CRC32 + binary-search lookup (sub_836ED490, Rank #6 overall; inlined in n_836FBBD8.h).
-namespace n_836ED490 {
+namespace n_8377ABD0 {
 template <class S>
 [[gnu::always_inline]] inline bool Compute(uint8_t* base, uint32_t table_va, uint64_t key64, uint32_t field_idx,
                                            uint32_t out_va, S& s, uint64_t& out_r3) {
@@ -2131,7 +2131,7 @@ template <bool kAligned, class S>
 }
 }  // namespace wd_lzx
 
-namespace n_838F91D0 {
+namespace n_839844A0 {
 template <class S>
 [[gnu::always_inline]] inline bool Compute(uint8_t* base, uint32_t ctx_va, int32_t bufpos, int32_t amount, S& s,
                                            uint64_t& out_r3) {
@@ -2144,7 +2144,7 @@ template <class S>
 }
 }  // namespace n_838F91D0
 
-namespace n_838F8A68 {
+namespace n_83983D38 {
 template <class S>
 [[gnu::always_inline]] inline bool Compute(uint8_t* base, uint32_t ctx_va, int32_t bufpos, int32_t amount, S& s,
                                            uint64_t& out_r3) {
@@ -2159,7 +2159,7 @@ template <class S>
 
 // Wave 36: AABB vs N-Plane frustum/occluder hull test (sub_836C1520, pure leaf; bitwise identical to n_836C1520.h).
 // Returns 0 = inside all planes, 1 = intersects >=1 plane, 2 = outside >=1 plane (early exit).
-namespace n_836C1520 {
+namespace n_837497A0 {
 template <class S>
 [[gnu::always_inline]] inline bool Compute(PPCContext& __restrict ctx, uint8_t* base, uint32_t min_va,
                                            uint32_t max_va, uint32_t planes_va, uint32_t count, S& s,
@@ -2271,7 +2271,7 @@ template <class S>
 
 // Wave 36: AABB vs Frustum visibility test (sub_8241F768, pure leaf; bitwise identical to n_8241F768.h).
 // Returns 1 = visible (not culled by any plane), 0 = culled (dot(n_vertex, plane) > 0 for at least one plane).
-namespace n_8241F768 {
+namespace n_8242F798 {
 template <class S>
 [[gnu::always_inline]] inline bool Compute(PPCContext& __restrict ctx, uint8_t* base, uint32_t frustum_va,
                                            uint32_t aabb_va, S& s, uint64_t& out_r3) {
@@ -2355,7 +2355,7 @@ template <class S>
 }  // namespace n_8241F768
 
 // Wave 46: Multi-channel Direct Form I Biquad IIR audio filter (sub_8396EA28, 25% of XT@83939668).
-namespace n_8396EA28 {
+namespace n_839F9728 {
 template <class S>
 [[gnu::always_inline]] inline bool Run(PPCContext& __restrict ctx, uint8_t* base, uint32_t filt_va,
                                        uint32_t buf_va, S& s) {

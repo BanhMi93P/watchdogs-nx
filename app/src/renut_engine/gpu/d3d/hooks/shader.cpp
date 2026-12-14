@@ -1146,7 +1146,7 @@ void D3DVertexShader_Bind_hook(u32 shader_va, u32 declaration_va, mapped_u32 str
 
 } // namespace
 
-// Watch Dogs TU1 shader & vertex declaration hooks (XDK 2.0.21256.16384)
+// Watch Dogs TU4 shader & vertex declaration hooks (XDK 2.0.21256.16384)
 namespace {
 
 void RegisterGuestDeclaration(u32 declaration_va, const GuestVertexElement *elements) {
@@ -1165,31 +1165,31 @@ void RegisterGuestDeclaration(u32 declaration_va, const GuestVertexElement *elem
 }  // namespace
 
 // void XGRegisterVertexShader(D3DVertexShader*, void *pPhysicalPart) [sub_824D74A8]
-WD_RENUT_HOOK_RAW(sub_824D74A8) {
+WD_RENUT_HOOK_RAW(sub_824E73A8) {
   const u32 shader = ctx.r3.u32, physical = ctx.r4.u32;
   {
     ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
-    __imp__sub_824D74A8(ctx, base);
+    __imp__sub_824E73A8(ctx, base);
   }
   RegisterGuestShader(shader, physical, false);
 }
 
 // void XGRegisterPixelShader(D3DPixelShader*, void *pPhysicalPart) [sub_824D6FB0]
-WD_RENUT_HOOK_RAW(sub_824D6FB0) {
+WD_RENUT_HOOK_RAW(sub_824E6EB0) {
   const u32 shader = ctx.r3.u32, physical = ctx.r4.u32;
   {
     ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
-    __imp__sub_824D6FB0(ctx, base);
+    __imp__sub_824E6EB0(ctx, base);
   }
   RegisterGuestShader(shader, physical, true);
 }
 
 // D3DVertexDeclaration *D3DDevice_CreateVertexDeclaration(const D3DVERTEXELEMENT9*) [sub_824D7168]
-WD_RENUT_HOOK_RAW(sub_824D7168) {
+WD_RENUT_HOOK_RAW(sub_824E7068) {
   const u32 elements_va = ctx.r3.u32;
   {
     ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
-    __imp__sub_824D7168(ctx, base);
+    __imp__sub_824E7068(ctx, base);
   }
   const u32 declaration = ctx.r3.u32;
   if (const auto *elements = declaration ? GuestPtr<const GuestVertexElement>(elements_va) : nullptr)
@@ -1198,13 +1198,13 @@ WD_RENUT_HOOK_RAW(sub_824D7168) {
 
 // void D3DVertexShader_Bind(D3DVertexShader *pShader, DWORD Flags,
 //     D3DVertexDeclaration *pDecl, const DWORD *pStreamStrides, D3DPixelShader *pPixelShader) [sub_824D1BA8]
-WD_RENUT_HOOK_RAW(sub_824D1BA8) {
+WD_RENUT_HOOK_RAW(sub_824E1AA8) {
   const u32 shader_va = ctx.r3.u32;
   const u32 declaration_va = ctx.r5.u32;
   const u32 strides_va = ctx.r6.u32;
   {
     ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
-    __imp__sub_824D1BA8(ctx, base);
+    __imp__sub_824E1AA8(ctx, base);
   }
 
   const auto *words = declaration_va ? GuestPtr<const be_u32>(declaration_va) : nullptr;

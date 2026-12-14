@@ -64,6 +64,37 @@ MACROS = MARKER + '''
 #define REX_CARD(ea) ((void)0)
 #elif defined(REX_NX_CENSUS_ON)  // blur-nx (2026-11-13, near-exact #38's census: card marks of the generated tree)
 #define REX_CARD(ea) ((void)(REX_NX_CENSUS(25), *(u8*)(base + ((u32)(ea) >> 12)) = 0))
+#elif defined(REX_CARD_BIT_TEST)  // renut-ultimate batch 4 (ideas 234, 245, 247): sign-bit test + RexQuietCardMark
+#if defined(__SWITCH__) && !defined(REX_QUIET_CARDS)
+extern "C" __attribute__((visibility("hidden"))) unsigned char rex_card_groups[];
+#endif
+#ifndef REX_CARD_WINDOW_CHECK
+#if defined(REX_CARD_WINDOW_LOOK)
+extern "C" void RexCardWindowStore(unsigned ea) noexcept;
+#define REX_CARD_WINDOW_CHECK(ea) ((void)(((u32)(ea) >> 24) == 0x7Fu ? RexCardWindowStore(ea) : (void)0))
+#else
+#define REX_CARD_WINDOW_CHECK(ea) ((void)0)
+#endif
+#endif
+[[gnu::always_inline]] static inline void rex_card_direct_g_(uint8_t* base_, u32 ea) {
+  REX_CARD_WINDOW_CHECK(ea);
+  if (int32_t(ea) < 0) {
+    u8* const card = (u8*)(base_ + (uint64_t(ea) >> 12));
+    if (__builtin_expect(*(volatile const u8*)card != 0, 0)) {
+#if defined(__SWITCH__)
+#if defined(REX_QUIET_CARDS)
+      __asm__ volatile("adr x17, 1f\\n\\tb RexQuietCardMark_%w0\\n1:" : : "r"(ea), "m"(*(const unsigned char(*)[])base_) : "x17");
+#else
+      *(volatile u8*)card = 0;
+      __asm__ volatile("dmb ishst\\n\\tstrb wzr, [%0, %1]" : : "r"(rex_card_groups), "r"((uintptr_t)(ea >> 18)));
+#endif
+#else
+      *card = 0;
+#endif
+    }
+  }
+}
+#define REX_CARD(ea) rex_card_direct_g_(base, (u32)(ea))
 #elif defined(REX_CARD_VIEWS_ONLY)
 // blur-nx (2026-11-13, with near-exact #38; exact): the copies' rule (cpu/banjo_hot_prelude.h, VS-11 / VS-12 of
 // 2026-11-11) for the generated tree too: only the pages whose cards Renut reads (its views 0xA0000000 and up and

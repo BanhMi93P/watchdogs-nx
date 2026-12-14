@@ -120,6 +120,21 @@ _reg_liveness = None
 CALL_SKIPPED = [0, 0, 0, 0]  # (call sites with a store left out, stores left out; the same at indirect calls)
 
 
+# renut-ultimate (2026-12-14, game-code idea 252): second and third promoted targets' liveness masks.
+EXTRA_TARGETS = os.environ.get('RENUT_LOCALIZE_EXTRA_TARGETS', '1') != '0'
+EXTRA_TARGETS_STATS = [0]
+
+
+def site_row(function, callee, site):
+    """(callee, skip mask) of the call of `callee` at instruction `site` of `function` (addresses), or None."""
+    row = reg_liveness()['sites'].get(function, {}).get(site)
+    if row and row[0] == callee:
+        return row
+    row = reg_liveness().get('extra', {}).get((function, site, callee))
+    EXTRA_TARGETS_STATS[0] += row is not None
+    return row
+
+
 def reg_liveness():
     """{'live_out': {address: mask}, 'sites': {address: {instruction index: (callee address, mask)}}} of this tree."""
     global _reg_liveness
@@ -136,6 +151,8 @@ def reg_liveness():
                     'live_out': {int(k, 16): int(v, 16) for k, v in data['live_out'].items()},
                     'sites': {int(k, 16): {row[0]: (int(row[1], 16), int(row[2], 16)) for row in rows}
                               for k, rows in data['sites'].items()},
+                    'extra': {(int(k, 16), row[0], int(row[1], 16)): (int(row[1], 16), int(row[2], 16))
+                              for k, rows in data.get('extra', {}).items() for row in rows} if EXTRA_TARGETS else {},
                     'indirect': {int(k, 16): {row[0]: int(row[1], 16) for row in rows}
                                  for k, rows in data.get('indirect', {}).items()}}
             except (OSError, ValueError, KeyError, AttributeError, TypeError):
@@ -1755,8 +1772,8 @@ def localize(index, hooks, reach, root, what, opts, out_dir, quiet=False, hand=N
         if not closed and site is not None and written_name:
             mm = re.match(r'^(?:__imp__)?sub_([0-9A-F]{8})$', written_name)
             fm = re.match(r'^(?:__imp__)?sub_([0-9A-F]{8})$', me)
-            row = reg_liveness()['sites'].get(int(fm.group(1), 16), {}).get(site) if (mm and fm) else None
-            if row and row[0] == int(mm.group(1), 16):
+            row = site_row(int(fm.group(1), 16), int(mm.group(1), 16), site) if (mm and fm) else None
+            if row:
                 kept = [r for r in out_regs if reg_bit(r) is None or not (row[1] >> reg_bit(r) & 1)]
                 if len(kept) < len(out_regs):
                     CALL_SKIPPED[0] += 1
@@ -2350,6 +2367,8 @@ def main():
         print(f'localize_native: {CALL_SKIPPED[1]} register stores left out of {CALL_SKIPPED[0]} real calls (their '
               f'hand-overs) (stage 1, tools/reg_liveness.py; data {"used" if reg_liveness()["sites"] else "NOT available"}); '
               f'{CALL_SKIPPED[3]} scratch vector stores left out of {CALL_SKIPPED[2]} indirect calls (stage 1d)')
+        print(f'localize_native: {EXTRA_TARGETS_STATS[0]} calls of second and third promoted targets by their own masks (game-code idea '
+              f'252{"" if EXTRA_TARGETS else ": OFF"})')
         print(f'localize_native: {LOOP_STATS[0]} pointer-chase prefetches (idea 52), {LOOP_STATS[1]} counted loops\' '
               f'barriers left out (idea 60), {LOOP_STATS[2]} hand-named prefetches (M-19, prefetch_rules.txt)')
         print(f'localize_native: {CONST_ARG_FORCED[0]} members with a constant argument forced inline (idea 34)')

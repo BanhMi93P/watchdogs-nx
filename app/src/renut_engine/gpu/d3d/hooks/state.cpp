@@ -803,7 +803,7 @@ bool AnswerOcclusionQuery(u32 query) {
   return answered;
 }
 
-// Watch Dogs TU1 (Wave 35): poll real deko3d occlusion query reports without prematurely answering S_OK + 1000
+// Watch Dogs TU4 (Wave 35): poll real deko3d occlusion query reports without prematurely answering S_OK + 1000
 // while the render thread and GPU are 1-2 frames behind. Watch Dogs's caller (sub_836D3308) explicitly handles
 // S_FALSE (1) by retaining previous visibility and polling next frame when waitFlag == 0, and loops when
 // waitFlag != 0 (caught immediately by the tight-spin guard so it can never stall or deadlock).
@@ -909,7 +909,7 @@ bool PollWatchdogsOcclusionQuery(u32 query) {
 // game's GetData alone (BANJO_RENUT_HOOK). One line in the hook list: RENUT_D3DQUERY_GETDATA_HOOK(sub_8224CD70);
 // (blur-nx's address; the base registers none, see AnswerOcclusionQuery).
 // ---------------------------------------------------------------------------
-// Watch Dogs TU1 D3D state, shader, constant, stream & texture hooks (XDK 21256)
+// Watch Dogs TU4 D3D state, shader, constant, stream & texture hooks (XDK 21256)
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -1048,140 +1048,140 @@ void WdSetPixelShader_hook(u32 device_va, u32 shader_va) {
 }  // namespace
 
 // void D3DDevice_SetVertexShaderConstantF(D3DDevice*, UINT, const float*, UINT, UINT64) [sub_824D6C40]
-WD_RENUT_HOOK_RAW(sub_824D6C40) {
+WD_RENUT_HOOK_RAW(sub_824E6B40) {
   SetWdShaderConstantF(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u64, false);
 }
 
 // void D3DDevice_SetPixelShaderConstantF(D3DDevice*, UINT, const float*, UINT, UINT64) [sub_824D6D18]
-WD_RENUT_HOOK_RAW(sub_824D6D18) {
+WD_RENUT_HOOK_RAW(sub_824E6C18) {
   SetWdShaderConstantF(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u64, true);
 }
 
-WD_RENUT_HOOK(sub_82412C00, D3DDevice_SetIndices_hook);            // D3DDevice_SetIndices
-WD_RENUT_HOOK(sub_82414580, D3DDevice_SetStreamSource_hook);       // D3DDevice_SetStreamSource
-WD_RENUT_HOOK(sub_82423D70, WdSetPixelShader_hook);                // D3DDevice_SetPixelShader
-WD_RENUT_HOOK(sub_82423848, WdSetVertexShader_hook);               // D3DDevice_SetVertexShader
-WD_RENUT_HOOK(sub_824147B0, WdSetTexture_hook);                    // D3DDevice_SetTexture
-WD_RENUT_HOOK(sub_824120F0, D3DDevice_SetVertexDeclaration_hook);  // D3DDevice_SetVertexDeclaration
-WD_RENUT_HOOK(sub_82423750, D3DDevice_SetPredication_hook);        // D3DDevice_SetPredication
-WD_RENUT_HOOK(sub_824E3698, D3DDevice_SetCommandBufferPredication_hook);  // D3DDevice_SetCommandBufferPredication
+WD_RENUT_HOOK(sub_82422C10, D3DDevice_SetIndices_hook);            // D3DDevice_SetIndices
+WD_RENUT_HOOK(sub_824245B8, D3DDevice_SetStreamSource_hook);       // D3DDevice_SetStreamSource
+WD_RENUT_HOOK(sub_82433D18, WdSetPixelShader_hook);                // D3DDevice_SetPixelShader
+WD_RENUT_HOOK(sub_824337F0, WdSetVertexShader_hook);               // D3DDevice_SetVertexShader
+WD_RENUT_HOOK(sub_824247E8, WdSetTexture_hook);                    // D3DDevice_SetTexture
+WD_RENUT_HOOK(sub_824220F8, D3DDevice_SetVertexDeclaration_hook);  // D3DDevice_SetVertexDeclaration
+WD_RENUT_HOOK(sub_824336F8, D3DDevice_SetPredication_hook);        // D3DDevice_SetPredication
+WD_RENUT_HOOK(sub_824F3598, D3DDevice_SetCommandBufferPredication_hook);  // D3DDevice_SetCommandBufferPredication
 
-// Watch Dogs TU1 render state setters (0x83FF0930, indices 10-100).
-WD_RENUT_HOOK(sub_82412098, SetRenderStateHook<10>);
-WD_RENUT_HOOK(sub_82423A88, SetRenderStateHook<11>);
-WD_RENUT_HOOK(sub_824120D0, SetRenderStateHook<12>);
-WD_RENUT_HOOK(sub_82423C50, SetRenderStateHook<13>);
-WD_RENUT_HOOK(sub_8241B218, SetRenderStateHook<14>);
-WD_RENUT_HOOK(sub_824D3928, SetRenderStateHook<15>);
-WD_RENUT_HOOK(sub_824D3CB8, SetRenderStateHook<16>);
-WD_RENUT_HOOK(sub_824D3D88, SetRenderStateHook<17>);
-WD_RENUT_HOOK(sub_824D3A48, SetRenderStateHook<18>);
-WD_RENUT_HOOK(sub_824D3AD8, SetRenderStateHook<19>);
-WD_RENUT_HOOK(sub_824D39B8, SetRenderStateHook<20>);
-WD_RENUT_HOOK(sub_824D3BD8, SetRenderStateHook<21>);
-WD_RENUT_HOOK(sub_824D3C48, SetRenderStateHook<22>);
-WD_RENUT_HOOK(sub_824D3B68, SetRenderStateHook<23>);
-WD_RENUT_HOOK(sub_82411E00, SetRenderStateHook<24>);
-WD_RENUT_HOOK(sub_82423D38, SetRenderStateHook<25>);
-WD_RENUT_HOOK(sub_82411DE0, SetRenderStateHook<26>);
-WD_RENUT_HOOK(sub_8241AB78, SetRenderStateHook<27>);
-WD_RENUT_HOOK(sub_8241AB30, SetRenderStateHook<28>);
-WD_RENUT_HOOK(sub_82423AF0, SetRenderStateHook<29>);
-WD_RENUT_HOOK(sub_82423AB0, SetRenderStateHook<30>);
-WD_RENUT_HOOK(sub_8241AB58, SetRenderStateHook<31>);
-WD_RENUT_HOOK(sub_82412060, SetRenderStateHook<32>);
-WD_RENUT_HOOK(sub_824158E0, SetRenderStateHook<33>);
-WD_RENUT_HOOK(sub_82423AD8, SetRenderStateHook<34>);
-WD_RENUT_HOOK(sub_82412080, SetRenderStateHook<35>);
-WD_RENUT_HOOK(sub_82411E28, SetRenderStateHook<36>);
-WD_RENUT_HOOK(sub_82411E68, SetRenderStateHook<37>);
-WD_RENUT_HOOK(sub_8241ABB0, SetRenderStateHook<38>);
-WD_RENUT_HOOK(sub_82423CF8, SetRenderStateHook<39>);
-WD_RENUT_HOOK(sub_8241A5D0, SetRenderStateHook<40>);
-WD_RENUT_HOOK(sub_82411E50, SetRenderStateHook<41>);
-WD_RENUT_HOOK(sub_82423CE0, SetRenderStateHook<42>);
-WD_RENUT_HOOK(sub_824D4050, SetRenderStateHook<43>);
-WD_RENUT_HOOK(sub_824D4160, SetRenderStateHook<44>);
-WD_RENUT_HOOK(sub_824D41B8, SetRenderStateHook<45>);
-WD_RENUT_HOOK(sub_824D4150, SetRenderStateHook<46>);
-WD_RENUT_HOOK(sub_824D4208, SetRenderStateHook<47>);
-WD_RENUT_HOOK(sub_824D40E0, SetRenderStateHook<48>);
-WD_RENUT_HOOK(sub_824D4110, SetRenderStateHook<49>);
-WD_RENUT_HOOK(sub_824D5608, SetRenderStateHook<50>);
-WD_RENUT_HOOK(sub_8241C260, SetRenderStateHook<51>);
-WD_RENUT_HOOK(sub_8241C328, SetRenderStateHook<52>);
-WD_RENUT_HOOK(sub_82423CA8, SetRenderStateHook<53>);
-WD_RENUT_HOOK(sub_82411E90, SetRenderStateHook<54>);
-WD_RENUT_HOOK(sub_82423C70, SetRenderStateHook<55>);
-WD_RENUT_HOOK(sub_82411EC8, SetRenderStateHook<56>);
-WD_RENUT_HOOK(sub_824D4698, SetRenderStateHook<57>);
-WD_RENUT_HOOK(sub_824D4628, SetRenderStateHook<58>);
-WD_RENUT_HOOK(sub_824D4660, SetRenderStateHook<59>);
-WD_RENUT_HOOK(sub_824D4258, SetRenderStateHook<60>);
-WD_RENUT_HOOK(sub_824D4278, SetRenderStateHook<61>);
-WD_RENUT_HOOK(sub_824D42A0, SetRenderStateHook<62>);
-WD_RENUT_HOOK(sub_824D42C8, SetRenderStateHook<63>);
-WD_RENUT_HOOK(sub_824D42F0, SetRenderStateHook<64>);
-WD_RENUT_HOOK(sub_824D4318, SetRenderStateHook<65>);
-WD_RENUT_HOOK(sub_824D4340, SetRenderStateHook<66>);
-WD_RENUT_HOOK(sub_824D4368, SetRenderStateHook<67>);
-WD_RENUT_HOOK(sub_824D4388, SetRenderStateHook<68>);
-WD_RENUT_HOOK(sub_824D43A8, SetRenderStateHook<69>);
-WD_RENUT_HOOK(sub_824D43D0, SetRenderStateHook<70>);
-WD_RENUT_HOOK(sub_824D43F8, SetRenderStateHook<71>);
-WD_RENUT_HOOK(sub_824D4420, SetRenderStateHook<72>);
-WD_RENUT_HOOK(sub_824D4448, SetRenderStateHook<73>);
-WD_RENUT_HOOK(sub_824D4470, SetRenderStateHook<74>);
-WD_RENUT_HOOK(sub_824D4498, SetRenderStateHook<75>);
-WD_RENUT_HOOK(sub_824D45B8, SetRenderStateHook<76>);
-WD_RENUT_HOOK(sub_82411F00, SetRenderStateHook<77>);
-WD_RENUT_HOOK(sub_82423BC0, SetRenderStateHook<78>);
-WD_RENUT_HOOK(sub_82411F90, SetRenderStateHook<79>);
-WD_RENUT_HOOK(sub_82423B30, SetRenderStateHook<80>);
-WD_RENUT_HOOK(sub_824D46D0, SetRenderStateHook<81>);
-WD_RENUT_HOOK(sub_824D4708, SetRenderStateHook<82>);
-WD_RENUT_HOOK(sub_824D4738, SetRenderStateHook<83>);
-WD_RENUT_HOOK(sub_82423D18, SetRenderStateHook<84>);
-WD_RENUT_HOOK(sub_824D4770, SetRenderStateHook<85>);
-WD_RENUT_HOOK(sub_824D4798, SetRenderStateHook<86>);
-WD_RENUT_HOOK(sub_824D47C8, SetRenderStateHook<87>);
-WD_RENUT_HOOK(sub_824D47F8, SetRenderStateHook<88>);
-WD_RENUT_HOOK(sub_824D4820, SetRenderStateHook<89>);
-WD_RENUT_HOOK(sub_82412020, SetRenderStateHook<90>);
-WD_RENUT_HOOK(sub_82412040, SetRenderStateHook<91>);
-WD_RENUT_HOOK(sub_8241C308, SetRenderStateHook<92>);
-WD_RENUT_HOOK(sub_82423B18, SetRenderStateHook<93>);
-WD_RENUT_HOOK(sub_824D4920, SetRenderStateHook<94>);
-WD_RENUT_HOOK(sub_824D4930, SetRenderStateHook<95>);
-WD_RENUT_HOOK(sub_824D4850, SetRenderStateHook<96>);
-WD_RENUT_HOOK(sub_824D4880, SetRenderStateHook<97>);
-WD_RENUT_HOOK(sub_824D3E88, SetRenderStateHook<98>);
-WD_RENUT_HOOK(sub_824D3EC0, SetRenderStateHook<99>);
-WD_RENUT_HOOK(sub_824D3F30, SetRenderStateHook<100>);
+// Watch Dogs TU4 render state setters (0x84082708, indices 10-100).
+WD_RENUT_HOOK(sub_824220A0, SetRenderStateHook<10>);
+WD_RENUT_HOOK(sub_82433A30, SetRenderStateHook<11>);
+WD_RENUT_HOOK(sub_824220D8, SetRenderStateHook<12>);
+WD_RENUT_HOOK(sub_82433BF8, SetRenderStateHook<13>);
+WD_RENUT_HOOK(sub_8242B248, SetRenderStateHook<14>);
+WD_RENUT_HOOK(sub_824E3828, SetRenderStateHook<15>);
+WD_RENUT_HOOK(sub_824E3BB8, SetRenderStateHook<16>);
+WD_RENUT_HOOK(sub_824E3C88, SetRenderStateHook<17>);
+WD_RENUT_HOOK(sub_824E3948, SetRenderStateHook<18>);
+WD_RENUT_HOOK(sub_824E39D8, SetRenderStateHook<19>);
+WD_RENUT_HOOK(sub_824E38B8, SetRenderStateHook<20>);
+WD_RENUT_HOOK(sub_824E3AD8, SetRenderStateHook<21>);
+WD_RENUT_HOOK(sub_824E3B48, SetRenderStateHook<22>);
+WD_RENUT_HOOK(sub_824E3A68, SetRenderStateHook<23>);
+WD_RENUT_HOOK(sub_82421E08, SetRenderStateHook<24>);
+WD_RENUT_HOOK(sub_82433CE0, SetRenderStateHook<25>);
+WD_RENUT_HOOK(sub_82421DE8, SetRenderStateHook<26>);
+WD_RENUT_HOOK(sub_8242ABA8, SetRenderStateHook<27>);
+WD_RENUT_HOOK(sub_8242AB60, SetRenderStateHook<28>);
+WD_RENUT_HOOK(sub_82433A98, SetRenderStateHook<29>);
+WD_RENUT_HOOK(sub_82433A58, SetRenderStateHook<30>);
+WD_RENUT_HOOK(sub_8242AB88, SetRenderStateHook<31>);
+WD_RENUT_HOOK(sub_82422068, SetRenderStateHook<32>);
+WD_RENUT_HOOK(sub_82425918, SetRenderStateHook<33>);
+WD_RENUT_HOOK(sub_82433A80, SetRenderStateHook<34>);
+WD_RENUT_HOOK(sub_82422088, SetRenderStateHook<35>);
+WD_RENUT_HOOK(sub_82421E30, SetRenderStateHook<36>);
+WD_RENUT_HOOK(sub_82421E70, SetRenderStateHook<37>);
+WD_RENUT_HOOK(sub_8242ABE0, SetRenderStateHook<38>);
+WD_RENUT_HOOK(sub_82433CA0, SetRenderStateHook<39>);
+WD_RENUT_HOOK(sub_8242A608, SetRenderStateHook<40>);
+WD_RENUT_HOOK(sub_82421E58, SetRenderStateHook<41>);
+WD_RENUT_HOOK(sub_82433C88, SetRenderStateHook<42>);
+WD_RENUT_HOOK(sub_824E3F50, SetRenderStateHook<43>);
+WD_RENUT_HOOK(sub_824E4060, SetRenderStateHook<44>);
+WD_RENUT_HOOK(sub_824E40B8, SetRenderStateHook<45>);
+WD_RENUT_HOOK(sub_824E4050, SetRenderStateHook<46>);
+WD_RENUT_HOOK(sub_824E4108, SetRenderStateHook<47>);
+WD_RENUT_HOOK(sub_824E3FE0, SetRenderStateHook<48>);
+WD_RENUT_HOOK(sub_824E4010, SetRenderStateHook<49>);
+WD_RENUT_HOOK(sub_824E5508, SetRenderStateHook<50>);
+WD_RENUT_HOOK(sub_8242C290, SetRenderStateHook<51>);
+WD_RENUT_HOOK(sub_8242C358, SetRenderStateHook<52>);
+WD_RENUT_HOOK(sub_82433C50, SetRenderStateHook<53>);
+WD_RENUT_HOOK(sub_82421E98, SetRenderStateHook<54>);
+WD_RENUT_HOOK(sub_82433C18, SetRenderStateHook<55>);
+WD_RENUT_HOOK(sub_82421ED0, SetRenderStateHook<56>);
+WD_RENUT_HOOK(sub_824E4598, SetRenderStateHook<57>);
+WD_RENUT_HOOK(sub_824E4528, SetRenderStateHook<58>);
+WD_RENUT_HOOK(sub_824E4560, SetRenderStateHook<59>);
+WD_RENUT_HOOK(sub_824E4158, SetRenderStateHook<60>);
+WD_RENUT_HOOK(sub_824E4178, SetRenderStateHook<61>);
+WD_RENUT_HOOK(sub_824E41A0, SetRenderStateHook<62>);
+WD_RENUT_HOOK(sub_824E41C8, SetRenderStateHook<63>);
+WD_RENUT_HOOK(sub_824E41F0, SetRenderStateHook<64>);
+WD_RENUT_HOOK(sub_824E4218, SetRenderStateHook<65>);
+WD_RENUT_HOOK(sub_824E4240, SetRenderStateHook<66>);
+WD_RENUT_HOOK(sub_824E4268, SetRenderStateHook<67>);
+WD_RENUT_HOOK(sub_824E4288, SetRenderStateHook<68>);
+WD_RENUT_HOOK(sub_824E42A8, SetRenderStateHook<69>);
+WD_RENUT_HOOK(sub_824E42D0, SetRenderStateHook<70>);
+WD_RENUT_HOOK(sub_824E42F8, SetRenderStateHook<71>);
+WD_RENUT_HOOK(sub_824E4320, SetRenderStateHook<72>);
+WD_RENUT_HOOK(sub_824E4348, SetRenderStateHook<73>);
+WD_RENUT_HOOK(sub_824E4370, SetRenderStateHook<74>);
+WD_RENUT_HOOK(sub_824E4398, SetRenderStateHook<75>);
+WD_RENUT_HOOK(sub_824E44B8, SetRenderStateHook<76>);
+WD_RENUT_HOOK(sub_82421F08, SetRenderStateHook<77>);
+WD_RENUT_HOOK(sub_82433B68, SetRenderStateHook<78>);
+WD_RENUT_HOOK(sub_82421F98, SetRenderStateHook<79>);
+WD_RENUT_HOOK(sub_82433AD8, SetRenderStateHook<80>);
+WD_RENUT_HOOK(sub_824E45D0, SetRenderStateHook<81>);
+WD_RENUT_HOOK(sub_824E4608, SetRenderStateHook<82>);
+WD_RENUT_HOOK(sub_824E4638, SetRenderStateHook<83>);
+WD_RENUT_HOOK(sub_82433CC0, SetRenderStateHook<84>);
+WD_RENUT_HOOK(sub_824E4670, SetRenderStateHook<85>);
+WD_RENUT_HOOK(sub_824E4698, SetRenderStateHook<86>);
+WD_RENUT_HOOK(sub_824E46C8, SetRenderStateHook<87>);
+WD_RENUT_HOOK(sub_824E46F8, SetRenderStateHook<88>);
+WD_RENUT_HOOK(sub_824E4720, SetRenderStateHook<89>);
+WD_RENUT_HOOK(sub_82422028, SetRenderStateHook<90>);
+WD_RENUT_HOOK(sub_82422048, SetRenderStateHook<91>);
+WD_RENUT_HOOK(sub_8242C338, SetRenderStateHook<92>);
+WD_RENUT_HOOK(sub_82433AC0, SetRenderStateHook<93>);
+WD_RENUT_HOOK(sub_824E4820, SetRenderStateHook<94>);
+WD_RENUT_HOOK(sub_824E4830, SetRenderStateHook<95>);
+WD_RENUT_HOOK(sub_824E4750, SetRenderStateHook<96>);
+WD_RENUT_HOOK(sub_824E4780, SetRenderStateHook<97>);
+WD_RENUT_HOOK(sub_824E3D88, SetRenderStateHook<98>);
+WD_RENUT_HOOK(sub_824E3DC0, SetRenderStateHook<99>);
+WD_RENUT_HOOK(sub_824E3E30, SetRenderStateHook<100>);
 
-// Watch Dogs TU1 sampler state setters (0x83FF0DF0, indices 0-19).
-WD_RENUT_HOOK(sub_824D50C8, SetSamplerStateHook<0>);
-WD_RENUT_HOOK(sub_824D5118, SetSamplerStateHook<1>);
-WD_RENUT_HOOK(sub_824D5168, SetSamplerStateHook<2>);
-WD_RENUT_HOOK(sub_824D5058, SetSamplerStateHook<3>);
-WD_RENUT_HOOK(sub_824D4AF8, SetSamplerStateHook<4>);
-WD_RENUT_HOOK(sub_824D4950, SetSamplerStateHook<5>);
-WD_RENUT_HOOK(sub_824D4C98, SetSamplerStateHook<6>);
-WD_RENUT_HOOK(sub_824D4EB8, SetSamplerStateHook<7>);
-WD_RENUT_HOOK(sub_824D4F58, SetSamplerStateHook<8>);
-WD_RENUT_HOOK(sub_824D4D98, SetSamplerStateHook<9>);
-WD_RENUT_HOOK(sub_824D4BF8, SetSamplerStateHook<10>);
-WD_RENUT_HOOK(sub_824D4A50, SetSamplerStateHook<11>);
-WD_RENUT_HOOK(sub_824D4CF0, SetSamplerStateHook<12>);
-WD_RENUT_HOOK(sub_824D4FD8, SetSamplerStateHook<13>);
-WD_RENUT_HOOK(sub_824D51B8, SetSamplerStateHook<14>);
-WD_RENUT_HOOK(sub_824D4E10, SetSamplerStateHook<15>);
-WD_RENUT_HOOK(sub_824D5210, SetSamplerStateHook<16>);
-WD_RENUT_HOOK(sub_824D5268, SetSamplerStateHook<17>);
-WD_RENUT_HOOK(sub_824D52C0, SetSamplerStateHook<18>);
-WD_RENUT_HOOK(sub_824D5318, SetSamplerStateHook<19>);
+// Watch Dogs TU4 sampler state setters (0x84082BC8, indices 0-19).
+WD_RENUT_HOOK(sub_824E4FC8, SetSamplerStateHook<0>);
+WD_RENUT_HOOK(sub_824E5018, SetSamplerStateHook<1>);
+WD_RENUT_HOOK(sub_824E5068, SetSamplerStateHook<2>);
+WD_RENUT_HOOK(sub_824E4F58, SetSamplerStateHook<3>);
+WD_RENUT_HOOK(sub_824E49F8, SetSamplerStateHook<4>);
+WD_RENUT_HOOK(sub_824E4850, SetSamplerStateHook<5>);
+WD_RENUT_HOOK(sub_824E4B98, SetSamplerStateHook<6>);
+WD_RENUT_HOOK(sub_824E4DB8, SetSamplerStateHook<7>);
+WD_RENUT_HOOK(sub_824E4E58, SetSamplerStateHook<8>);
+WD_RENUT_HOOK(sub_824E4C98, SetSamplerStateHook<9>);
+WD_RENUT_HOOK(sub_824E4AF8, SetSamplerStateHook<10>);
+WD_RENUT_HOOK(sub_824E4950, SetSamplerStateHook<11>);
+WD_RENUT_HOOK(sub_824E4BF0, SetSamplerStateHook<12>);
+WD_RENUT_HOOK(sub_824E4ED8, SetSamplerStateHook<13>);
+WD_RENUT_HOOK(sub_824E50B8, SetSamplerStateHook<14>);
+WD_RENUT_HOOK(sub_824E4D10, SetSamplerStateHook<15>);
+WD_RENUT_HOOK(sub_824E5110, SetSamplerStateHook<16>);
+WD_RENUT_HOOK(sub_824E5168, SetSamplerStateHook<17>);
+WD_RENUT_HOOK(sub_824E51C0, SetSamplerStateHook<18>);
+WD_RENUT_HOOK(sub_824E5218, SetSamplerStateHook<19>);
 
-// Occlusion query hooks (Watch Dogs TU1: Issue sub_824E7D30, GetData sub_824E7FE0).
+// Occlusion query hooks (Watch Dogs TU4: Issue sub_824F7C30, GetData sub_824F7EE0).
 #define WD_D3DQUERY_GETDATA_HOOK(subroutine)                                                                      \
   REX_IMPORT(__imp__##subroutine, renut_query_get_data_original_##subroutine, u32(u32, u32, u32, u32));           \
   static u32 renut_query_get_data_##subroutine(u32 query, u32 data, u32 size, u32 flags) {                        \
@@ -1199,5 +1199,5 @@ WD_RENUT_HOOK(sub_824D5318, SetSamplerStateHook<19>);
   }                                                                                                               \
   WD_RENUT_HOOK(subroutine, renut_query_issue_##subroutine)
 
-WD_D3DQUERY_GETDATA_HOOK(sub_824E7FE0);
-WD_D3DQUERY_ISSUE_HOOK(sub_824E7D30);
+WD_D3DQUERY_GETDATA_HOOK(sub_824F7EE0);
+WD_D3DQUERY_ISSUE_HOOK(sub_824F7C30);

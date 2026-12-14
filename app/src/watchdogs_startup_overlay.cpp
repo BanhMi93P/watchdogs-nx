@@ -316,6 +316,16 @@ void WatchDogsStartupDialog::ScanQueuedPackages() {
       item.payload_bytes = uint64_t(fsize);
 
       if (item.is_title_update) {
+        std::error_code uec;
+        const bool has_builtin_tu4 =
+            (std::filesystem::is_regular_file(exe_dir / "Update" / "game.xex", uec) &&
+             std::filesystem::is_regular_file(exe_dir / "Update" / "patch.dat", uec)) ||
+            (std::filesystem::is_regular_file(exe_dir / "update" / "game.xex", uec) &&
+             std::filesystem::is_regular_file(exe_dir / "update" / "patch.dat", uec));
+        if (has_builtin_tu4) {
+          REXLOG_INFO("[watchdogs_installer] Built-in TU4 Update/ present; skipping STFS title update {}", fname);
+          continue;
+        }
         update_items.push_back(std::move(item));
       } else {
         dlc_items.push_back(std::move(item));
@@ -728,7 +738,7 @@ void WatchDogsStartupDialog::DrawInstalling(ImGuiIO& io) {
     dl->AddText(font, detail_sz, ImVec2(text_x, detail_y), IM_COL32(218, 228, 236, 255),
                 detail.c_str(), nullptr, right_x - text_x);
 
-    const char* hint = "Watch Dogs TU1 + DLC Installer (Author: Banh Mi)";
+    const char* hint = "Watch Dogs TU4 + DLC Installer (Author: Banh Mi)";
     const float hint_y = panel_y1 - pad_y - hint_sz + 2.0f * scale;
     dl->AddText(font, hint_sz, ImVec2(text_x, hint_y), IM_COL32(150, 200, 220, 215), hint);
   }

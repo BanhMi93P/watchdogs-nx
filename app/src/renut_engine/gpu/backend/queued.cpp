@@ -805,7 +805,7 @@ constexpr u32 kDeltaUnreadEnd = kDeltaVertexF - 0x300;  // 0x480: the fetch cons
 // chunk before the one holding the vertex declaration). SA2: 11008-12224.
 // katamari-nx: a 64-byte chunk boundary, not a field: 11776 is still the last boundary before Beautiful Katamari's
 // vertex declaration (+11812), and the words between are private ones the render thread does not read.
-// Watch Dogs TU1 (XDK 21256, matching DmC/SA2): private block spans 11008..12224 right before VertexDeclaration (12240).
+// Watch Dogs TU4 (XDK 21256, matching DmC/SA2): private block spans 11008..12224 right before VertexDeclaration (12240).
 constexpr u32 kDeltaPrivateUnreadBegin = 11008, kDeltaPrivateUnreadEnd = 12224;
 constexpr bool DeltaChunkRead(u32 i) {
   const u32 at = DeltaChunkOffset(i);

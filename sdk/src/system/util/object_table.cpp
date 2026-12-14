@@ -95,12 +95,23 @@ uint8_t ObjectTable::InitLookupMode() {
   return uint8_t(mode);
 }
 
+namespace {
+std::atomic<bool> g_peeked{false};
+}  // namespace
+bool ObjectTable::PeekAllowed() {
+  auto* state = kernel_state();
+  if (!state) return false;
+  std::lock_guard<std::mutex> lock(state->object_table()->table_mutex_);
+  g_peeked.store(true, std::memory_order_seq_cst);
+  return true;
+}
+
 struct ObjectTable::ScopedTableWriteLock {
   ObjectTable &ot;
   std::unique_lock<std::mutex> lock;
   // Port 456: the handshake only with the striped readers (the only ones that touch a stripe or read writer_active_):
   // without them it was a store, seq_cst loads on stripe lines and a store at every add, remove and resize.
-  const bool striped = ObjectTable::FastLookupMode() == 3u;
+  const bool striped = ObjectTable::FastLookupMode() == 3u || g_peeked.load(std::memory_order_relaxed);
   explicit ScopedTableWriteLock(ObjectTable &o) : ot(o), lock(o.table_mutex_) {
     if (!striped)
       return;

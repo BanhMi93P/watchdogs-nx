@@ -1,12 +1,12 @@
 # Watch Dogs localized copies for hand-written natives (top-level hooks + guard verification)
-838C7210 # XDK memcpy_large
-838C7698 # XDK short/medium memcpy
-838C7770 # XDK memset
-838CB050 # XDK ASCII _stricmp
-83507AE0 # Lehmer-mod hash table bucket lookup
-82525948 # Alloc + memset fill
-824246A8 # Lock-free pool pop
-8251FD50 # Lock-free pool push
-8398BAB8 # Audio planar->interleaved float transpose
-8398BB80 # Audio interleaved->planar float transpose
-8396EA28 # Audio biquad IIR filter
+83952810 # XDK memcpy_large
+83952C98 # XDK short/medium memcpy
+83952D40 # XDK memset
+83956330 # XDK ASCII _stricmp
+828229C0 # Lehmer-mod hash table bucket lookup
+82532B00 # Alloc + memset fill
+82434650 # Lock-free pool pop
+8252B8F8 # Lock-free pool push
+83A16550 # Audio planar->interleaved float transpose
+83A16618 # Audio interleaved->planar float transpose
+839F9728 # Audio biquad IIR filter

@@ -198,8 +198,8 @@ public:
     // (src/me, from masseffect-nx) and the emulated Xenos GPU plugin is not loaded (ReXApp only loads it
     // when config.graphics is empty).
     void OnPreSetup(rex::RuntimeConfig& config) override {
-        REXLOG_INFO("[watchdogs] Watch Dogs TU1 (555308B7) build={} profile={}", RexAppBuildStamp(),
-                    REXCVAR_GET(profile));
+        REXLOG_INFO("[watchdogs] Watch Dogs TU4 (555308B7, v0.0.4.6) build={} profile={}",
+                    RexAppBuildStamp(), REXCVAR_GET(profile));
         banjo::ApplyMasterSwitches();
 #if REX_PLATFORM_SWITCH
         // Before the Vulkan device exists (the graphics system creates it after this). Mesa's own disk cache
@@ -287,6 +287,8 @@ public:
             xex_image = "update:\\disc001\\game.xex";
         } else if (!upd.empty() && std::filesystem::is_regular_file(upd / "game.xex", ec)) {
             xex_image = "update:\\game.xex";
+        } else if (!upd.empty() && std::filesystem::is_regular_file(upd / "disc002" / "game.xex", ec)) {
+            xex_image = "update:\\disc002\\game.xex";
         } else if (!game.empty() && std::filesystem::is_regular_file(game / "game.xex", ec)) {
             xex_image = "game:\\game.xex";
         }
@@ -436,6 +438,25 @@ public:
                 }
             }
         }
+        if (paths.update_data_root.empty()) {
+            const std::string upd_cvar = REXCVAR_GET(update_data_root);
+            if (!upd_cvar.empty()) {
+                paths.update_data_root = upd_cvar;
+            } else {
+                const auto folder = rex::filesystem::GetExecutableFolder();
+                std::error_code uec;
+                for (const char* uname : {"Update", "update"}) {
+                    const auto cand = folder / uname;
+                    if (std::filesystem::is_regular_file(cand / "game.xex", uec) ||
+                        std::filesystem::is_regular_file(cand / "patch.dat", uec) ||
+                        std::filesystem::is_regular_file(cand / "disc001" / "game.xex", uec)) {
+                        paths.update_data_root = cand;
+                        break;
+                    }
+                    uec.clear();
+                }
+            }
+        }
         renut::dlc::SetUserDataRoot(paths.user_data_root);  // the folder the DLC installer checks for installed ones
     }
 
@@ -453,9 +474,15 @@ public:
                 return;
             }
             std::error_code uec;
-            const auto exe_upd = rex::filesystem::GetExecutableFolder() / "Update";
-            if (std::filesystem::is_regular_file(exe_upd / "disc001" / "game.xex", uec)) {
-                cfg.update_data_root = exe_upd;
+            for (const char* uname : {"Update", "update"}) {
+                const auto exe_upd = rex::filesystem::GetExecutableFolder() / uname;
+                if (std::filesystem::is_regular_file(exe_upd / "game.xex", uec) ||
+                    std::filesystem::is_regular_file(exe_upd / "patch.dat", uec) ||
+                    std::filesystem::is_regular_file(exe_upd / "disc001" / "game.xex", uec)) {
+                    cfg.update_data_root = exe_upd;
+                    break;
+                }
+                uec.clear();
             }
         };
         auto run_startup = [this, resume, resolve_update_root](rex::PathConfig resolved) {
@@ -507,9 +534,15 @@ public:
                 resolved.update_data_root = upd_cvar;
             } else {
                 std::error_code uec;
-                const auto exe_upd = rex::filesystem::GetExecutableFolder() / "Update";
-                if (std::filesystem::is_regular_file(exe_upd / "disc001" / "game.xex", uec)) {
-                    resolved.update_data_root = exe_upd;
+                for (const char* uname : {"Update", "update"}) {
+                    const auto exe_upd = rex::filesystem::GetExecutableFolder() / uname;
+                    if (std::filesystem::is_regular_file(exe_upd / "game.xex", uec) ||
+                        std::filesystem::is_regular_file(exe_upd / "patch.dat", uec) ||
+                        std::filesystem::is_regular_file(exe_upd / "disc001" / "game.xex", uec)) {
+                        resolved.update_data_root = exe_upd;
+                        break;
+                    }
+                    uec.clear();
                 }
             }
         }
@@ -537,9 +570,40 @@ private:
         if (!rt || !vfs) return;
 
         const auto& game_root = rt->game_data_root();
-        REXLOG_INFO("[watchdogs] game_data_root={}", game_root.string());
+        const auto& update_root = rt->update_data_root();
+        REXLOG_INFO("[watchdogs] game_data_root={} update_data_root={}",
+                    game_root.string(), update_root.string());
         const auto parent_root = game_root.parent_path();
         const auto exe_dir = rex::filesystem::GetExecutableFolder();
+
+        // Mount integrated TU4 Update/ (game.xex, patch.dat, patch.fat) at front of Partition1 so
+        // game:\patch.dat and game:\patch.fat always override any older base disc files without manual TU install.
+        std::vector<std::filesystem::path> update_layers;
+        if (!update_root.empty()) {
+            update_layers.push_back(update_root / "disc001");
+            update_layers.push_back(update_root);
+        }
+        if (!exe_dir.empty()) {
+            update_layers.push_back(exe_dir / "Update" / "disc001");
+            update_layers.push_back(exe_dir / "Update");
+            update_layers.push_back(exe_dir / "update");
+        }
+        for (const auto& udir : update_layers) {
+            std::error_code ec;
+            if (!std::filesystem::is_directory(udir, ec)) continue;
+            if (!std::filesystem::is_regular_file(udir / "patch.dat", ec) &&
+                !std::filesystem::is_regular_file(udir / "game.xex", ec)) {
+                continue;
+            }
+            auto dev = std::make_unique<rex::filesystem::HostPathDevice>(
+                "\\Device\\Harddisk0\\Partition1", udir, true);
+            if (dev->Initialize() && vfs->RegisterDeviceFront(std::move(dev))) {
+                REXLOG_INFO("[watchdogs] Mounted TU4 Update layer (front) {} -> \\Device\\Harddisk0\\Partition1",
+                            udir.string());
+                break;
+            }
+        }
+
         const std::vector<std::filesystem::path> candidates = {
             game_root / "installation1",
             game_root / "installation2",

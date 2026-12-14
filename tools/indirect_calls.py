@@ -89,7 +89,17 @@ MACROS = MARKER + '''
 // (sdk/src/system/xmemory.cpp: the section rex_site_cache, only when a word was filled since). The table path and the
 // result are the table's: exact. REX_SITE_CACHE_OFF: the plain lookup.
 extern "C" unsigned char g_rex_site_cache_dirty;
+#if defined(REX_INDIRECT_SHARED)
+[[gnu::noinline, gnu::used]] inline void RexSiteAnchor(PPCContext& ctx, uint8_t* base) {  // (reached by a call of address 0 only)
+  ctx.last_indirect_target = 0;
+  rex::runtime::ResolveIndirectFunction(0)(ctx, base);
+}
+#else
 [[gnu::noinline, gnu::used]] inline void RexSiteAnchor(PPCContext&, uint8_t*) {}
+#endif
+#ifndef REX_DISPATCH_CHECK_SIZE
+#define REX_DISPATCH_CHECK_SIZE (REX_CODE_SIZE + REX_THUNK_RESERVE_SIZE)
+#endif
 [[gnu::noinline]] inline void RexSiteMiss(uint64_t* slot, uint32_t t, PPCContext& ctx, uint8_t* base) {
   PPCFunc* f = nullptr;
   if ((uint32_t)(t - REX_CODE_BASE) < REX_CODE_SIZE + REX_THUNK_RESERVE_SIZE) [[likely]] f = REX_LOOKUP_FUNC(base, t);
@@ -118,9 +128,70 @@ extern "C" unsigned char g_rex_site_cache_dirty;
     else                                                                                                \\
       RexSiteMiss(&rex_site_cache_, rex_site_t_, ctx, base);                                            \\
   } while (0)
+#if defined(REX_INDIRECT_SHARED)
+// renut-ultimate (2026-12-14, game-code ideas 244, 246, 248; batch 4): shared slow ways + 2048-entry target cache.
+extern "C" __attribute__((visibility("hidden"))) uint64_t rex_targets[2048];
+[[gnu::always_inline]] static inline uint32_t rex_target_place_(uint32_t t) { return ((t >> 2) ^ (t >> 13)) & 2047u; }
+[[gnu::always_inline]] static inline PPCFunc* rex_word_function_(uint64_t word) {
+  return (PPCFunc*)((intptr_t)&RexSiteAnchor + (intptr_t)(int32_t)(uint32_t)word);
+}
+[[gnu::noinline]] inline PPCFunc* RexTargetFind(uint32_t t, PPCContext& ctx, uint8_t* base) {
+  PPCFunc* f = nullptr;
+  if ((uint32_t)(t - REX_CODE_BASE) < REX_DISPATCH_CHECK_SIZE) [[likely]] f = REX_LOOKUP_FUNC(base, t);
+  if (!f) [[unlikely]] {
+    ctx.last_indirect_target = t;
+    return rex::runtime::ResolveIndirectFunction(t);
+  }
+  const intptr_t off = (intptr_t)f - (intptr_t)&RexSiteAnchor;
+  if (off == (intptr_t)(int32_t)off && t != 0) {
+    __atomic_store_n(&rex_targets[rex_target_place_(t)], (uint64_t(t) << 32) | uint32_t(int32_t(off)), __ATOMIC_RELAXED);
+    if (!__atomic_load_n(&g_rex_site_cache_dirty, __ATOMIC_RELAXED))
+      __atomic_store_n(&g_rex_site_cache_dirty, 1, __ATOMIC_RELAXED);
+  }
+  return f;
+}
+[[gnu::always_inline]] static inline PPCFunc* rex_target_function_(uint32_t t, PPCContext& ctx, uint8_t* base) {
+  const uint64_t word = __atomic_load_n(&rex_targets[rex_target_place_(t)], __ATOMIC_RELAXED);
+  if ((word >> 32) == t) [[likely]] return rex_word_function_(word);
+  return RexTargetFind(t, ctx, base);
+}
+[[gnu::noinline]] inline PPCFunc* RexSiteFind(uint64_t* slot, uint32_t t, PPCContext& ctx, uint8_t* base) {
+  PPCFunc* const f = rex_target_function_(t, ctx, base);
+  if (__atomic_load_n(slot, __ATOMIC_RELAXED) == 0) {
+    const uint64_t word = __atomic_load_n(&rex_targets[rex_target_place_(t)], __ATOMIC_RELAXED);
+    if ((word >> 32) == t) __atomic_store_n(slot, word, __ATOMIC_RELAXED);
+  }
+  return f;
+}
+#undef REX_CALL_INDIRECT_FUNC_AT
+#define REX_CALL_INDIRECT_FUNC_AT(function, site, x)                                                    \\
+  do {                                                                                                  \\
+    static uint64_t rex_site_cache_ __attribute__((section("rex_site_cache")));                         \\
+    const uint32_t rex_site_t_ = (uint32_t)(x);                                                         \\
+    const uint64_t rex_site_c_ = __atomic_load_n(&rex_site_cache_, __ATOMIC_RELAXED);                   \\
+    PPCFunc* const rex_site_f_ = (rex_site_c_ >> 32) == rex_site_t_                                     \\
+                                     ? rex_word_function_(rex_site_c_)                                  \\
+                                     : RexSiteFind(&rex_site_cache_, rex_site_t_, ctx, base);           \\
+    rex_site_f_(ctx, base);                                                                             \\
+  } while (0)
+#define REX_CALL_INDIRECT_FUNC_AT_NC(function, site, x)                                                 \\
+  do {                                                                                                  \\
+    const uint32_t rex_site_t_ = (uint32_t)(x);                                                         \\
+    rex_target_function_(rex_site_t_, ctx, base)(ctx, base);                                            \\
+  } while (0)
+[[gnu::noinline]] inline void RexCallTarget(PPCContext& ctx, uint8_t* base, uint32_t t) {
+  rex_target_function_(t, ctx, base)(ctx, base);
+}
+#define REX_CALL_INDIRECT_FUNC_AT_COLD(function, site, x) RexCallTarget(ctx, base, (uint32_t)(x))
+#else
+#define REX_CALL_INDIRECT_FUNC_AT_NC(function, site, x) REX_CALL_INDIRECT_FUNC(x)
+#define REX_CALL_INDIRECT_FUNC_AT_COLD(function, site, x) REX_CALL_INDIRECT_FUNC_AT(function, site, x)
+#endif  // REX_INDIRECT_SHARED
 #define REX_PROMOTED_CALL(target, function) ((void)0)
 #elif defined(__SWITCH__) || defined(REX_INDIRECT_CENSUS_OFF)
 #define REX_CALL_INDIRECT_FUNC_AT(function, site, x) REX_CALL_INDIRECT_FUNC(x)
+#define REX_CALL_INDIRECT_FUNC_AT_NC(function, site, x) REX_CALL_INDIRECT_FUNC(x)
+#define REX_CALL_INDIRECT_FUNC_AT_COLD(function, site, x) REX_CALL_INDIRECT_FUNC_AT(function, site, x)
 #define REX_PROMOTED_CALL(target, function) ((void)0)
 #else
 extern "C" unsigned char g_rex_indirect_census;
@@ -132,6 +203,8 @@ extern "C" void RexPromotedMismatch(unsigned target) noexcept;
     if (g_rex_indirect_census) [[unlikely]] RexIndirectCensus((function), (site), (uint32_t)(x)); \\
     REX_CALL_INDIRECT_FUNC(x);                                                                    \\
   } while (0)
+#define REX_CALL_INDIRECT_FUNC_AT_NC(function, site, x) REX_CALL_INDIRECT_FUNC(x)
+#define REX_CALL_INDIRECT_FUNC_AT_COLD(function, site, x) REX_CALL_INDIRECT_FUNC_AT(function, site, x)
 #define REX_PROMOTED_CALL(target, function)                                    \\
   do {                                                                         \\
     g_rex_promoted_calls = g_rex_promoted_calls + 1;                           \\

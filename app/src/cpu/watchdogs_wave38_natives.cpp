@@ -7,11 +7,11 @@
 
 #include <cstring>
 
-REX_EXTERN(__imp__sub_832F18B0);
-REX_EXTERN(__imp__sub_832F16D0);
-REX_EXTERN(__imp__sub_838CC9D8);
-REX_EXTERN(__imp__sub_838CA8F0);
-REX_EXTERN(__imp__sub_838C9070);
+REX_EXTERN(__imp__sub_83373A58);
+REX_EXTERN(__imp__sub_83373878);
+REX_EXTERN(__imp__sub_83957F50);
+REX_EXTERN(__imp__sub_83955BB0);
+REX_EXTERN(__imp__sub_83954360);
 
 namespace watchdogs::wave38 {
 
@@ -97,16 +97,16 @@ template <uint32_t kShift>
 }  // namespace watchdogs::wave38
 
 // Disrupt 2048-slot work-stealing job queue pop (Rank #50).
-BANJO_HOT_SYM_DECL(sub_832F18B0)
-REX_HOOK_RAW(sub_832F18B0) { ::watchdogs::wave38::JobRingPop<11u>(ctx, base, &__imp__sub_832F18B0); }
+BANJO_HOT_SYM_DECL(sub_83373A58)
+REX_HOOK_RAW(sub_83373A58) { ::watchdogs::wave38::JobRingPop<11u>(ctx, base, &__imp__sub_83373A58); }
 
 // Disrupt 128-slot work-stealing job queue pop (twin of sub_832F18B0).
-BANJO_HOT_SYM_DECL(sub_832F16D0)
-REX_HOOK_RAW(sub_832F16D0) { ::watchdogs::wave38::JobRingPop<7u>(ctx, base, &__imp__sub_832F16D0); }
+BANJO_HOT_SYM_DECL(sub_83373878)
+REX_HOOK_RAW(sub_83373878) { ::watchdogs::wave38::JobRingPop<7u>(ctx, base, &__imp__sub_83373878); }
 
 // __uint64_to_double helper (100 callers).
-BANJO_HOT_SYM_DECL(sub_838C7740)
-REX_HOOK_RAW(sub_838C7740) {
+BANJO_HOT_SYM_DECL(sub_83952DE0)
+REX_HOOK_RAW(sub_83952DE0) {
   (void)base;
   const uint64_t x = ctx.r3.u64;
   if (x == 0ull) {
@@ -120,8 +120,8 @@ REX_HOOK_RAW(sub_838C7740) {
 }
 
 // CRT wcscmp on big-endian UTF-16 strings.
-BANJO_HOT_SYM_DECL(sub_838CC9D8)
-REX_HOOK_RAW(sub_838CC9D8) {
+BANJO_HOT_SYM_DECL(sub_83957F50)
+REX_HOOK_RAW(sub_83957F50) {
   uint32_t a = ctx.r3.u32;
   uint32_t b = ctx.r4.u32;
   for (;;) {
@@ -130,7 +130,7 @@ REX_HOOK_RAW(sub_838CC9D8) {
     const uint32_t chunk = (rem_a < rem_b ? rem_a : rem_b);
     if (chunk == 0u || !::banjo::hand::detail::Straight(a, chunk) || !::banjo::hand::detail::Straight(b, chunk))
         [[unlikely]] {
-      __imp__sub_838CC9D8(ctx, base);
+      __imp__sub_83957F50(ctx, base);
       return;
     }
     const uint8_t* pa = ::banjo::hot::Raw(base, a);
@@ -152,7 +152,7 @@ REX_HOOK_RAW(sub_838CC9D8) {
       }
     }
     if (uint64_t(a) + chunk > 0xFFFFFFFFull || uint64_t(b) + chunk > 0xFFFFFFFFull) [[unlikely]] {
-      __imp__sub_838CC9D8(ctx, base);
+      __imp__sub_83957F50(ctx, base);
       return;
     }
     a += chunk;
@@ -161,8 +161,8 @@ REX_HOOK_RAW(sub_838CC9D8) {
 }
 
 // CRT strchr.
-BANJO_HOT_SYM_DECL(sub_838CA8F0)
-REX_HOOK_RAW(sub_838CA8F0) {
+BANJO_HOT_SYM_DECL(sub_83955BB0)
+REX_HOOK_RAW(sub_83955BB0) {
   uint32_t s = ctx.r3.u32;
   const uint32_t ch = ctx.r4.u32;
   if (ch > 255u) {
@@ -174,7 +174,7 @@ REX_HOOK_RAW(sub_838CA8F0) {
     const uint32_t chunk = 4096u - (s & 4095u);
     if (!::banjo::hand::detail::Straight(s, chunk)) [[unlikely]] {
       ctx.r3.u64 = s;
-      __imp__sub_838CA8F0(ctx, base);
+      __imp__sub_83955BB0(ctx, base);
       return;
     }
     const uint8_t* p = ::banjo::hot::Raw(base, s);
@@ -204,7 +204,7 @@ REX_HOOK_RAW(sub_838CA8F0) {
     }
     if (uint64_t(s) + chunk > 0xFFFFFFFFull) [[unlikely]] {
       ctx.r3.u64 = s;
-      __imp__sub_838CA8F0(ctx, base);
+      __imp__sub_83955BB0(ctx, base);
       return;
     }
     s += chunk;
@@ -212,8 +212,8 @@ REX_HOOK_RAW(sub_838CA8F0) {
 }
 
 // CRT strncmp.
-BANJO_HOT_SYM_DECL(sub_838C9070)
-REX_HOOK_RAW(sub_838C9070) {
+BANJO_HOT_SYM_DECL(sub_83954360)
+REX_HOOK_RAW(sub_83954360) {
   const int32_t n_signed = ctx.r5.s32;
   if (n_signed <= 0) {
     ctx.r3.s64 = 0;
@@ -231,7 +231,7 @@ REX_HOOK_RAW(sub_838C9070) {
       ctx.r3.u64 = a;
       ctx.r4.u64 = b;
       ctx.r5.u64 = rem;
-      __imp__sub_838C9070(ctx, base);
+      __imp__sub_83954360(ctx, base);
       return;
     }
     const uint8_t* pa = ::banjo::hot::Raw(base, a);
@@ -250,7 +250,7 @@ REX_HOOK_RAW(sub_838C9070) {
       ctx.r3.u64 = a;
       ctx.r4.u64 = b;
       ctx.r5.u64 = rem + chunk;
-      __imp__sub_838C9070(ctx, base);
+      __imp__sub_83954360(ctx, base);
       return;
     }
     a += chunk;

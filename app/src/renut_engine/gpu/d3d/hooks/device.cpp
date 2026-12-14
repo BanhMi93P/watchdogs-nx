@@ -100,8 +100,8 @@ REXCVAR_DEFINE_BOOL(banjo_renut_core_layout, false, "Banjo/Enhancements",
 using namespace renut::gpu;
 
 // Kernel exports the device code uses.
-// Watch Dogs TU1 (XDK 2.0.21256.16384): GetCurrentThreadId is sub_82412180 (`lwz r11,256(r13); lwz r3,332(r11); blr`).
-REX_IMPORT(__imp__sub_82412180, GuestGetCurrentThreadId, u32());
+// Watch Dogs TU4 (XDK 2.0.21256.16384): GetCurrentThreadId is sub_82422188 (`lwz r11,256(r13); lwz r3,332(r11); blr`).
+REX_IMPORT(__imp__sub_82422188, GuestGetCurrentThreadId, u32());
 REX_IMPORT(__imp__RtlInitializeCriticalSection, RtlInitializeCriticalSection, void(u32));
 REX_IMPORT(__imp__KeQueryPerformanceFrequency, KeQueryPerformanceFrequency, u32());
 REX_IMPORT(__imp__KeGetCurrentProcessType, KeGetCurrentProcessType, u32());
@@ -181,7 +181,7 @@ constexpr u32 kSideBufferSize = 0x12C0;
 constexpr u32 kDeviceOffsetsMinusOne[] = {21968, 21972, 15340};
 constexpr u32 kDeviceTypeNoHardware = 2;
 constexpr u32 kDeviceOffsetGlobalQword = 11008;
-constexpr u32 kGlobalQwordVa = 0x82AD93F8;
+constexpr u32 kGlobalQwordVa = 0x82CCABB0;
 // Hardware-path fields: two critical sections, QueryPerformanceFrequency and
 // its reciprocal as floats, and words set to -1.
 constexpr u32 kDeviceOffsetCriticalSection0 = 15348;
@@ -251,39 +251,39 @@ u16 LoadCfgU16(const u8 *p, u32 off) {
   return u16(*reinterpret_cast<const be_u16 *>(p + off));
 }
 
-constexpr u32 kGuestRenderConfigGlobalVa = 0x840AB330u;
-constexpr u32 kGuestRendererGlobalVa = 0x840AAC80u;
-constexpr u32 kGuestEngineConfigGlobalVa = 0x84093DD8u;
-constexpr u32 kGuestRealtreeConfigGlobalVa = 0x84096964u;
-constexpr u32 kGuestTrafficConfigGlobalVa = 0x84080C4Cu;
-constexpr u32 kVtEngineConfig = 0x82157E68u;
-constexpr u32 kVtEngineServicesConfig = 0x82179F58u;
-constexpr u32 kVtHiResResourceLoaderConfig = 0x82179CC4u;
-constexpr u32 kVtPhysicConfig = 0x82157E24u;
-constexpr u32 kVtPhysicQuality = 0x82156E14u;
-constexpr u32 kVtRealtreeConfig = 0x8216581Cu;
-constexpr u32 kVtRealtreeSub = 0x82164438u;
-constexpr u32 kVtRenderConfig = 0x821F55E4u;
-constexpr u32 kVtRenderer = 0x821BEDE0u;
-constexpr u32 kVtRainSplashes = 0x821F5454u;
-constexpr u32 kVtQuality = 0x821F54A4u;
-constexpr u32 kVtPostFx = 0x821F4E98u;
-constexpr u32 kVtDepthPass = 0x821F4EE4u;
-constexpr u32 kVtTextureConfig = 0x821F4F34u;
-constexpr u32 kVtWater = 0x821F4FDCu;
-constexpr u32 kVtParaboloid = 0x821F51E0u;
-constexpr u32 kVtVegetation = 0x821F5028u;
-constexpr u32 kVtTerrain = 0x821F54F8u;
-constexpr u32 kVtGeometryLod = 0x821F5594u;
-constexpr u32 kVtLodDithering = 0x821F523Cu;
-constexpr u32 kVtShadow = 0x821F5548u;
-constexpr u32 kVtRoad = 0x821F5408u;
-constexpr u32 kVtParticles = 0x821F52D4u;
-constexpr u32 kVtDeferredFX = 0x821F5320u;
-constexpr u32 kVtTrafficConfig = 0x8203DE7Cu;
-constexpr u32 kVtLaneBrowser = 0x82038610u;
-constexpr u32 kVtSpawnBlob = 0x820386B0u;
-constexpr u32 kVtCivilianOptSettings = 0x82192854u;
+constexpr u32 kGuestRenderConfigGlobalVa = 0x8413B330u;
+constexpr u32 kGuestRendererGlobalVa = 0x8413AC80u;
+constexpr u32 kGuestEngineConfigGlobalVa = 0x84123DD8u;
+constexpr u32 kGuestRealtreeConfigGlobalVa = 0x84126964u;
+constexpr u32 kGuestTrafficConfigGlobalVa = 0x84110C4Cu;
+constexpr u32 kVtEngineConfig = 0x82165E64u;
+constexpr u32 kVtEngineServicesConfig = 0x8218794Cu;
+constexpr u32 kVtHiResResourceLoaderConfig = 0x821876ECu;
+constexpr u32 kVtPhysicConfig = 0x82165E20u;
+constexpr u32 kVtPhysicQuality = 0x82164DD4u;
+constexpr u32 kVtRealtreeConfig = 0x82170490u;
+constexpr u32 kVtRealtreeSub = 0x8216FB38u;
+constexpr u32 kVtRenderConfig = 0x82204518u;
+constexpr u32 kVtRenderer = 0x821CDE50u;
+constexpr u32 kVtRainSplashes = 0x822042A0u;
+constexpr u32 kVtQuality = 0x822042F0u;
+constexpr u32 kVtPostFx = 0x82204094u;
+constexpr u32 kVtDepthPass = 0x82203D00u;
+constexpr u32 kVtTextureConfig = 0x822040E0u;
+constexpr u32 kVtWater = 0x82204130u;
+constexpr u32 kVtParaboloid = 0x82203E3Cu;
+constexpr u32 kVtVegetation = 0x8220417Cu;
+constexpr u32 kVtTerrain = 0x82204344u;
+constexpr u32 kVtGeometryLod = 0x8220447Cu;
+constexpr u32 kVtLodDithering = 0x82203E98u;
+constexpr u32 kVtShadow = 0x82204394u;
+constexpr u32 kVtRoad = 0x822044CCu;
+constexpr u32 kVtParticles = 0x82203F30u;
+constexpr u32 kVtDeferredFX = 0x82203F7Cu;
+constexpr u32 kVtTrafficConfig = 0x82108E20u;
+constexpr u32 kVtLaneBrowser = 0x821039A8u;
+constexpr u32 kVtSpawnBlob = 0x82103A48u;
+constexpr u32 kVtCivilianOptSettings = 0x8219C1C4u;
 
 std::mutex g_wd_preset_mutex;
 std::atomic<int8_t> g_wd_preset_mode{-1};  // -1 uninit, 0 off, 1 balanced, 2 performance
@@ -2137,7 +2137,7 @@ void D3DDevice_InsertCallback_hook(u32 device, u32 /*type*/, u32 callback, u32 c
 
 constexpr u32 kDeviceOffsetReferenceCount = 0x3C;
 constexpr u32 kDeviceOffsetOwnerThread = 0x2A88;
-constexpr u32 kDeviceCapsVa = 0x820FC1F8;  // N&B's constant D3DCAPS9 (katamari-nx: 0x82161B30->0x820FC1F8)
+constexpr u32 kDeviceCapsVa = 0x8203BDF0;  // N&B's constant D3DCAPS9 (katamari-nx: 0x82161B30->0x820FC1F8)
 constexpr u32 kDeviceCapsSize = 0x130;
 // katamari-nx: XDK 2.0.5632 has no D3D_IsFusion and no such word (N&B's 0x82DC67D4); 0 = not a Fusion GPU.
 constexpr u32 kFusionVa = 0;      // non-zero on a Fusion GPU
@@ -2464,12 +2464,12 @@ void SetFence(u32 device_va) {
 } // namespace renut::gpu::native
 
 // ---------------------------------------------------------------------------
-// Watch Dogs TU1 device, ring, sync, fence & command buffer hooks (XDK 21256)
+// Watch Dogs TU4 device, ring, sync, fence & command buffer hooks (XDK 21256)
 // ---------------------------------------------------------------------------
 
-REX_EXTERN(__imp__sub_824CDC60);  // Direct3D_CreateDevice, the original
-REX_EXTERN(__imp__sub_824E0380);  // D3D::InitializePresentationParameters
-REX_EXTERN(__imp__sub_824DF9B0);  // D3D::InitializeApiState
+REX_EXTERN(__imp__sub_824DDB60);  // Direct3D_CreateDevice, the original
+REX_EXTERN(__imp__sub_824F0280);  // D3D::InitializePresentationParameters
+REX_EXTERN(__imp__sub_824EF8B0);  // D3D::InitializeApiState
 
 namespace {
 
@@ -2501,7 +2501,7 @@ void WatchDogsCreateDevice(PPCContext &ctx, uint8_t *base) {
   ctx.r4.u64 = kDeviceTypeNoHardware;
   {
     ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
-    __imp__sub_824CDC60(ctx, base);
+    __imp__sub_824DDB60(ctx, base);
   }
   if (ctx.r3.u32 != 0)
     return;
@@ -2538,7 +2538,7 @@ void WatchDogsCreateDevice(PPCContext &ctx, uint8_t *base) {
       ctx.r4.u64 = present_parameters;
       {
         ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
-        __imp__sub_824E0380(ctx, base);
+        __imp__sub_824F0280(ctx, base);
       }
       if (!ctx.r3.u32) {
         RGPU_ERROR("Direct3D_CreateDevice: InitializePresentationParameters failed");
@@ -2549,7 +2549,7 @@ void WatchDogsCreateDevice(PPCContext &ctx, uint8_t *base) {
     ctx.r3.u64 = device_va;
     {
       ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
-      __imp__sub_824DF9B0(ctx, base);
+      __imp__sub_824EF8B0(ctx, base);
     }
     native::RewindRing(d);
     bytes[kDeviceOffsetFlags2] &= u8(~kDeviceFlagImmediateFences);
@@ -2570,21 +2570,21 @@ void WatchDogsSynchronizeToPresentationInterval_hook(u32 device_va, u32 /*immedi
 
 }  // namespace
 
-WD_RENUT_HOOK_RAW(sub_824CDC60) {  // Direct3D_CreateDevice
+WD_RENUT_HOOK_RAW(sub_824DDB60) {  // Direct3D_CreateDevice
   WatchDogsCreateDevice(ctx, base);
 }
-WD_RENUT_HOOK(sub_824CCDA8, WatchDogsSynchronizeToPresentationInterval_hook);  // D3D_SynchronizeToPresentationInterval
-WD_RENUT_HOOK(sub_8241ACF8, KickOff_hook);                                     // D3D_CDevice_KickOff
-WD_RENUT_HOOK(sub_82415170, KickOffSegment_hook);                              // D3D_CDevice_KickOffSegment
-WD_RENUT_HOOK(sub_82416018, BeginRingBig_hook);                                // D3D_CDevice_BeginRingBig
-WD_RENUT_HOOK(sub_8241B858, RingBufferDeviceAllocate_hook);                    // D3D_RingBufferDeviceAllocate
-WD_RENUT_HOOK(sub_8241C8D8, AllocateInlineData_hook);                          // D3D_CDevice_AllocateInlineData
-WD_RENUT_HOOK(sub_824D0688, D3DDevice_SetRingBufferParameters_hook);           // D3DDevice_SetRingBufferParameters
-WD_RENUT_HOOK(sub_82422FE8, D3DDevice_Swap_hook);                              // D3DDevice_Swap
-WD_RENUT_HOOK(sub_8241D8C0, BlockOnFence_hook);                                // D3D_CDevice_BlockOnFence
-WD_RENUT_HOOK(sub_824CD478, CBlocker_Check_hook);                              // D3D_CBlocker_Check
-WD_RENUT_HOOK(sub_824D0510, IsFencePending_hook);                              // D3DDevice_IsFencePending
-WD_RENUT_HOOK_RAW(sub_82412D58) {  // D3DDevice_BeginCommandBuffer (r7 = pPersistTags, r8 = pTilingRects, r9 = TileCount)
+WD_RENUT_HOOK(sub_824DCCA8, WatchDogsSynchronizeToPresentationInterval_hook);  // D3D_SynchronizeToPresentationInterval
+WD_RENUT_HOOK(sub_8242AD28, KickOff_hook);                                     // D3D_CDevice_KickOff
+WD_RENUT_HOOK(sub_824251A8, KickOffSegment_hook);                              // D3D_CDevice_KickOffSegment
+WD_RENUT_HOOK(sub_82426050, BeginRingBig_hook);                                // D3D_CDevice_BeginRingBig
+WD_RENUT_HOOK(sub_8242B888, RingBufferDeviceAllocate_hook);                    // D3D_RingBufferDeviceAllocate
+WD_RENUT_HOOK(sub_8242C908, AllocateInlineData_hook);                          // D3D_CDevice_AllocateInlineData
+WD_RENUT_HOOK(sub_824E0588, D3DDevice_SetRingBufferParameters_hook);           // D3DDevice_SetRingBufferParameters
+WD_RENUT_HOOK(sub_82432F90, D3DDevice_Swap_hook);                              // D3DDevice_Swap
+WD_RENUT_HOOK(sub_8242D8F0, BlockOnFence_hook);                                // D3D_CDevice_BlockOnFence
+WD_RENUT_HOOK(sub_824DD378, CBlocker_Check_hook);                              // D3D_CBlocker_Check
+WD_RENUT_HOOK(sub_824E0410, IsFencePending_hook);                              // D3DDevice_IsFencePending
+WD_RENUT_HOOK_RAW(sub_82422D68) {  // D3DDevice_BeginCommandBuffer (r7 = pPersistTags, r8 = pTilingRects, r9 = TileCount)
   if (ctx.r4.u32 && ctx.r7.u32) {
     if (const auto *ptags = GuestPtr<const u8>(ctx.r7.u32)) {
       if (u8 *buf = GuestPtr<u8>(ctx.r4.u32))
@@ -2594,33 +2594,33 @@ WD_RENUT_HOOK_RAW(sub_82412D58) {  // D3DDevice_BeginCommandBuffer (r7 = pPersis
   ctx.r3.u64 = D3DDevice_BeginCommandBuffer_hook(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
                                                  ctx.r8.u32, ctx.r9.u32);
 }
-WD_RENUT_HOOK(sub_8241C400, D3DDevice_EndCommandBuffer_hook);                  // D3DDevice_EndCommandBuffer
-WD_RENUT_HOOK(sub_824E46B8, D3DDevice_RunCommandBuffer_hook);                  // D3DDevice_RunCommandBuffer
-WD_RENUT_HOOK_RAW(sub_832FBD08) {  // CConfig::Load (apply CRenderConfig preset synchronously before CRenderer/ShadowMgr)
+WD_RENUT_HOOK(sub_8242C430, D3DDevice_EndCommandBuffer_hook);                  // D3DDevice_EndCommandBuffer
+WD_RENUT_HOOK(sub_824F45B8, D3DDevice_RunCommandBuffer_hook);                  // D3DDevice_RunCommandBuffer
+WD_RENUT_HOOK_RAW(sub_8337D298) {  // CConfig::Load (apply CRenderConfig preset synchronously before CRenderer/ShadowMgr)
   const u32 cfg_va = ctx.r3.u32;
   {
     ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
-    __imp__sub_832FBD08(ctx, base);
+    __imp__sub_8337D298(ctx, base);
   }
   OnWatchdogsConfigLoaded(base, cfg_va, "CConfig::Load");
 }
-WD_RENUT_HOOK_RAW(sub_832FAF90) {  // CConfig::Reload (re-apply CRenderConfig preset & locked shadow sizes synchronously)
+WD_RENUT_HOOK_RAW(sub_8337BD58) {  // CConfig::Reload (re-apply CRenderConfig preset & locked shadow sizes synchronously)
   const u32 cfg_va = ctx.r3.u32;
   {
     ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
-    __imp__sub_832FAF90(ctx, base);
+    __imp__sub_8337BD58(ctx, base);
   }
   OnWatchdogsConfigLoaded(base, cfg_va, "CConfig::Reload");
 }
-WD_RENUT_HOOK_RAW(sub_8266B068) {  // CTrafficConfig::OnPostLoad (trim far ambient traffic/crowd before NbMaxResources forwarding)
+WD_RENUT_HOOK_RAW(sub_82ECD760) {  // CTrafficConfig::OnPostLoad (trim far ambient traffic/crowd before NbMaxResources forwarding)
   PatchWatchdogsTrafficConfig(base, ctx.r3.u32, "CTrafficConfig::OnPostLoad");
   ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
-  __imp__sub_8266B068(ctx, base);
+  __imp__sub_82ECD760(ctx, base);
 }
-WD_RENUT_HOOK_RAW(sub_8349E058) {  // GetCivilianOptimizationSettings (tighten distant NPC/cloth time-slicing)
+WD_RENUT_HOOK_RAW(sub_835263D8) {  // GetCivilianOptimizationSettings (tighten distant NPC/cloth time-slicing)
   {
     ::banjo::renut_gpu::PreservedNonVolatiles keep(ctx);
-    __imp__sub_8349E058(ctx, base);
+    __imp__sub_835263D8(ctx, base);
   }
   if (ctx.r3.u32)
     PatchWatchdogsCivilianOpt(base, ctx.r3.u32, "GetCivilianOpt");
