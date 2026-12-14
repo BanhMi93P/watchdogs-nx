@@ -45,7 +45,7 @@
     u8* const card = (u8*)(base + page);
     if (*(volatile const u8*)card) {
 #if defined(__SWITCH__) && defined(REX_QUIET_CARDS)
-      __asm__ volatile("adr x17, 1f\n\tb RexQuietCardMark_%w0\n1:" : : "r"(page << 12), "m"(*(const unsigned char(*)[])base) : "x17");
+      __asm__ volatile("adr x17, 1f\n\tb RexQuietCardMark_%w0\n1:" : : "r"(page << 12), "m"(*(const unsigned char(*)[])base) : "x16", "x17");
 #elif defined(__aarch64__)
       __asm__ volatile("strb wzr, [%0]" : : "r"(card));
 #else
