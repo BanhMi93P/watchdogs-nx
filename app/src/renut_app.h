@@ -283,10 +283,10 @@ public:
         std::error_code ec;
         const auto& upd = rt->update_data_root();
         const auto& game = rt->game_data_root();
-        if (!upd.empty() && std::filesystem::is_regular_file(upd / "disc001" / "game.xex", ec)) {
-            xex_image = "update:\\disc001\\game.xex";
-        } else if (!upd.empty() && std::filesystem::is_regular_file(upd / "game.xex", ec)) {
+        if (!upd.empty() && std::filesystem::is_regular_file(upd / "game.xex", ec)) {
             xex_image = "update:\\game.xex";
+        } else if (!upd.empty() && std::filesystem::is_regular_file(upd / "disc001" / "game.xex", ec)) {
+            xex_image = "update:\\disc001\\game.xex";
         } else if (!upd.empty() && std::filesystem::is_regular_file(upd / "disc002" / "game.xex", ec)) {
             xex_image = "update:\\disc002\\game.xex";
         } else if (!game.empty() && std::filesystem::is_regular_file(game / "game.xex", ec)) {
@@ -580,13 +580,13 @@ private:
         // game:\patch.dat and game:\patch.fat always override any older base disc files without manual TU install.
         std::vector<std::filesystem::path> update_layers;
         if (!update_root.empty()) {
-            update_layers.push_back(update_root / "disc001");
             update_layers.push_back(update_root);
+            update_layers.push_back(update_root / "disc001");
         }
         if (!exe_dir.empty()) {
-            update_layers.push_back(exe_dir / "Update" / "disc001");
             update_layers.push_back(exe_dir / "Update");
             update_layers.push_back(exe_dir / "update");
+            update_layers.push_back(exe_dir / "Update" / "disc001");
         }
         for (const auto& udir : update_layers) {
             std::error_code ec;

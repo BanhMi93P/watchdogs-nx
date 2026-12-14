@@ -102,7 +102,7 @@ Use the tables below to verify that your release files and patched Xbox 360 exec
 
 | File | Size | SHA-256 | MD5 |
 | --- | --- | --- | --- |
-| `watchdogs_nx.nro` (`v1.0.1`, ARM64 LTO) | `195,317,813 B` (`186.27 MiB`) | `2dea481b10f2816fb7adbfb61e8ac9a83061e7e0055ed28e5d78395f62764825` | `1ea5bb2c01b920bfd0e526ea4f0cfad5` |
+| `watchdogs_nx.nro` (`v1.0.1`, ARM64 LTO) | `195,317,813 B` (`186.27 MiB`) | `fd870d2f2c9e0b020c4d7fecc29df53645953d1e3c83a451062a8d671b451caa` | `fa95545eb73cdeaa22cd0d7d8586e0eb` |
 | `watchdogs_nx.toml` | `5,725 B` | `44f1262c088914cd9e1190dd216edf248bf673302622ffa2946b5c104312cdc6` | `da1de1720158c80b9af5aac736a080e2` |
 | `deko3d_glsl.bin` (`13,964` shaders) | `59,325,792 B` (`56.58 MiB`) | `549e5c67e3211c3f5c06be889c2a9615f7330ab21efa0754006883e18bf78bb2` | `0cfe1c84cc8860120b5766b1c64bbccf` |
 | `deko3d_shaders.bin` (Maxwell DKSH) | `556,632,888 B` (`530.85 MiB`) | `81240b2bb22b07d83d3b0f3817116f116d40b91032933f499a8b357df15b5a24` | `b68eed2e1ee8a84ef64379bece21a590` |

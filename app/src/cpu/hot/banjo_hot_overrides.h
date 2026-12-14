@@ -572,7 +572,7 @@ template <>
   __imp__KeWaitForMultipleObjects(ctx, base);
 
   if (ctx.r3.u32 == 1u) {
-    const uint32_t dst_base = static_cast<uint32_t>(-2079457280) + 25280u;
+    constexpr uint32_t dst_base = 0x8417AA90u;  // TU4 sub_839C8420: lis -31720 + addi -21872
     const uint32_t src_base = ::banjo::hand::wd_detail::Load32(base, obj + 60u);
     if (::banjo::hand::detail::Straight(src_base, 6144u) &&
         ::banjo::hand::detail::Straight(dst_base, 6144u)) [[likely]] {
@@ -601,7 +601,7 @@ template <>
       }
     }
 
-    const uint32_t cnt_va = static_cast<uint32_t>(-2080440320) + 8128u;
+    constexpr uint32_t cnt_va = 0x84083D98u;  // TU4 sub_839C81D8: lis -31736 + addi 15768
     if ((cnt_va & 3u) == 0u && ::banjo::hand::detail::Straight(cnt_va, 4u) &&
         ::banjo::hand::wd_detail::Load32(base, cnt_va) != 6144u) {
       uint32_t old = 0u;
@@ -613,7 +613,7 @@ template <>
       }
       if (old == 0u) {
         const uint32_t val =
-            ::banjo::hand::wd_detail::Load32(base, static_cast<uint32_t>(-2078867456) + 11268u);
+            ::banjo::hand::wd_detail::Load32(base, 0x84207404u);  // TU4 sub_839C81D8: lis -31712 + lwz 29700
         ::banjo::hand::wd_detail::Store32(base, obj + 100u, val);
         Card(base, obj + 100u, 4u);
       } else {
