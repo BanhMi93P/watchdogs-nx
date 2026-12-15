@@ -166,7 +166,7 @@ option(RENUT_CARD_BIT_TEST "Store cards: the test is the address's sign bit (exa
 if(RENUT_CARD_BIT_TEST)
     add_compile_definitions(REX_CARD_BIT_TEST)
 endif()
-option(RENUT_QUIET_CARDS "Switch: cards cleared by one assembly routine that keeps every register (exact)" ON)
+option(RENUT_QUIET_CARDS "Switch: cards cleared by one assembly routine that keeps every register (exact)" OFF)
 if(RENUT_QUIET_CARDS)
     add_compile_definitions(REX_QUIET_CARDS)
 endif()

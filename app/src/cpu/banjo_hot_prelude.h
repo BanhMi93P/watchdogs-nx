@@ -36,6 +36,9 @@
 // - "no run" is 0x100000, outside the 20-bit pages: port 74's 0xFFFFF was also the top page of the 0xE0000000 view,
 //   whose run was then never marked.
 // BLUR_CARD_RUN_ALL_PAGES (compile time): port 74's macros as they were.
+#if defined(REX_CARD_BIT_TEST) && defined(__SWITCH__) && !defined(REX_QUIET_CARDS)
+extern "C" __attribute__((visibility("hidden"))) unsigned char rex_card_groups[];
+#endif
 [[gnu::always_inline]] static inline void rex_card_mark_(uint8_t* base, u32 page) {
   // blur-nx (2026-11-13, #38 / #66's census, PC only): 26 the copies' flushes with a run pending (the 16:05 census
   // counted every flush, an empty one too), 33 of them on a page Renut reads, 34 of those that wrote the card.
@@ -46,6 +49,9 @@
     if (*(volatile const u8*)card) {
 #if defined(__SWITCH__) && defined(REX_QUIET_CARDS)
       __asm__ volatile("adr x17, 1f\n\tb RexQuietCardMark_%w0\n1:" : : "r"(page << 12), "m"(*(const unsigned char(*)[])base) : "x16", "x17");
+#elif defined(__SWITCH__)
+      *(volatile u8*)card = 0;
+      __asm__ volatile("dmb ishst\n\tstrb wzr, [%0, %1]" : : "r"(rex_card_groups), "r"((uintptr_t)(page >> 6)));
 #elif defined(__aarch64__)
       __asm__ volatile("strb wzr, [%0]" : : "r"(card));
 #else
