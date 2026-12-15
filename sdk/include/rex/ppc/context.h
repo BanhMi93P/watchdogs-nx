@@ -126,7 +126,7 @@ struct CRRegister {
 #endif
   }
 
-  inline void setFromMask(simde__m128 mask, int imm) noexcept {
+  [[gnu::always_inline]] inline void setFromMask(simde__m128 mask, int imm) noexcept {
 #if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(REX_SETFROMMASK_MOVEMASK)
     // sasrt-nx (2026-11-11, port 71; its idea 43 B4): cr6 of a vcmp*fp. with the all-lanes immediate (the only one the
     // generator emits): lt when every lane's sign bit is set, eq when none is, for any mask. Each lane to all-ones /
@@ -151,7 +151,7 @@ struct CRRegister {
     so = 0;
   }
 
-  inline void setFromMask(simde__m128i mask, int imm) noexcept {
+  [[gnu::always_inline]] inline void setFromMask(simde__m128i mask, int imm) noexcept {
 #if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(REX_SETFROMMASK_MOVEMASK)
     // (Port 71, the byte form: vcmp*. on integers, immediate 0xFFFF.) Each byte to all-ones / zero by its sign, two
     // bytes' halves into one byte (shift right by 4 and narrow), read as one 64-bit word.

@@ -682,10 +682,18 @@ void WdEndVertices_hook(u32 device) {
 
 }  // namespace
 
-WD_RENUT_HOOK(sub_82426BB8, D3DDevice_DrawVertices_hook);         // D3DDevice_DrawVertices
-WD_RENUT_HOOK(sub_82425BD8, D3DDevice_DrawIndexedVertices_hook);  // D3DDevice_DrawIndexedVertices
-WD_RENUT_HOOK(sub_824E8810, D3DDevice_BeginVertices_hook);        // D3DDevice_BeginVertices
-WD_RENUT_HOOK(sub_824E8800, WdEndVertices_hook);                  // D3DDevice_EndVertices
+WD_RENUT_HOOK_RAW(sub_82426BB8) {
+  D3DDevice_DrawVertices_hook(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
+}
+WD_RENUT_HOOK_RAW(sub_82425BD8) {
+  D3DDevice_DrawIndexedVertices_hook(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);
+}
+WD_RENUT_HOOK_RAW(sub_824E8810) {
+  ctx.r3.u64 = D3DDevice_BeginVertices_hook(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
+}
+WD_RENUT_HOOK_RAW(sub_824E8800) {
+  WdEndVertices_hook(ctx.r3.u32);
+}
 
 // void D3DDevice_ClearF(...) [sub_824CBA60]: Z in f1 (r7's slot), Stencil in r8.
 WD_RENUT_HOOK_RAW(sub_824DB960) {

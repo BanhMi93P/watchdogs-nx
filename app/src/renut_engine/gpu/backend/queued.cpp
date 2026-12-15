@@ -1428,7 +1428,7 @@ void NarrowCheckLocked(const DrawCapture &capture, const u8 *device) {
   // blur-nx (2026-11-10, port 76; its key 215)
   SetReplayStackHeaders(capture->stack_headers.count ? &capture->stack_headers : nullptr);
   if (capture->binding) {  // halo3-nx (2026-11-03): after a replay's, this draw's own
-    ApplyBindingLocked(capture->binding);
+    ApplyBindingFastLocked(capture->binding);
     capture->binding = 0;
   }
   if (capture->snapshot != SnapshotKind::Whole && ChainConstantsOn()) {
@@ -1541,7 +1541,7 @@ void QueueTwinPair(DrawCapture *a, DrawCapture *b) {
       g_chain_hint = {};
       SetReplayStackHeaders(c->stack_headers.count ? &c->stack_headers : nullptr);
       if (c->binding) {
-        ApplyBindingLocked(c->binding);
+        ApplyBindingFastLocked(c->binding);
         c->binding = 0;
       }
       if (c->snapshot != SnapshotKind::Whole && ChainConstantsOn()) {

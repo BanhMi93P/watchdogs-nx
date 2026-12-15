@@ -371,12 +371,42 @@ struct CallHead { void (*fn)(const void *); uint64_t serial; uint32_t size, pad;
 // and with 'nan_flush' a word whose exponent is all ones zeroed (CopyAndSwapGroup's rule). 'n' a multiple of 16.
 void SwapWordsInPlace(uint8_t *p, uint32_t n, bool nan_flush) {
 #if defined(__aarch64__)
-  const uint32x4_t exponent = vdupq_n_u32(0x7F800000u);
-  for (uint32_t i = 0; i + 16 <= n; i += 16) {
-    uint32x4_t w = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + i)));
-    if (nan_flush)
+  uint32_t i = 0;
+  if (nan_flush) {
+    const uint32x4_t exponent = vdupq_n_u32(0x7F800000u);
+    for (; i + 64 <= n; i += 64) {
+      uint32x4_t w0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + i + 0)));
+      uint32x4_t w1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + i + 16)));
+      uint32x4_t w2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + i + 32)));
+      uint32x4_t w3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + i + 48)));
+      w0 = vbicq_u32(w0, vceqq_u32(vandq_u32(w0, exponent), exponent));
+      w1 = vbicq_u32(w1, vceqq_u32(vandq_u32(w1, exponent), exponent));
+      w2 = vbicq_u32(w2, vceqq_u32(vandq_u32(w2, exponent), exponent));
+      w3 = vbicq_u32(w3, vceqq_u32(vandq_u32(w3, exponent), exponent));
+      vst1q_u8(p + i + 0, vreinterpretq_u8_u32(w0));
+      vst1q_u8(p + i + 16, vreinterpretq_u8_u32(w1));
+      vst1q_u8(p + i + 32, vreinterpretq_u8_u32(w2));
+      vst1q_u8(p + i + 48, vreinterpretq_u8_u32(w3));
+    }
+    for (; i + 16 <= n; i += 16) {
+      uint32x4_t w = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + i)));
       w = vbicq_u32(w, vceqq_u32(vandq_u32(w, exponent), exponent));
-    vst1q_u8(p + i, vreinterpretq_u8_u32(w));
+      vst1q_u8(p + i, vreinterpretq_u8_u32(w));
+    }
+  } else {
+    for (; i + 64 <= n; i += 64) {
+      const uint8x16_t w0 = vrev32q_u8(vld1q_u8(p + i + 0));
+      const uint8x16_t w1 = vrev32q_u8(vld1q_u8(p + i + 16));
+      const uint8x16_t w2 = vrev32q_u8(vld1q_u8(p + i + 32));
+      const uint8x16_t w3 = vrev32q_u8(vld1q_u8(p + i + 48));
+      vst1q_u8(p + i + 0, w0);
+      vst1q_u8(p + i + 16, w1);
+      vst1q_u8(p + i + 32, w2);
+      vst1q_u8(p + i + 48, w3);
+    }
+    for (; i + 16 <= n; i += 16) {
+      vst1q_u8(p + i, vrev32q_u8(vld1q_u8(p + i)));
+    }
   }
 #else
   for (uint32_t i = 0; i + 4 <= n; i += 4) {

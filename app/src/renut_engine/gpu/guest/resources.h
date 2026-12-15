@@ -125,6 +125,8 @@ struct ShaderRecord {
   // render thread at the first draw.
   mutable u32 bool_spec_mask[8] = {};
   mutable bool bool_spec_read = false;
+  mutable const plume::RenderShader *preshader_host = nullptr;
+  mutable const std::vector<uint32_t> *preshader[2] = {};
 
   // The bound declaration's per-stream strides in bytes, used where SetStreamSource was given a zero stride (keep the
   // bound one); the fetch declaration's.

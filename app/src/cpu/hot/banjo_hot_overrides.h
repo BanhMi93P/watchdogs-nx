@@ -6,7 +6,10 @@
 #include <cmath>
 #include <cstring>
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 3
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 0
+REX_EXTERN(sub_8254C320);
+#endif
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 2
 REX_EXTERN(__imp__KeSetEvent);
 REX_EXTERN(__imp__KeWaitForMultipleObjects);
 REX_EXTERN(__imp__XAudioSubmitRenderDriverFrame);
@@ -95,7 +98,7 @@ namespace w38_detail {
 
 }  // namespace w38_detail
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 8
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 2
 namespace n_82542590 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
 }  // namespace n_82542590
@@ -119,7 +122,9 @@ template <>
   Card(base, out, 8u);
   return true;
 }
+#endif  // BANJO_HOT_SHARD_ID == 2
 
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 5
 namespace n_82430308 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
 }  // namespace n_82430308
@@ -171,9 +176,9 @@ template <>
   ctx.r3.u64 = 1u;
   return true;
 }
-#endif  // BANJO_HOT_SHARD_ID == 8
+#endif  // BANJO_HOT_SHARD_ID == 5
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 11
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 6
 namespace n_8250C098 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
 }  // namespace n_8250C098
@@ -232,9 +237,9 @@ template <>
   ctx.r3.s64 = -1;
   return true;
 }
-#endif  // BANJO_HOT_SHARD_ID == 11
+#endif  // BANJO_HOT_SHARD_ID == 6
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 6
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 7
 namespace n_837653D8 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
 }  // namespace n_837653D8
@@ -280,9 +285,9 @@ template <>
   Card(base, out_va, 4u);
   return true;
 }
-#endif  // BANJO_HOT_SHARD_ID == 6
+#endif  // BANJO_HOT_SHARD_ID == 7
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 4
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 6
 namespace n_82424498 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
 }  // namespace n_82424498
@@ -333,9 +338,9 @@ template <>
   ctx.r3.u64 = 0u;
   return true;
 }
-#endif  // BANJO_HOT_SHARD_ID == 4
+#endif  // BANJO_HOT_SHARD_ID == 6
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 8
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 3
 namespace n_82423BC8 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
 }  // namespace n_82423BC8
@@ -407,9 +412,9 @@ template <>
   ctx.r3.u64 = best;
   return true;
 }
-#endif  // BANJO_HOT_SHARD_ID == 8
+#endif  // BANJO_HOT_SHARD_ID == 3
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 10
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 3
 namespace n_83374F68 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
 }  // namespace n_83374F68
@@ -453,9 +458,9 @@ template <>
     }
   }
 }
-#endif  // BANJO_HOT_SHARD_ID == 10
+#endif  // BANJO_HOT_SHARD_ID == 3
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 2
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 6
 namespace n_833B4930 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
 }  // namespace n_833B4930
@@ -508,9 +513,9 @@ template <>
   ctx.r3.u64 = out_va;
   return true;
 }
-#endif  // BANJO_HOT_SHARD_ID == 2
+#endif  // BANJO_HOT_SHARD_ID == 6
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 3
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 2
 namespace n_839C8420 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
 }  // namespace n_839C8420
@@ -576,17 +581,44 @@ template <>
     const uint32_t src_base = ::banjo::hand::wd_detail::Load32(base, obj + 60u);
     if (::banjo::hand::detail::Straight(src_base, 6144u) &&
         ::banjo::hand::detail::Straight(dst_base, 6144u)) [[likely]] {
-      const uint8_t* src_p = Raw(base, src_base);
-      uint8_t* dst_p = Raw(base, dst_base);
-      for (uint32_t i = 0; i < 256u; ++i) {
-        const uint8_t* row = src_p + size_t(i) * 24u;
-        for (uint32_t c = 0; c < 6u; ++c) {
-          uint32_t raw_be = 0;
-          std::memcpy(&raw_be, row + size_t(c) * 4u, 4);
-          raw_be = ::banjo::hand::wd_detail::CopyFloat32BitsAny(raw_be);
-          std::memcpy(dst_p + size_t(c) * 1024u + size_t(i) * 4u, &raw_be, 4);
+      const uint32_t* src_u32 = reinterpret_cast<const uint32_t*>(Raw(base, src_base));
+      uint32_t* dst_u32 = reinterpret_cast<uint32_t*>(Raw(base, dst_base));
+      uint32_t j = 0u;
+#if defined(__aarch64__)
+      uint32_t* const d0 = dst_u32 + 0u * 256u;
+      uint32_t* const d1 = dst_u32 + 1u * 256u;
+      uint32_t* const d2 = dst_u32 + 2u * 256u;
+      uint32_t* const d3 = dst_u32 + 3u * 256u;
+      uint32_t* const d4 = dst_u32 + 4u * 256u;
+      uint32_t* const d5 = dst_u32 + 5u * 256u;
+      for (; j < 256u; j += 4u) {
+        const uint32_t* s6 = src_u32 + j * 6u;
+        const uint32x4_t q0 = vld1q_u32(s6 + 0u);
+        const uint32x4_t q1 = vld1q_u32(s6 + 4u);
+        const uint32x4_t q2 = vld1q_u32(s6 + 8u);
+        const uint32x4_t q3 = vld1q_u32(s6 + 12u);
+        const uint32x4_t q4 = vld1q_u32(s6 + 16u);
+        const uint32x4_t q5 = vld1q_u32(s6 + 20u);
+        const uint32x4_t t01_lo = vcombine_u32(vget_low_u32(q0), vget_high_u32(q1));
+        const uint32x4_t t23_lo = vcombine_u32(vget_high_u32(q0), vget_low_u32(q2));
+        const uint32x4_t t45_lo = vcombine_u32(vget_low_u32(q1), vget_high_u32(q2));
+        const uint32x4_t t01_hi = vcombine_u32(vget_low_u32(q3), vget_high_u32(q4));
+        const uint32x4_t t23_hi = vcombine_u32(vget_high_u32(q3), vget_low_u32(q5));
+        const uint32x4_t t45_hi = vcombine_u32(vget_low_u32(q4), vget_high_u32(q5));
+        vst1q_u32(d0 + j, ::banjo::hand::wd_detail::CopyFloat32BitsAny4(vuzp1q_u32(t01_lo, t01_hi)));
+        vst1q_u32(d1 + j, ::banjo::hand::wd_detail::CopyFloat32BitsAny4(vuzp2q_u32(t01_lo, t01_hi)));
+        vst1q_u32(d2 + j, ::banjo::hand::wd_detail::CopyFloat32BitsAny4(vuzp1q_u32(t23_lo, t23_hi)));
+        vst1q_u32(d3 + j, ::banjo::hand::wd_detail::CopyFloat32BitsAny4(vuzp2q_u32(t23_lo, t23_hi)));
+        vst1q_u32(d4 + j, ::banjo::hand::wd_detail::CopyFloat32BitsAny4(vuzp1q_u32(t45_lo, t45_hi)));
+        vst1q_u32(d5 + j, ::banjo::hand::wd_detail::CopyFloat32BitsAny4(vuzp2q_u32(t45_lo, t45_hi)));
+      }
+#else
+      for (; j < 256u; ++j) {
+        for (uint32_t c = 0u; c < 6u; ++c) {
+          dst_u32[c * 256u + j] = ::banjo::hand::wd_detail::CopyFloat32BitsAny(src_u32[j * 6u + c]);
         }
       }
+#endif
       Card(base, dst_base, 6144u);
     } else {
       for (uint32_t i = 0; i < 256u; ++i) {
@@ -652,9 +684,9 @@ template <>
   ctx.lr = saved_lr;
   return true;
 }
-#endif  // BANJO_HOT_SHARD_ID == 3
+#endif  // BANJO_HOT_SHARD_ID == 2
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 10
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 6
 namespace n_83985098 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
 }  // namespace n_83985098
@@ -770,9 +802,9 @@ template <>
   ctx.r3.u64 = 1u;
   return true;
 }
-#endif  // BANJO_HOT_SHARD_ID == 10
+#endif  // BANJO_HOT_SHARD_ID == 6
 
-#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 7
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 8
 namespace n_8242AA90 {
 BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
 }  // namespace n_8242AA90
@@ -808,6 +840,73 @@ template <>
   ctx.r3.u64 = first;
   return true;
 }
-#endif  // BANJO_HOT_SHARD_ID == 7
+#endif  // BANJO_HOT_SHARD_ID == 8
+
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 0
+namespace n_8252AA88 {
+BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
+}  // namespace n_8252AA88
+
+struct Calls_8252AA88 {
+  template <class S>
+  [[gnu::always_inline]] static inline void sub_8254C320(PPCContext& ctx, uint8_t* base, S&) {
+    ::sub_8254C320(ctx, base);
+  }
+};
+
+template <>
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_8252AA88::Native>(PPCContext& ctx, uint8_t* base) {
+  ::banjo::hot::Fast s;
+  return ::banjo::hand::n_8252AA88::Native<Calls_8252AA88>(ctx, base, s);
+}
+#endif  // BANJO_HOT_SHARD_ID == 0
+
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 2
+namespace n_82423F18 {
+BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
+}  // namespace n_82423F18
+
+template <>
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_82423F18::Native>(PPCContext& ctx, uint8_t* base) {
+  ::banjo::hot::Fast s;
+  return ::banjo::hand::n_82423F18::Native(ctx, base, s);
+}
+#endif  // BANJO_HOT_SHARD_ID == 2
+
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 11
+namespace n_82431968 {
+BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
+}  // namespace n_82431968
+
+template <>
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_82431968::Native>(PPCContext& ctx, uint8_t* base) {
+  ::banjo::hot::Fast s;
+  return ::banjo::hand::n_82431968::Native(ctx, base, s);
+}
+#endif  // BANJO_HOT_SHARD_ID == 11
+
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 10
+namespace n_839848D0 {
+BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
+}  // namespace n_839848D0
+
+template <>
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_839848D0::Native>(PPCContext& ctx, uint8_t* base) {
+  ::banjo::hot::Fast s;
+  return ::banjo::hand::wd_lzx::RunTop<true>(ctx, base, s, &__imp__sub_83984128, &__imp__sub_839844A0);
+}
+#endif  // BANJO_HOT_SHARD_ID == 10
+
+#if defined(BANJO_HOT_SHARD_ID) && BANJO_HOT_SHARD_ID == 6
+namespace n_839840B8 {
+BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& ctx, uint8_t* base);
+}  // namespace n_839840B8
+
+template <>
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_839840B8::Native>(PPCContext& ctx, uint8_t* base) {
+  ::banjo::hot::Fast s;
+  return ::banjo::hand::wd_lzx::RunTop<false>(ctx, base, s, &__imp__sub_83983A78, &__imp__sub_83983D38);
+}
+#endif  // BANJO_HOT_SHARD_ID == 6
 
 }  // namespace banjo::hot

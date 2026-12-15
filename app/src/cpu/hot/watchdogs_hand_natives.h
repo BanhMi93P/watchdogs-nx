@@ -1940,6 +1940,177 @@ template <bool kAligned, class S>
   const int32_t start_bufpos = bufpos;
   const int32_t endpos = int32_t(endpos64);
 
+  auto emit_match = [&](uint32_t offset, uint32_t match_len) [[gnu::always_inline]] {
+    const uint32_t match_src = (uint32_t(bufpos) - offset) & window_mask;
+    const uint32_t dist = uint32_t(bufpos) - match_src;
+    uint8_t* dst = win + uint32_t(bufpos);
+    const uint8_t* src = win + match_src;
+    if (dist < match_len && dist < 16u) {
+      if (dist == 1u) {
+        std::memset(dst, src[0], match_len);
+      } else {
+        for (uint32_t k = 0u; k < match_len; ++k)
+          dst[k] = src[k];
+      }
+    } else {
+      uint32_t rem = match_len;
+#if defined(__aarch64__)
+      while (rem >= 16u) {
+        vst1q_u8(dst, vld1q_u8(src));
+        dst += 16;
+        src += 16;
+        rem -= 16u;
+      }
+#else
+      while (rem >= 16u) {
+        std::memcpy(dst, src, 16);
+        dst += 16;
+        src += 16;
+        rem -= 16u;
+      }
+#endif
+      if (rem >= 8u) {
+        uint64_t v;
+        std::memcpy(&v, src, 8);
+        std::memcpy(dst, &v, 8);
+        dst += 8;
+        src += 8;
+        rem -= 8u;
+      }
+      if (rem >= 4u) {
+        uint32_t v;
+        std::memcpy(&v, src, 4);
+        std::memcpy(dst, &v, 4);
+        dst += 4;
+        src += 4;
+        rem -= 4u;
+      }
+      while (rem--)
+        *dst++ = *src++;
+    }
+    bufpos += int32_t(match_len);
+  };
+
+  // Wave 47: 64-bit bitbuffer fast path while >= 8 input bytes remain (eliminates per-field refill & inend checks).
+  int32_t valid64 = bitcount + 16;
+  if (valid64 >= 0 && valid64 <= 32 && inpos + 8 <= inend) {
+    uint64_t b64 = (valid64 == 0) ? 0ull : (uint64_t(bitbuf & (~0u << (32 - valid64))) << 32);
+    auto refill32 = [&]() [[gnu::always_inline]] {
+      uint32_t raw;
+      std::memcpy(&raw, inpos, 4);
+      inpos += 4;
+      const uint64_t w32 = uint64_t((raw << 16) | (raw >> 16));
+      b64 |= w32 << (32 - valid64);
+      valid64 += 32;
+    };
+    while (bufpos < endpos && inpos + 8 <= inend) {
+      if (valid64 < 32) refill32();
+      uint32_t top = uint32_t(b64 >> 32);
+      int32_t sym = LoadI16Be(main_tbl + ((top >> 21) & 0x7FEu));
+      if (sym < 0) {
+        uint32_t mask = 1u << 21;
+        do {
+          const uint32_t bit = (top & mask) != 0u ? 1u : 0u;
+          mask >>= 1;
+          sym = LoadI16Be(main_lr + (uint32_t(bit - uint32_t(sym << 1)) << 1));
+        } while (sym < 0);
+      }
+      {
+        const uint32_t nb = main_len[uint32_t(sym)];
+        b64 = (nb >= 64u) ? 0ull : (b64 << nb);
+        valid64 -= int32_t(nb);
+      }
+      if (sym < 256) {
+        win[bufpos++] = uint8_t(sym);
+        continue;
+      }
+      const int32_t code = sym - 256;
+      uint32_t len_hdr = uint32_t(code) & 7u;
+      if (len_hdr == 7u) {
+        top = uint32_t(b64 >> 32);
+        int32_t lsym = LoadI16Be(len_tbl + ((top >> 23) & 0x1FEu));
+        if (lsym < 0) {
+          uint32_t mask = 1u << 23;
+          do {
+            const uint32_t bit = (top & mask) != 0u ? 1u : 0u;
+            mask >>= 1;
+            lsym = LoadI16Be(len_lr + (uint32_t(bit - uint32_t(lsym << 1)) << 1));
+          } while (lsym < 0);
+        }
+        const uint32_t nb = len_len[uint32_t(lsym)];
+        b64 = (nb >= 64u) ? 0ull : (b64 << nb);
+        valid64 -= int32_t(nb);
+        len_hdr = uint32_t(lsym) + 7u;
+      }
+      const int32_t slot = int8_t(code >> 3);
+      uint32_t offset;
+      if (slot > 2) {
+        if (valid64 < 32) refill32();
+        if constexpr (kAligned) {
+          const uint32_t eb = extra_bits[uint32_t(slot)];
+          if (eb >= 3u) {
+            uint32_t vbits = 0u;
+            if (eb > 3u) {
+              const uint32_t n = eb - 3u;
+              const uint32_t rsh = 35u - eb;
+              const uint32_t t0 = uint32_t(b64 >> 32);
+              vbits = (rsh & 32u) ? 0u : (t0 >> (rsh & 31u));
+              b64 <<= n;
+              valid64 -= int32_t(n);
+            }
+            const int32_t asym = int8_t(aligned_tbl[uint32_t(b64 >> 32) >> 25]);
+            const uint32_t alen = aligned_len[uint32_t(asym)];
+            b64 <<= alen;
+            valid64 -= int32_t(alen);
+            offset = LoadU32Be(pos_base + uint32_t(slot) * 4u) + (vbits << 3) + uint32_t(asym);
+          } else if (eb != 0u) {
+            const uint32_t rsh = 32u - eb;
+            const uint32_t vbits = uint32_t(b64 >> 32) >> rsh;
+            b64 <<= eb;
+            valid64 -= int32_t(eb);
+            offset = LoadU32Be(pos_base + uint32_t(slot) * 4u) + vbits;
+          } else {
+            offset = LoadU32Be(pos_base + uint32_t(slot) * 4u);
+          }
+        } else {
+          if (slot > 3) {
+            const uint32_t eb = extra_bits[uint32_t(slot)];
+            const uint32_t rsh = 32u - eb;
+            const uint32_t vbits = (rsh & 32u) ? 0u : (uint32_t(b64 >> 32) >> (rsh & 31u));
+            b64 <<= eb;
+            valid64 -= int32_t(eb);
+            offset = LoadU32Be(pos_base + uint32_t(slot) * 4u) + vbits;
+          } else {
+            offset = LoadU32Be(pos_base + 12u);
+          }
+        }
+        r2 = r1;
+        r1 = r0;
+        r0 = offset;
+      } else if (slot == 0) {
+        offset = r0;
+      } else if (slot == 1) {
+        offset = r1;
+        r1 = r0;
+        r0 = offset;
+      } else {
+        offset = r2;
+        r2 = r0;
+        r0 = offset;
+      }
+      emit_match(offset, len_hdr + 2u);
+    }
+    while (valid64 > 32) {
+      inpos -= 2;
+      valid64 -= 16;
+    }
+    bitbuf = uint32_t(b64 >> 32);
+    if (valid64 < 32) {
+      bitbuf &= (valid64 <= 0) ? 0u : (~0u << (32 - valid64));
+    }
+    bitcount = valid64 - 16;
+  }
+
   auto refill16 = [&]() [[gnu::always_inline]] {
     const uint32_t w = uint32_t(inpos[0]) | (uint32_t(inpos[1]) << 8);
     inpos += 2;
@@ -2063,56 +2234,7 @@ template <bool kAligned, class S>
       r2 = r0;
       r0 = offset;
     }
-
-    const uint32_t match_len = len_hdr + 2u;
-    const uint32_t match_src = (uint32_t(bufpos) - offset) & window_mask;
-    const uint32_t dist = uint32_t(bufpos) - match_src;
-    uint8_t* dst = win + uint32_t(bufpos);
-    const uint8_t* src = win + match_src;
-    if (dist < match_len && dist < 16u) {
-      if (dist == 1u) {
-        std::memset(dst, src[0], match_len);
-      } else {
-        for (uint32_t k = 0u; k < match_len; ++k)
-          dst[k] = src[k];
-      }
-    } else {
-      uint32_t rem = match_len;
-#if defined(__aarch64__)
-      while (rem >= 16u) {
-        vst1q_u8(dst, vld1q_u8(src));
-        dst += 16;
-        src += 16;
-        rem -= 16u;
-      }
-#else
-      while (rem >= 16u) {
-        std::memcpy(dst, src, 16);
-        dst += 16;
-        src += 16;
-        rem -= 16u;
-      }
-#endif
-      if (rem >= 8u) {
-        uint64_t v;
-        std::memcpy(&v, src, 8);
-        std::memcpy(dst, &v, 8);
-        dst += 8;
-        src += 8;
-        rem -= 8u;
-      }
-      if (rem >= 4u) {
-        uint32_t v;
-        std::memcpy(&v, src, 4);
-        std::memcpy(dst, &v, 4);
-        dst += 4;
-        src += 4;
-        rem -= 4u;
-      }
-      while (rem--)
-        *dst++ = *src++;
-    }
-    bufpos += int32_t(match_len);
+    emit_match(offset, len_hdr + 2u);
   }
 
   StoreU32Be(cp + 12, r0);
@@ -2128,6 +2250,60 @@ template <bool kAligned, class S>
   ::banjo::hot::Card(base, ctx_va + 11952u, 12u);
   out_r3 = uint64_t(uint32_t(bufpos - endpos));
   return true;
+}
+
+template <bool kAligned, class S, class PrefixFn, class MainFn>
+[[gnu::always_inline]] inline bool RunTop(PPCContext& __restrict ctx, uint8_t* base, S& s,
+                                          PrefixFn&& prefix_fn, MainFn&& main_fallback_fn) {
+  const uint32_t ctx_va = ctx.r3.u32;
+  int32_t bufpos = int32_t(ctx.r4.u32);
+  const int32_t orig_bufpos = bufpos;
+  const int32_t amount = int32_t(ctx.r5.u32);
+  if (bufpos < 0 || !::banjo::hand::detail::Straight(ctx_va, 11964u)) [[unlikely]]
+    return false;
+  int32_t rem = amount;
+  bool did_prefix = false;
+  if (bufpos < 257) {
+    const int32_t sub_amt = (257 - bufpos < amount) ? (257 - bufpos) : amount;
+    const uint64_t orig_lr = ctx.lr;
+    ctx.r3.u64 = ctx_va;
+    ctx.r4.u64 = uint32_t(bufpos);
+    ctx.r5.u64 = uint32_t(sub_amt);
+    ctx.lr = kAligned ? 0x8398490Cu : 0x839840F4u;
+    prefix_fn(ctx, base);
+    ctx.lr = orig_lr;
+    if (s.Stopped()) return true;
+    const int32_t new_bufpos = int32_t(ctx.r3.u32);
+    ::banjo::hand::wd_detail::Store32(base, ctx_va + 11960u, uint32_t(new_bufpos));
+    ::banjo::hot::Card(base, ctx_va + 11960u, 4u);
+    if (s.Stopped()) return true;
+    rem = int32_t(uint32_t(bufpos) - uint32_t(new_bufpos) + uint32_t(amount));
+    if (rem <= 0) {
+      ctx.r3.u64 = uint64_t(int64_t(rem));
+      return true;
+    }
+    bufpos = new_bufpos;
+    did_prefix = true;
+  }
+  uint64_t out_r3 = 0;
+  if (bufpos >= 0 && RunFast<kAligned>(base, ctx_va, bufpos, rem, s, out_r3)) {
+    ctx.r3.u64 = out_r3;
+    return true;
+  }
+  if (did_prefix) {
+    const uint64_t orig_lr = ctx.lr;
+    ctx.r3.u64 = ctx_va;
+    ctx.r4.u64 = uint32_t(bufpos);
+    ctx.r5.u64 = uint32_t(rem);
+    ctx.lr = kAligned ? 0x83984938u : 0x83984120u;
+    main_fallback_fn(ctx, base);
+    ctx.lr = orig_lr;
+    return true;
+  }
+  ctx.r3.u64 = ctx_va;
+  ctx.r4.u64 = uint32_t(orig_bufpos);
+  ctx.r5.u64 = uint32_t(amount);
+  return false;
 }
 }  // namespace wd_lzx
 
@@ -2509,3 +2685,192 @@ template <class S>
   return Run(ctx, base, ctx.r3.u32, ctx.r4.u32, s);
 }
 }  // namespace n_8396EA28
+
+// Wave 47: Disrupt job-system dequeue fast-empty path (59.3M calls, 381M arcs).
+// Returns immediately with zero stack frame/spills when both queues are empty; falls through otherwise.
+namespace n_82423F18 {
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
+  if constexpr (!std::is_same_v<S, ::banjo::hot::Fast>) {
+    return false;
+  }
+#if BANJO_HOT_GUARD_FORMS
+  if (::banjo::hot::InGuardAttempt()) [[unlikely]] {
+    return false;
+  }
+#endif
+  if (!On(kWdLockFreePool)) [[unlikely]] return false;
+  const uint32_t mgr = ctx.r3.u32;
+  if (!detail::Straight(mgr, 34944u)) [[unlikely]] return false;
+  const uint32_t cap = wd_detail::Load32(base, mgr + 2116u);
+  const uint32_t q0 = (cap == 2048u) ? (mgr + 2128u) : (mgr + 16u);
+  const uint32_t q1 = q0 + ((cap == 2048u) ? 16400u : 1040u);
+  if (((q0 | q1) & 7u) != 0u) [[unlikely]] return false;
+  const uint64_t ht0 = __atomic_load_n(reinterpret_cast<const uint64_t*>(::banjo::hot::Raw(base, q0)), __ATOMIC_ACQUIRE);
+  if (uint32_t(ht0) != uint32_t(ht0 >> 32)) return false;
+  const uint64_t ht1 = __atomic_load_n(reinterpret_cast<const uint64_t*>(::banjo::hot::Raw(base, q1)), __ATOMIC_ACQUIRE);
+  if (uint32_t(ht1) != uint32_t(ht1 >> 32)) return false;
+  s.Hand(kWdLockFreePool, 0u);
+  ctx.r3.u64 = 0u;
+  return true;
+}
+
+}  // namespace n_82423F18
+
+// Wave 47: {2i+1, 2i+1} BE u32 pair array initializer (147M arcs, drops dcbt + doubles NEON width).
+namespace n_8252AA88 {
+
+template <class C, class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, S& s) {
+  if (!On(kWdMemsetFill)) [[unlikely]] return false;
+  const uint32_t r1_orig = ctx.r1.u32;
+  const uint32_t obj = ctx.r3.u32;
+  const uint32_t count = ctx.r4.u32;
+  const uint32_t opt_buf = ctx.r5.u32;
+  const uint32_t frame = r1_orig - 112u;
+  if (!detail::Straight(frame, 112u) || !detail::Straight(obj, 20u) || count > 0x0FFFFFFFu) [[unlikely]] {
+    return false;
+  }
+  if (count != 0u && opt_buf != 0u && !detail::Straight(opt_buf, count * 8u)) [[unlikely]] {
+    return false;
+  }
+  s.Hand(kWdMemsetFill, count);
+
+  const uint64_t saved_lr = ctx.lr;
+  const uint64_t saved_r30 = ctx.r30.u64;
+  const uint64_t saved_r31 = ctx.r31.u64;
+  auto restore = [&]() [[gnu::always_inline]] {
+    ctx.r1.u32 = r1_orig;
+    ctx.r30.u64 = saved_r30;
+    ctx.r31.u64 = saved_r31;
+    ctx.lr = saved_lr;
+  };
+
+  if (!s.Note(r1_orig - 24u, 20u)) [[unlikely]] return true;
+  wd_detail::Store64(base, r1_orig - 24u, saved_r30);
+  wd_detail::Store64(base, r1_orig - 16u, saved_r31);
+  wd_detail::Store32(base, r1_orig - 8u, uint32_t(saved_lr));
+  if (!s.Note(frame, 4u)) [[unlikely]] return true;
+  wd_detail::Store32(base, frame, r1_orig);
+
+  if (!s.Note(obj, 20u)) [[unlikely]] return true;
+  wd_detail::Store32(base, obj + 0u, 0u);
+  wd_detail::Store32(base, obj + 4u, 0u);
+  wd_detail::Store32(base, obj + 12u, count);
+  uint32_t buf = 0u;
+  if (count == 0u) {
+    wd_detail::Store32(base, obj + 8u, 0u);
+    *::banjo::hot::Raw(base, obj + 16u) = 1u;
+    ::banjo::hot::Card(base, obj, 20u);
+    ctx.r3.u64 = obj;
+    restore();
+    return true;
+  }
+  if (opt_buf != 0u) {
+    buf = opt_buf;
+    *::banjo::hot::Raw(base, obj + 16u) = 0u;
+  } else {
+    *::banjo::hot::Raw(base, obj + 16u) = 1u;
+    ::banjo::hot::Card(base, obj, 20u);
+    ctx.r1.u32 = frame;
+    ctx.r3.u64 = uint32_t(count << 3);
+    ctx.r30.u64 = count;
+    ctx.r31.u64 = obj;
+    ctx.lr = 0x8252AAE0u;
+    C::sub_8254C320(ctx, base, s);
+    if (s.Stopped()) {
+      restore();
+      return true;
+    }
+    buf = ctx.r3.u32;
+  }
+  if (!s.Note(obj + 8u, 4u)) [[unlikely]] {
+    restore();
+    return true;
+  }
+  wd_detail::Store32(base, obj + 8u, buf);
+  ::banjo::hot::Card(base, obj, 20u);
+
+  const uint32_t bytes = count * 8u;
+  if (detail::Straight(buf, bytes)) {
+    if (!s.Note(buf, bytes)) [[unlikely]] {
+      restore();
+      return true;
+    }
+    ::banjo::hot::Card(base, buf, bytes);
+    uint8_t* dp = ::banjo::hot::Raw(base, buf);
+    uint32_t i = 0u;
+#if defined(__aarch64__)
+    const uint32_t init_lanes[4] = {1u, 1u, 3u, 3u};
+    uint32x4_t v = vld1q_u32(init_lanes);
+    const uint32x4_t step = vdupq_n_u32(4u);
+    for (; i + 2u <= count; i += 2u, dp += 16u) {
+      vst1q_u8(dp, vrev32q_u8(vreinterpretq_u8_u32(v)));
+      v = vaddq_u32(v, step);
+    }
+#endif
+    for (; i < count; ++i, dp += 8u) {
+      const uint32_t val = __builtin_bswap32(i * 2u + 1u);
+      std::memcpy(dp, &val, 4);
+      std::memcpy(dp + 4u, &val, 4);
+    }
+  } else {
+    for (uint32_t i = 0u; i < count; ++i) {
+      const uint32_t ea = buf + i * 8u;
+      if (!s.Note(ea, 8u)) break;
+      wd_detail::Store32(base, ea, i * 2u + 1u);
+      wd_detail::Store32(base, ea + 4u, i * 2u + 1u);
+      ::banjo::hot::Card(base, ea, 8u);
+    }
+  }
+  ctx.r3.u64 = obj;
+  restore();
+  return true;
+}
+
+}  // namespace n_8252AA88
+
+// Wave 47: Lock-free linear bump/slab allocator fast-path (19.0M calls, 115M arcs).
+// Succeeds without 10-GPR frame spill when current slab has enough room; returns false on slow slab refill.
+namespace n_82431968 {
+
+template <class S>
+[[gnu::always_inline]] inline bool Native(PPCContext& __restrict ctx, uint8_t* base, [[maybe_unused]] S& s) {
+  if constexpr (!std::is_same_v<S, ::banjo::hot::Fast>) {
+    return false;
+  }
+#if BANJO_HOT_GUARD_FORMS
+  if (::banjo::hot::InGuardAttempt()) [[unlikely]] {
+    return false;
+  }
+#endif
+  if (!On(kWdLockFreePool)) [[unlikely]] return false;
+  const uint32_t alloc = ctx.r3.u32;
+  const uint32_t size = ctx.r4.u32;
+  const uint32_t align = ctx.r5.u32;
+  if (align == 0u || (align & (align - 1u)) != 0u || ((alloc + 16u) & 7u) != 0u ||
+      !detail::Straight(alloc + 16u, 8u)) [[unlikely]] {
+    return false;
+  }
+  s.Hand(kWdLockFreePool, 0u);
+  auto* const head_p = reinterpret_cast<uint64_t*>(::banjo::hot::Raw(base, alloc + 16u));
+  for (int tries = 0; tries < 8; ++tries) {
+    uint64_t cur_be = __atomic_load_n(head_p, __ATOMIC_ACQUIRE);
+    const uint64_t cur64 = __builtin_bswap64(cur_be);
+    const uint32_t cur = uint32_t(cur64 >> 32);
+    const uint32_t end = uint32_t(cur64);
+    const uint64_t aligned64 = (uint64_t(cur) + uint64_t(align) - 1ull) & ~uint64_t(align - 1u);
+    const uint64_t next64 = aligned64 + uint64_t(size);
+    if (next64 > uint64_t(end)) return false;
+    const uint64_t next_be = __builtin_bswap64((next64 << 32) | uint64_t(end));
+    if (__atomic_compare_exchange_n(head_p, &cur_be, next_be, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+      ::banjo::hot::Card(base, alloc + 16u, 8u);
+      ctx.r3.u64 = uint32_t(aligned64);
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace n_82431968

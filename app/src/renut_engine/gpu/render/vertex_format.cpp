@@ -387,49 +387,114 @@ void ExpandElement(const HostVertexElement &e, const u8 *src, u32 src_stride, u8
   auto expand = [&](auto decode) {
     ExpandLoop(src, src_stride, dst, dst_stride, count, type.swizzle, decode);
   };
+  auto expand_identity_4 = [&](auto decode4) {
+    const u8 *s = src;
+    u8 *d = dst;
+    u32 v = 0;
+    for (; v + 4 <= count; v += 4, s += size_t(src_stride) * 4u, d += size_t(dst_stride) * 4u) {
+      float out0[4], out1[4], out2[4], out3[4];
+      decode4(s, out0);
+      decode4(s + src_stride, out1);
+      decode4(s + size_t(src_stride) * 2u, out2);
+      decode4(s + size_t(src_stride) * 3u, out3);
+      std::memcpy(d, out0, 16);
+      std::memcpy(d + dst_stride, out1, 16);
+      std::memcpy(d + size_t(dst_stride) * 2u, out2, 16);
+      std::memcpy(d + size_t(dst_stride) * 3u, out3, 16);
+    }
+    for (; v < count; ++v, s += src_stride, d += dst_stride) {
+      float out0[4];
+      decode4(s, out0);
+      std::memcpy(d, out0, 16);
+    }
+  };
+  const bool id_swizzle =
+      (type.swizzle[0] == 0 && type.swizzle[1] == 1 && type.swizzle[2] == 2 && type.swizzle[3] == 3);
   switch (type.format) {
   // banjo-nx (2026-10-23, batch 6): the packed formats from PackedComponentTables (DecodeComponent's own results).
   case k8_8_8_8: {
     const float *t8 = PackedComponentTables().b8[TableIndex(type)];
-    expand([&](const u8 *p, float c[6]) {
-      const u32 w = word(p, 0);
-      for (u32 i = 0; i < 4; ++i)
-        c[i] = t8[(w >> (i * 8)) & 0xFFu];
-    });
+    if (id_swizzle) {
+      expand_identity_4([&](const u8 *p, float out[4]) {
+        const u32 w = word(p, 0);
+        out[0] = t8[w & 0xFFu];
+        out[1] = t8[(w >> 8) & 0xFFu];
+        out[2] = t8[(w >> 16) & 0xFFu];
+        out[3] = t8[w >> 24];
+      });
+    } else {
+      expand([&](const u8 *p, float c[6]) {
+        const u32 w = word(p, 0);
+        c[0] = t8[w & 0xFFu];
+        c[1] = t8[(w >> 8) & 0xFFu];
+        c[2] = t8[(w >> 16) & 0xFFu];
+        c[3] = t8[w >> 24];
+      });
+    }
     break;
   }
   case k2_10_10_10: {
     const ComponentTables &t = PackedComponentTables();
     const float *t10 = t.b10[TableIndex(type)], *t2 = t.b2[TableIndex(type)];
-    expand([&](const u8 *p, float c[6]) {
-      const u32 w = word(p, 0);
-      c[0] = t10[w & 0x3FFu];
-      c[1] = t10[(w >> 10) & 0x3FFu];
-      c[2] = t10[(w >> 20) & 0x3FFu];
-      c[3] = t2[w >> 30];
-    });
+    if (id_swizzle) {
+      expand_identity_4([&](const u8 *p, float out[4]) {
+        const u32 w = word(p, 0);
+        out[0] = t10[w & 0x3FFu];
+        out[1] = t10[(w >> 10) & 0x3FFu];
+        out[2] = t10[(w >> 20) & 0x3FFu];
+        out[3] = t2[w >> 30];
+      });
+    } else {
+      expand([&](const u8 *p, float c[6]) {
+        const u32 w = word(p, 0);
+        c[0] = t10[w & 0x3FFu];
+        c[1] = t10[(w >> 10) & 0x3FFu];
+        c[2] = t10[(w >> 20) & 0x3FFu];
+        c[3] = t2[w >> 30];
+      });
+    }
     break;
   }
   case k10_11_11: {
     const ComponentTables &t = PackedComponentTables();
     const float *t11 = t.b11[TableIndex(type)], *t10 = t.b10[TableIndex(type)];
-    expand([&](const u8 *p, float c[6]) {
-      const u32 w = word(p, 0);
-      c[0] = t11[w & 0x7FFu];
-      c[1] = t11[(w >> 11) & 0x7FFu];
-      c[2] = t10[w >> 22];
-    });
+    if (id_swizzle) {
+      expand_identity_4([&](const u8 *p, float out[4]) {
+        const u32 w = word(p, 0);
+        out[0] = t11[w & 0x7FFu];
+        out[1] = t11[(w >> 11) & 0x7FFu];
+        out[2] = t10[w >> 22];
+        out[3] = 1.0f;
+      });
+    } else {
+      expand([&](const u8 *p, float c[6]) {
+        const u32 w = word(p, 0);
+        c[0] = t11[w & 0x7FFu];
+        c[1] = t11[(w >> 11) & 0x7FFu];
+        c[2] = t10[w >> 22];
+      });
+    }
     break;
   }
   case k11_11_10: {
     const ComponentTables &t = PackedComponentTables();
     const float *t11 = t.b11[TableIndex(type)], *t10 = t.b10[TableIndex(type)];
-    expand([&](const u8 *p, float c[6]) {
-      const u32 w = word(p, 0);
-      c[0] = t10[w & 0x3FFu];
-      c[1] = t11[(w >> 10) & 0x7FFu];
-      c[2] = t11[w >> 21];
-    });
+    if (id_swizzle) {
+      expand_identity_4([&](const u8 *p, float out[4]) {
+        const u32 w = word(p, 0);
+        out[0] = t10[w & 0x3FFu];
+        out[1] = t11[(w >> 10) & 0x7FFu];
+        out[2] = t11[w >> 21];
+        out[3] = 1.0f;
+      });
+    } else {
+      expand([&](const u8 *p, float c[6]) {
+        const u32 w = word(p, 0);
+        c[0] = t10[w & 0x3FFu];
+        c[1] = t11[(w >> 10) & 0x7FFu];
+        c[2] = t11[w >> 21];
+      });
+    }
     break;
   }
   case k16_16:
@@ -881,11 +946,26 @@ void SwapWords(const u8 *src, u8 *dst, size_t words, u32 endian) {
 
 template <u32 kEndian, u32 kWords>
 void CopyWordsLoop(const u8 *src, u32 src_stride, u8 *dst, u32 dst_stride, u32 count) {
+  if (src_stride == kWords * 4u && dst_stride == kWords * 4u) {
+    SwapWords(src, dst, size_t(count) * kWords, kEndian);
+    return;
+  }
+  u32 v = 0;
 #if defined(__aarch64__)
   // banjo-nx (banjo_renut_neon_swap): a four-word element (positions, normals as float4) is one vector.
   if constexpr (kWords == 4 && kEndian != 0) {
     if (banjo::renut_gpu::NeonSwapOn()) {
-      for (u32 v = 0; v < count; ++v, src += src_stride, dst += dst_stride)
+      for (; v + 4 <= count; v += 4, src += size_t(src_stride) * 4u, dst += size_t(dst_stride) * 4u) {
+        const uint8x16_t a0 = SwapVector<kEndian>(vld1q_u8(src));
+        const uint8x16_t a1 = SwapVector<kEndian>(vld1q_u8(src + src_stride));
+        const uint8x16_t a2 = SwapVector<kEndian>(vld1q_u8(src + size_t(src_stride) * 2u));
+        const uint8x16_t a3 = SwapVector<kEndian>(vld1q_u8(src + size_t(src_stride) * 3u));
+        vst1q_u8(dst, a0);
+        vst1q_u8(dst + dst_stride, a1);
+        vst1q_u8(dst + size_t(dst_stride) * 2u, a2);
+        vst1q_u8(dst + size_t(dst_stride) * 3u, a3);
+      }
+      for (; v < count; ++v, src += src_stride, dst += dst_stride)
         vst1q_u8(dst, SwapVector<kEndian>(vld1q_u8(src)));
       return;
     }
@@ -893,7 +973,25 @@ void CopyWordsLoop(const u8 *src, u32 src_stride, u8 *dst, u32 dst_stride, u32 c
   // banjo-nx (2026-10-28, per-draw night): two words as one 64-bit reverse, three as that and one word.
   if constexpr ((kWords == 2 || kWords == 3) && kEndian != 0) {
     if (banjo::renut_gpu::NeonSwapOn()) {
-      for (u32 v = 0; v < count; ++v, src += src_stride, dst += dst_stride) {
+      for (; v + 4 <= count; v += 4, src += size_t(src_stride) * 4u, dst += size_t(dst_stride) * 4u) {
+        const u8 *s1 = src + src_stride;
+        const u8 *s2 = src + size_t(src_stride) * 2u;
+        const u8 *s3 = src + size_t(src_stride) * 3u;
+        u8 *d1 = dst + dst_stride;
+        u8 *d2 = dst + size_t(dst_stride) * 2u;
+        u8 *d3 = dst + size_t(dst_stride) * 3u;
+        vst1_u8(dst, SwapVector64<kEndian>(vld1_u8(src)));
+        vst1_u8(d1, SwapVector64<kEndian>(vld1_u8(s1)));
+        vst1_u8(d2, SwapVector64<kEndian>(vld1_u8(s2)));
+        vst1_u8(d3, SwapVector64<kEndian>(vld1_u8(s3)));
+        if constexpr (kWords == 3) {
+          SwapWordsAs<kEndian>(src + 8, dst + 8, 1);
+          SwapWordsAs<kEndian>(s1 + 8, d1 + 8, 1);
+          SwapWordsAs<kEndian>(s2 + 8, d2 + 8, 1);
+          SwapWordsAs<kEndian>(s3 + 8, d3 + 8, 1);
+        }
+      }
+      for (; v < count; ++v, src += src_stride, dst += dst_stride) {
         vst1_u8(dst, SwapVector64<kEndian>(vld1_u8(src)));
         if constexpr (kWords == 3)
           SwapWordsAs<kEndian>(src + 8, dst + 8, 1);
@@ -902,7 +1000,13 @@ void CopyWordsLoop(const u8 *src, u32 src_stride, u8 *dst, u32 dst_stride, u32 c
     }
   }
 #endif
-  for (u32 v = 0; v < count; ++v, src += src_stride, dst += dst_stride)
+  for (; v + 4 <= count; v += 4, src += size_t(src_stride) * 4u, dst += size_t(dst_stride) * 4u) {
+    SwapWordsAs<kEndian>(src, dst, kWords);
+    SwapWordsAs<kEndian>(src + src_stride, dst + dst_stride, kWords);
+    SwapWordsAs<kEndian>(src + size_t(src_stride) * 2u, dst + size_t(dst_stride) * 2u, kWords);
+    SwapWordsAs<kEndian>(src + size_t(src_stride) * 3u, dst + size_t(dst_stride) * 3u, kWords);
+  }
+  for (; v < count; ++v, src += src_stride, dst += dst_stride)
     SwapWordsAs<kEndian>(src, dst, kWords);
 }
 
@@ -1086,9 +1190,53 @@ void ConvertVertices(const HostVertexElement *elements, u32 element_count, u32 h
     const u32 full_blocks = vertex_count / period;
     const u8 *s = guest;
     u8 *d = host;
-    for (u32 b = 0; b < full_blocks; ++b, s += block_bytes, d += block_bytes) {
-      for (u32 q = 0; q < num_q; ++q)
-        vst1q_u8(d + q * 16u, vqtbl1q_u8(vld1q_u8(s + q * 16u), tbl[q]));
+    u32 b = 0;
+    if (num_q == 1u) {
+      const uint8x16_t t0 = tbl[0];
+      for (; b + 4 <= full_blocks; b += 4, s += 64, d += 64) {
+        vst1q_u8(d + 0, vqtbl1q_u8(vld1q_u8(s + 0), t0));
+        vst1q_u8(d + 16, vqtbl1q_u8(vld1q_u8(s + 16), t0));
+        vst1q_u8(d + 32, vqtbl1q_u8(vld1q_u8(s + 32), t0));
+        vst1q_u8(d + 48, vqtbl1q_u8(vld1q_u8(s + 48), t0));
+      }
+      for (; b < full_blocks; ++b, s += 16, d += 16)
+        vst1q_u8(d, vqtbl1q_u8(vld1q_u8(s), t0));
+    } else if (num_q == 2u) {
+      const uint8x16_t t0 = tbl[0], t1 = tbl[1];
+      for (; b + 4 <= full_blocks; b += 4, s += 128, d += 128) {
+        vst1q_u8(d + 0, vqtbl1q_u8(vld1q_u8(s + 0), t0));
+        vst1q_u8(d + 16, vqtbl1q_u8(vld1q_u8(s + 16), t1));
+        vst1q_u8(d + 32, vqtbl1q_u8(vld1q_u8(s + 32), t0));
+        vst1q_u8(d + 48, vqtbl1q_u8(vld1q_u8(s + 48), t1));
+        vst1q_u8(d + 64, vqtbl1q_u8(vld1q_u8(s + 64), t0));
+        vst1q_u8(d + 80, vqtbl1q_u8(vld1q_u8(s + 80), t1));
+        vst1q_u8(d + 96, vqtbl1q_u8(vld1q_u8(s + 96), t0));
+        vst1q_u8(d + 112, vqtbl1q_u8(vld1q_u8(s + 112), t1));
+      }
+      for (; b < full_blocks; ++b, s += 32, d += 32) {
+        vst1q_u8(d + 0, vqtbl1q_u8(vld1q_u8(s + 0), t0));
+        vst1q_u8(d + 16, vqtbl1q_u8(vld1q_u8(s + 16), t1));
+      }
+    } else if (num_q == 3u) {
+      const uint8x16_t t0 = tbl[0], t1 = tbl[1], t2 = tbl[2];
+      for (; b < full_blocks; ++b, s += 48, d += 48) {
+        vst1q_u8(d + 0, vqtbl1q_u8(vld1q_u8(s + 0), t0));
+        vst1q_u8(d + 16, vqtbl1q_u8(vld1q_u8(s + 16), t1));
+        vst1q_u8(d + 32, vqtbl1q_u8(vld1q_u8(s + 32), t2));
+      }
+    } else if (num_q == 4u) {
+      const uint8x16_t t0 = tbl[0], t1 = tbl[1], t2 = tbl[2], t3 = tbl[3];
+      for (; b < full_blocks; ++b, s += 64, d += 64) {
+        vst1q_u8(d + 0, vqtbl1q_u8(vld1q_u8(s + 0), t0));
+        vst1q_u8(d + 16, vqtbl1q_u8(vld1q_u8(s + 16), t1));
+        vst1q_u8(d + 32, vqtbl1q_u8(vld1q_u8(s + 32), t2));
+        vst1q_u8(d + 48, vqtbl1q_u8(vld1q_u8(s + 48), t3));
+      }
+    } else {
+      for (; b < full_blocks; ++b, s += block_bytes, d += block_bytes) {
+        for (u32 q = 0; q < num_q; ++q)
+          vst1q_u8(d + q * 16u, vqtbl1q_u8(vld1q_u8(s + q * 16u), tbl[q]));
+      }
     }
     const u32 tail_verts = vertex_count % period;
     for (u32 v = 0; v < tail_verts; ++v, s += guest_stride, d += host_stride_in) {
@@ -1129,11 +1277,32 @@ void ConvertVertices(const HostVertexElement *elements, u32 element_count, u32 h
   const u32 host_stride = host_stride_in;
   if (!host_stride)
     return;
+  HostVertexElement merged[32];
+  u32 merged_n = 0;
+  std::span<const HostVertexElement> active_elements = stream_elements;
+  if (element_count <= 32u) {
+    for (u32 i = 0; i < element_count; ++i) {
+      const HostVertexElement &cur = stream_elements[i];
+      if (merged_n > 0) {
+        HostVertexElement &prev = merged[merged_n - 1];
+        if (prev.conversion == ElementConversion::Copy32 && cur.conversion == ElementConversion::Copy32 &&
+            prev.swap_halves == cur.swap_halves &&
+            cur.guest_offset == prev.guest_offset + prev.host_size &&
+            cur.host_offset == prev.host_offset + prev.host_size &&
+            prev.host_size + cur.host_size <= 16u) {
+          prev.host_size += cur.host_size;
+          continue;
+        }
+      }
+      merged[merged_n++] = cur;
+    }
+    active_elements = std::span<const HostVertexElement>(merged, merged_n);
+  }
   const u32 per_chunk = std::max(1u, kChunkBytes / host_stride);
   for (u32 first = 0; first < vertex_count; first += per_chunk) {
     const u32 count = std::min(per_chunk, vertex_count - first);
     const u8 *chunk_src = guest + size_t(first) * guest_stride;
-    for (const HostVertexElement &element : stream_elements) {
+    for (const HostVertexElement &element : active_elements) {
       const u8 *src = chunk_src + element.guest_offset;
       u8 *dst = chunk + element.host_offset;
       if (element.conversion == ElementConversion::ExpandFloat) {

@@ -200,6 +200,33 @@ size_t g_resolve_va_stash_count = 0;
 constexpr size_t kMaxResolveStashPerVa = 8;
 constexpr size_t kMaxResolveStashTotal = 32;
 
+// 64 KB granule bitmask (512 MB physical space / 64 KB = 8192 bits = 1 KB) tracking where live HostTexture
+// base/mip pages lie, so DrainPhysicalMemoryFreesLocked skips unrelated CPU frees in O(1).
+uint64_t g_tex_phys_64k_mask[128] = {};
+inline void NoteTexPhysDescLocked(const u32 (&desc)[6]) {
+  const u32 base_g = (desc[1] >> 16) & 0x1FFFu;
+  g_tex_phys_64k_mask[base_g >> 6] |= (1ull << (base_g & 63));
+  const u32 mip_page = desc[5] >> 12;
+  if (mip_page) {
+    const u32 mip_g = (mip_page >> 4) & 0x1FFFu;
+    g_tex_phys_64k_mask[mip_g >> 6] |= (1ull << (mip_g & 63));
+  }
+}
+inline bool TexPhysMaskOverlaps(u32 first_page, u32 end_page) {
+  if (first_page >= 0x20000u || end_page <= first_page)
+    return false;
+  const u32 g0 = first_page >> 4;
+  const u32 g1 = std::min<u32>(0x1FFFu, (end_page - 1u) >> 4);
+  const u32 w0 = g0 >> 6, w1 = g1 >> 6;
+  for (u32 w = w0; w <= w1; ++w) {
+    const uint64_t lo = (w == w0) ? (~0ull << (g0 & 63)) : ~0ull;
+    const uint64_t hi = (w == w1 && (g1 & 63) != 63) ? ((1ull << ((g1 & 63) + 1u)) - 1ull) : ~0ull;
+    if (g_tex_phys_64k_mask[w] & lo & hi)
+      return true;
+  }
+  return false;
+}
+
 void Retire(HostTexture &t);
 
 bool ResolveTargetMatches(const HostTexture &t, const u32 (&desc)[6], plume::RenderFormat format,
@@ -1233,6 +1260,7 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   const bool own_format =  // asura-nx
       render_target || (AsuraStackedResolveAliasOn() && rt_format != plume::RenderFormat::UNKNOWN);
   ++g_texture_epoch;  // banjo-nx (CPU proposal 2)
+  NoteTexPhysDescLocked(t.desc);
   t.base_page = fetch.BasePage();  // banjo-nx (2026-10-27)
   BumpTextureBindings(t);
   u32 width, height, depth;
@@ -2018,6 +2046,7 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
         --g_resolve_va_stash_count;
         if (vec.empty())
           g_resolve_va_stash.erase(st_it);
+        NoteTexPhysDescLocked(hit->desc);
         return hit;
       }
     }
@@ -2507,6 +2536,7 @@ bool TakeParkedLocked(u32 va, std::unique_ptr<HostTexture> &slot, const u32 desc
       slot.reset();
     }
     slot = std::move(back);
+    NoteTexPhysDescLocked(slot->desc);
     ++g_texture_epoch;
     BumpTextureBindings(*slot);
     ++g_parked_taken;
@@ -2729,7 +2759,7 @@ void AdvanceTextureFrameLocked() {
       for (const auto &[va, t] : g_textures) {
         if (!t || t->gpu_written)
           continue;
-        if (g_frame - t->used_frame >= 600u) {
+        if (g_frame - t->used_frame >= 900u) {
           const uint64_t est = std::max<uint64_t>(
               t->sample_known ? (uint64_t(t->sample_sizes[0]) + uint64_t(t->sample_sizes[1]))
                               : (uint64_t(t->alloc_width) * uint64_t(t->alloc_height)),
@@ -2752,7 +2782,7 @@ void AdvanceTextureFrameLocked() {
         }
         static uint32_t cap_logged = 0;
         if (cap_logged++ < 32) {
-          RGPU_INFO("Textures: cache cap {} MB (imageBytes {} MB) evicted {}/{} stale (>=600f) textures (~{} MB est)",
+          RGPU_INFO("Textures: cache cap {} MB (imageBytes {} MB) evicted {}/{} stale (>=900f) textures (~{} MB est)",
                     cap_mb, cur_bytes >> 20, evicted, stale.size(), reclaimed >> 20);
         }
       }
@@ -2814,8 +2844,64 @@ void DrainPhysicalMemoryFreesLocked() {
     g_pending_phys_free.swap(batch);
     g_has_pending_phys_free.store(false, std::memory_order_release);
   }
-  for (const auto &[physical, size] : batch)
-    ReleaseHostTexturesInMemoryLocked(physical, size);
+  struct PageRange {
+    u32 first, end;
+  };
+  std::vector<PageRange> hit_ranges;
+  hit_ranges.reserve(batch.size());
+  for (const auto &[physical, size] : batch) {
+    if (!size)
+      continue;
+    const u32 first_page = (physical & 0x1FFFFFFFu) >> 12;
+    const u32 end_page = first_page + ((size + 0xFFFu) >> 12);
+    if (TexPhysMaskOverlaps(first_page, end_page))
+      hit_ranges.push_back({first_page, end_page});
+  }
+  if (hit_ranges.empty())
+    return;
+  auto inside_any = [&](u32 page) {
+    for (const PageRange &r : hit_ranges) {
+      if (page >= r.first && page < r.end)
+        return true;
+    }
+    return false;
+  };
+  std::memset(g_tex_phys_64k_mask, 0, sizeof(g_tex_phys_64k_mask));
+  std::vector<u32> gone;
+  for (const auto &[va, t] : g_textures) {
+    if (!t)
+      continue;
+    const u32 base_page = t->desc[1] >> 12;
+    const u32 mip_page = t->desc[5] >> 12;
+    if (inside_any(base_page) || (mip_page && inside_any(mip_page))) {
+      gone.push_back(va);
+    } else {
+      NoteTexPhysDescLocked(t->desc);
+    }
+  }
+  for (u32 va : gone) {
+    if (auto it = g_textures.find(va); it != g_textures.end())
+      CountRtRelease(it->second.get(), g_rt_released_memory);  // blur-nx (2026-11-17, audit #5)
+    ReleaseHostTextureLocked(va);
+  }
+  for (auto st_it = g_resolve_va_stash.begin(); st_it != g_resolve_va_stash.end();) {
+    auto &vec = st_it->second;
+    for (size_t i = 0; i < vec.size();) {
+      const auto &t = vec[i];
+      if (!t || inside_any(t->desc[1] >> 12) || (t->desc[5] >> 12 && inside_any(t->desc[5] >> 12))) {
+        if (t) {
+          CountRtRelease(t.get(), g_rt_released_memory);
+          Retire(*t);
+        }
+        vec.erase(vec.begin() + i);
+        --g_resolve_va_stash_count;
+      } else {
+        NoteTexPhysDescLocked(t->desc);
+        ++i;
+      }
+    }
+    st_it = vec.empty() ? g_resolve_va_stash.erase(st_it) : std::next(st_it);
+  }
 }
 
 void ReleaseHostTexturesInMemoryLocked(u32 physical, u32 size) {

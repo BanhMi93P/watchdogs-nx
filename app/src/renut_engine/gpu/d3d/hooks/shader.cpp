@@ -625,6 +625,8 @@ void DestroyShaderRecord(ShaderRecord *shader) {
   {
     auto &s = State();
     std::lock_guard lock(s.mutex);
+    if (shader->applied_binding && shader->applied_binding < kBindingPtrsFast)
+      g_applied_binding_bits[shader->applied_binding >> 6] &= ~(1ull << (shader->applied_binding & 63));
     InvalidateFastDrawForRecordLocked(shader);  // banjo-nx (2026-10-28): it may hold this record
     ForgetShader(shader->self_va);
     std::lock_guard shader_lock(shader->host_mutex);
@@ -638,6 +640,8 @@ void DestroyShaderRecord(ShaderRecord *shader) {
 // so the draw hook can keep the answer of LastBindingOf for the vertex shader of the draw before
 // (backend/queued.cpp).
 std::atomic<uint32_t> g_last_binding_gen{0};
+uint64_t g_applied_binding_bits[kBindingPtrsFast / 64] = {};
+std::atomic<bool> g_any_memexport_seen{false};
 
 namespace {
 struct RecordedBinding {
@@ -661,6 +665,15 @@ std::atomic<uint64_t> g_last_binding_fast[kLastBindingSlots];
 std::atomic<bool> g_last_binding_fast_full{false};
 constexpr u32 kBindingPtrs = 1u << 16;
 std::atomic<const RecordedBinding *> g_binding_ptrs[kBindingPtrs];
+
+inline bool EntryHasMemExport(const ShaderCacheEntry *e) {
+  if (!e)
+    return false;
+  u32 any = 0;
+  for (u32 w = 0; w < 8; ++w)
+    any |= e->memExportConstants[w];
+  return any != 0;
+}
 
 bool BindingsLockFree() {
   static std::atomic<int8_t> on{0};  // ssasr-nx (2026-11-27, loads batch L107)
@@ -742,6 +755,7 @@ u32 LastBindingOf(u32 shader_va) {
 }
 
 void ApplyBindingLocked(u32 id) {
+  static_assert(kBindingPtrs == kBindingPtrsFast);
   const RecordedBinding *b = nullptr;
   if (BindingsLockFree() && id < kBindingPtrs)  // blur-nx (2026-11-17): stored before the id was handed out
     b = g_binding_ptrs[id].load(std::memory_order_acquire);
@@ -750,8 +764,15 @@ void ApplyBindingLocked(u32 id) {
     b = &g_bindings[id - 1];  // (a deque: its elements stay where they are)
   }
   auto *shader = FindShaderLocked(b->shader_va, RecordKind::VertexShader);
-  if (!shader || shader->applied_binding == id)
+  if (!shader)
     return;
+  if (shader->applied_binding == id) {
+    if (id < kBindingPtrsFast)
+      g_applied_binding_bits[id >> 6] |= (1ull << (id & 63));
+    return;
+  }
+  if (shader->applied_binding && shader->applied_binding < kBindingPtrsFast)
+    g_applied_binding_bits[shader->applied_binding >> 6] &= ~(1ull << (shader->applied_binding & 63));
   // banjo-nx (2026-10-27, render thread night): the fast path and its stream memo may hold the declaration this replaces
   // and read these strides: dropped (a bind after the first draws; N&B binds at creation).
   InvalidateFastDrawForRecordLocked(shader);
@@ -762,6 +783,8 @@ void ApplyBindingLocked(u32 id) {
       shader->bound_strides[stream] = b->strides[stream];
   }
   shader->applied_binding = id;
+  if (id < kBindingPtrsFast)
+    g_applied_binding_bits[id >> 6] |= (1ull << (id & 63));
 }
 
 } // namespace renut::gpu
@@ -869,6 +892,9 @@ u32 CreateShaderRecord(const be_u32 *function, bool pixel) {
   shader->entry = FindShaderEntry(shader->hash);
   shader->fetch_3d_mask = Fetch3DMask(container);  // kameo-nx (2026-11-03)
   shader->export_only = !pixel && ContainerIsExportOnly(container);  // vivapinata-nx (2026-11-03)
+  if ((shader->export_only || EntryHasMemExport(shader->entry)) &&
+      !g_any_memexport_seen.load(std::memory_order_relaxed))
+    g_any_memexport_seen.store(true, std::memory_order_release);
   shader->fetch_filters = ScanFetchFilters(container);  // port 145 (tw2de_nx's, 2026-10-31)
   if (!shader->entry)
     CaptureMissingShader(container, pixel, shader->hash);
@@ -907,6 +933,9 @@ void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
   const bool export_only = !pixel && ContainerIsExportOnly(container.data());  // vivapinata-nx (2026-11-03)
   // Captured here, where its container is at hand, only when the cache lacks it.
   const ShaderCacheEntry *const sort_entry = FindShaderEntry(hash);
+  if ((export_only || EntryHasMemExport(sort_entry)) &&
+      !g_any_memexport_seen.load(std::memory_order_relaxed))
+    g_any_memexport_seen.store(true, std::memory_order_release);
   if (!sort_entry)
     CaptureMissingShader(container.data(), pixel, hash);
   NoteShaderSortKey(shader_va, hash, ShaderSortableByHash(hash, sort_entry, pixel));  // banjo-nx (2026-10-27)

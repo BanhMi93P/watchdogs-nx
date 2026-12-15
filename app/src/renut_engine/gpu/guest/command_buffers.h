@@ -43,6 +43,14 @@ u32 LastBindingOf(u32 shader_va);
 extern std::atomic<uint32_t> g_last_binding_gen;
 void NoteDrawBindingsChanged();  // Port 712: raised alongside g_last_binding_gen (backend/queued.cpp)
 void ApplyBindingLocked(u32 id);
+constexpr u32 kBindingPtrsFast = 1u << 16;
+extern uint64_t g_applied_binding_bits[kBindingPtrsFast / 64];
+[[gnu::always_inline]] inline void ApplyBindingFastLocked(u32 id) {
+  if (id < kBindingPtrsFast && ((g_applied_binding_bits[id >> 6] >> (id & 63)) & 1ull))
+    return;
+  ApplyBindingLocked(id);
+}
+extern std::atomic<bool> g_any_memexport_seen;
 
 // After the original BeginCommandBuffer: drops what the buffer held before.
 void BeginRecording(u32 device_va, u32 command_buffer_va);

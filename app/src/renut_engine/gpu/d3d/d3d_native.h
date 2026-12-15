@@ -244,7 +244,6 @@ void RefreshSetterHot();
 template <class T>
 [[gnu::always_inline]] inline T SetterField(const T &hot, const T &global) {
   const T *p = g_setter_hot.on ? &hot : &global;
-  asm("" : "+r"(p));
   return *p;
 }
 // ssasr-nx (941eac99, N18; ssasr_tags_narrow): for a port's mid-asm hook at the entry of a D3D library function that
@@ -327,7 +326,7 @@ struct Device {
   }
   // Port 712 (renut_set_texture_batch): compare & write up to 16 contiguous words as one group, marking lines once.
   template <u32 N>
-  [[gnu::always_inline]] void SetWordsCompared(u32 offset, const u32 (&value)[N]) {
+  [[gnu::always_inline]] bool SetWordsCompared(u32 offset, const u32 (&value)[N]) {
     static_assert(N >= 1 && N <= 16);
     be_u32 *const word = reinterpret_cast<be_u32 *>(bytes + offset);
     u32 changed = 0;
@@ -338,7 +337,7 @@ struct Device {
       }
     }
     if (!changed)
-      return;
+      return false;
     const u32 first = offset + 4 * u32(std::countr_zero(changed));
     const u32 last = offset + 4 * u32(31 - std::countl_zero(changed)) + 3;
     g_touch[slot].chunks |= TouchBit(first) | TouchBit(last);
@@ -346,6 +345,7 @@ struct Device {
       __builtin_prefetch(SetterField(g_setter_hot.chain_shadow, g_chain_shadow) + (first & ~63u));
       __builtin_prefetch(SetterField(g_setter_hot.chain_shadow, g_chain_shadow) + (last & ~63u));
     }
+    return true;
   }
   [[gnu::always_inline]] u16 H(u32 offset) const { return *reinterpret_cast<const be_u16 *>(bytes + offset); }
   [[gnu::always_inline]] void SetH(u32 offset, u16 value) {

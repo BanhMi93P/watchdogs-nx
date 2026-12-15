@@ -1887,12 +1887,22 @@ void Video::KickLocked() {
   // at the next kick, so with banjo_deko3d_eager_kicks "input -> GPU done" was seen later, not done later).
   detail::NoteGpuDoneSeenLocked((cur + kFramesInFlight - 1) % kFramesInFlight, false);
 #endif
-  // The ring written up to this kick (its fills included) to the cleaner.
+  const bool eager = banjo::renut_gpu::EagerKicksOn();
+  const bool progressive = !eager && banjo::renut_gpu::ProgressiveSubmitOn();  // port 164
+  const bool will_kick_submit =
+      banjo::renut_gpu::KickSubmitOn() && banjo::renut_gpu::g_ab_off_plain != 179 &&
+      s.list_draws >=
+          (eager ? detail::kEagerKickDraws : progressive ? detail::PieceDraws(s) : detail::kKickSubmitDraws) &&
+      s.kick_lists_used[cur] < (eager || progressive ? VideoState::kKickLists : detail::kKickListsAFrame);
+  // The ring written up to this kick (its fills included) to the cleaner; coalesce tiny idle kicks (< 256 KB).
   uint64_t ticket = 0;
   if (detail::UseRingCleaner()) {
-    std::vector<UploadRing::Range> ranges;
-    s.uploads[cur].HandOff(ranges);
-    ticket = detail::RingCleaner::Instance().Enqueue(std::move(ranges), staged);
+    if (staged.run || s.pending_list || will_kick_submit || s.uploads[cur].UnflushedBytes() >= (256ull << 10)) {
+      std::vector<UploadRing::Range> ranges;
+      s.uploads[cur].HandOff(ranges);
+      if (!ranges.empty() || staged.run)
+        ticket = detail::RingCleaner::Instance().Enqueue(std::move(ranges), staged);
+    }
   } else if (staged.run) {
     staged.run(staged.ctx);
     render_thread::OnVertexFillsDone(staged.fill_ticket);
@@ -1929,13 +1939,9 @@ void Video::KickLocked() {
     banjo::renut_gpu::CountKickSubmit(0);
   }
   // The open list ends here when it holds enough draws; the frame goes on in a kick list of the slot.
-  const bool eager = banjo::renut_gpu::EagerKicksOn();
-  const bool progressive = !eager && banjo::renut_gpu::ProgressiveSubmitOn();  // port 164
   // banjo-nx (2026-11-21, A/B 179's off half: no list ends at a kick, the frame goes at the present: the render thread's
   // submits a frame against the input latency banjo_deko3d_kick_submit buys).
-  if (!banjo::renut_gpu::KickSubmitOn() || banjo::renut_gpu::g_ab_off_plain == 179 ||
-      s.list_draws < (eager ? detail::kEagerKickDraws : progressive ? detail::PieceDraws(s) : detail::kKickSubmitDraws) ||
-      s.kick_lists_used[cur] >= (eager || progressive ? VideoState::kKickLists : detail::kKickListsAFrame))
+  if (!will_kick_submit)
     return;
   std::unique_ptr<plume::RenderCommandList> &next = s.kick_lists[cur][s.kick_lists_used[cur]];
   if (!next) {

@@ -1127,26 +1127,24 @@ void InitializeStateTables(Device device) {
 }
 
 void TagResourceFence(Device device, u32 resource, bool read_fence) {
+  const u32 fence = device.W(off::FenceTag);
+  if (!fence)
+    return;
   auto *header = GuestPtr<be_u32>(resource);
   if (!header)
     return;
-  if (const u32 fence = device.W(off::FenceTag)) {
-    // ssasr-nx (2026-11-27, batch 5 H19, H20): written only when it holds another value (a store to a resource's
-    // header line at every set otherwise; the same word either way).
-    if (!::ssasr::host50::On(::ssasr::host50::H(19))) {
-      header[2] = fence;  // Fence
-      if (read_fence)
-        header[3] = fence;  // ReadFence
-    } else {
-      if (u32(header[2]) != fence)
-        header[2] = fence;
-      if (read_fence && u32(header[3]) != fence)
-        header[3] = fence;
-    }
+  // ssasr-nx (2026-11-27, batch 5 H19, H20): written only when it holds another value (a store to a resource's
+  // header line at every set otherwise; the same word either way).
+  if (!::ssasr::host50::On(::ssasr::host50::H(19))) {
+    header[2] = fence;  // Fence
+    if (read_fence)
+      header[3] = fence;  // ReadFence
+  } else {
+    if (u32(header[2]) != fence)
+      header[2] = fence;
+    if (read_fence && u32(header[3]) != fence)
+      header[3] = fence;
   }
-  // Otherwise (a device recording a command buffer) N&B's D3D adds the
-  // resource to the buffer's list, which fences it when the buffer runs; the
-  // buffers run on the host (command_buffers.h), so the list is left out.
 }
 
 }  // namespace renut::gpu::native
@@ -1246,7 +1244,7 @@ void HeaderSeqFrame() {
   HeaderSeqNote(device, texture);
   const HeaderSeq &latch = SetterLatches();
   const u32 previous = device.W(off::Textures + sampler * 4);
-  if (previous && previous != texture && latch.h72 > 0)
+  if (previous && previous != texture && latch.h72 > 0 && device.W(off::FenceTag))
     __builtin_prefetch(GuestPtr<const u8>(previous) + 8);
   if (const auto *header = GuestPtr<const be_u32>(texture)) {
     const u32 t0 = header[7];   // +0x1C, the header's fetch constant
@@ -1275,8 +1273,8 @@ void HeaderSeqFrame() {
       dword4 = Insert(dword4, min_level, 6, 4);
       const u32 words[6] = {(t0 & ~0x3FFC00u) | (f0 & 0x3FFC00u), (GpuAddress(t1) & ~0x800u) | (f1 & 0x800u), t2,
                             (t3 & ~0x7FF80000u) | (f3 & 0x7FF80000u), dword4, (mip_base & ~0x1FFu) | (f5 & 0x1FFu)};
-      device.SetWordsCompared(Fetch(sampler, 0), words);
-      device.Dirty(kPendingFetch, FetchBit(sampler));
+      if (device.SetWordsCompared(Fetch(sampler, 0), words))
+        device.Dirty(kPendingFetch, FetchBit(sampler));
       device.SetW(off::Textures + sampler * 4, texture);
       if (previous)
         TagResourceFence(device, previous, false);
@@ -1342,7 +1340,7 @@ namespace renut::gpu::native {
   {
     const bool v = SetterLatches().stream_prev > 0;
     const u32 prev_va = device.W(off::StreamSources + stream * 4);
-    if (v && prev_va && prev_va != vertex_buffer)
+    if (v && prev_va && prev_va != vertex_buffer && device.W(off::FenceTag))
       if (const auto *prev = GuestPtr<const u8>(prev_va))
         __builtin_prefetch(prev + 8);
   }

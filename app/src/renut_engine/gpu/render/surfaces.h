@@ -283,13 +283,17 @@ struct StackHeaderSet {
   u32 va[5] = {};
   d3d::SurfaceDesc desc[5] = {};
 };
-void CaptureStackHeaders(const u8 *device, StackHeaderSet &out);
+void CaptureStackHeaders(const u8 *device, StackHeaderSet &out, bool *out_used_live = nullptr);
 // Port 458 (2026-11-30; the cache-key audit): the header GetHostSurfaceLocked reads for 'surface_va' when it is not the
 // live one (a replayed operation's captured header, or the stack's last-bound fallback); false: the live words.
 bool CapturedSurfaceDescLocked(u32 surface_va, d3d::SurfaceDesc &out);
 // ssasr-nx (2026-11-28): the latched mode (1: off, blur_renut_stack_surface_headers false; 2: the stack's; 3: every
 // surface's), for a caller that skips the call when it is off.
 int StackHeaderModeNow();
+extern std::atomic<uint32_t> g_stack_headers_gen;
+[[gnu::always_inline]] inline uint32_t StackHeadersGenNow() {
+  return g_stack_headers_gen.load(std::memory_order_acquire);
+}
 extern const StackHeaderSet *g_replay_stack_headers;
 inline void SetReplayStackHeaders(const StackHeaderSet *set) { g_replay_stack_headers = set; }
 // blur-nx (2026-11-10, port 76; its key 216: blur_renut_sample_grid_resolve): for a 4x or 2x colour surface, the

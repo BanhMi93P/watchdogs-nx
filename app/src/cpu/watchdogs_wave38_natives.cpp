@@ -12,6 +12,12 @@ REX_EXTERN(__imp__sub_83373878);
 REX_EXTERN(__imp__sub_83957F50);
 REX_EXTERN(__imp__sub_83955BB0);
 REX_EXTERN(__imp__sub_83954360);
+REX_EXTERN(__imp__sub_83984128);
+REX_EXTERN(__imp__sub_839844A0);
+REX_EXTERN(__imp__sub_83983A78);
+REX_EXTERN(__imp__sub_83983D38);
+REX_EXTERN(__imp__sub_839848D0);
+REX_EXTERN(__imp__sub_839840B8);
 
 namespace watchdogs::wave38 {
 
@@ -257,4 +263,53 @@ REX_HOOK_RAW(sub_83954360) {
     b += chunk;
   }
   ctx.r3.s64 = 0;
+}
+
+#ifndef BANJO_HOT_SYM_DECL
+#define BANJO_HOT_SYM_DECL(SYM)
+#endif
+
+// Wave 47: Strong direct hooks for all 18 previously unhooked hand.txt natives.
+#define WD_DIRECT_HAND_HOOK(ID)                                         \
+  REX_EXTERN(__imp__sub_##ID);                                          \
+  BANJO_HOT_SYM_DECL(sub_##ID)                                          \
+  REX_HOOK_RAW(sub_##ID) {                                              \
+    ::banjo::hot::Fast s;                                               \
+    if (!::banjo::hand::n_##ID::Native(ctx, base, s)) [[unlikely]]      \
+      __imp__sub_##ID(ctx, base);                                       \
+  }
+
+WD_DIRECT_HAND_HOOK(8242A788)
+WD_DIRECT_HAND_HOOK(839CC760)
+WD_DIRECT_HAND_HOOK(839CEA68)
+WD_DIRECT_HAND_HOOK(839CBF58)
+WD_DIRECT_HAND_HOOK(839CC368)
+WD_DIRECT_HAND_HOOK(82555478)
+WD_DIRECT_HAND_HOOK(839535C0)
+WD_DIRECT_HAND_HOOK(8397AE50)
+WD_DIRECT_HAND_HOOK(839D2B18)
+WD_DIRECT_HAND_HOOK(839D0158)
+WD_DIRECT_HAND_HOOK(8396EAE0)
+WD_DIRECT_HAND_HOOK(82434DF0)
+WD_DIRECT_HAND_HOOK(8377A9B8)
+WD_DIRECT_HAND_HOOK(8377ABD0)
+WD_DIRECT_HAND_HOOK(839844A0)
+WD_DIRECT_HAND_HOOK(83983D38)
+WD_DIRECT_HAND_HOOK(837497A0)
+WD_DIRECT_HAND_HOOK(8242F798)
+
+#undef WD_DIRECT_HAND_HOOK
+
+BANJO_HOT_SYM_DECL(sub_839848D0)
+REX_HOOK_RAW(sub_839848D0) {
+  ::banjo::hot::Fast s;
+  if (!::banjo::hand::wd_lzx::RunTop<true>(ctx, base, s, &__imp__sub_83984128, &__imp__sub_839844A0)) [[unlikely]]
+    __imp__sub_839848D0(ctx, base);
+}
+
+BANJO_HOT_SYM_DECL(sub_839840B8)
+REX_HOOK_RAW(sub_839840B8) {
+  ::banjo::hot::Fast s;
+  if (!::banjo::hand::wd_lzx::RunTop<false>(ctx, base, s, &__imp__sub_83983A78, &__imp__sub_83983D38)) [[unlikely]]
+    __imp__sub_839840B8(ctx, base);
 }

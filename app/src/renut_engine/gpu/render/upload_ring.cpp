@@ -196,6 +196,18 @@ uint64_t UploadRing::Bytes() const {
   return bytes;
 }
 
+uint64_t UploadRing::UnflushedBytes() const {
+  if (!host_cached_)
+    return 0;
+  uint64_t total = 0;
+  for (size_t i = 0; i <= current_ && i < chunks_.size(); ++i) {
+    const Chunk &chunk = chunks_[i];
+    if (chunk.written > chunk.published)
+      total += chunk.written - chunk.published;
+  }
+  return total;
+}
+
 UploadAllocation UploadRing::Allocate(uint64_t size, uint64_t alignment) {
   UploadAllocation out;
   if (size == 0 || chunks_.empty())

@@ -565,11 +565,13 @@ void SaveRange(uint32_t id, uint64_t displacement, uint32_t request, const uint8
       g_sequential_ranges_mb.fetch_add(bytes, std::memory_order_relaxed);
       return;
     }
+    const uint64_t cap_bytes = uint64_t(std::max(0, int(REXCVAR_GET(masseffect_io_ranges_mb)))) << 20;
     const uint64_t sig = RangeSeenSig(id, displacement, request);
     uint64_t& seen_slot = g_ranges_seen[sig & (kRangeSeenSlots - 1u)];
     if (seen_slot != sig) {
       seen_slot = sig;
-      return;  // 2-touch admission: skip caching 1-shot streaming reads
+      if (g_ranges_bytes >= (cap_bytes * 3u) / 4u)
+        return;  // 2-touch admission above 75% cache occupancy
     }
   }
 

@@ -1752,10 +1752,12 @@ public:
       Insert(chunk, span.offset, span.size);
       // Spans hold their chunk's index, so the entry stays for AddChunk to
       // reuse. The other slot may still draw from it: retired, not freed.
-      if (span.chunk != 0 && chunk.free.size() == 1 && chunk.free.begin()->second == chunk.size - kChunkGuard) {
+      if (span.chunk != 0 && chunk.free.size() == 1 && chunk.free[0].size == chunk.size - kChunkGuard) {
         Video::RetireLocked(std::move(chunk.buffer));
         chunk.cpu = nullptr;
         chunk.free.clear();
+        chunk.max_free = 0;
+        chunk.total_free = 0;
         chunk.size = 0;
         no_chunk_until_ = 0;  // banjo-nx (2026-10-28): its memory goes back: a new chunk may fit again
         if (span.chunk == draining_) {  // sasrt-nx (2026-11-10, sasrt_stream_cache_drain; port 58): drained
@@ -1779,10 +1781,7 @@ public:
       const Chunk &c = chunks_[i];
       if (!c.buffer)
         continue;
-      uint64_t free = 0;
-      for (const auto &range : c.free)
-        free += range.second;
-      const uint64_t used = c.size > free ? c.size - free : 0;
+      const uint64_t used = c.size > c.total_free ? c.size - c.total_free : 0;
       if (used < best_used) {
         best_used = used;
         best = i;
@@ -1816,11 +1815,16 @@ private:
   static constexpr uint64_t kSmallChunkSize = 8ull << 20;
   static constexpr uint64_t kNoChunkFrames = 600;
 
+  struct FreeSpan {
+    uint64_t offset, size;
+  };
   struct Chunk {
     std::unique_ptr<plume::RenderBuffer> buffer;  // null once released
     u8 *cpu = nullptr;
     uint64_t size = 0;
-    std::map<uint64_t, uint64_t> free;  // offset -> size, adjacent ranges merged
+    std::vector<FreeSpan> free;  // sorted by offset, adjacent ranges merged
+    uint64_t max_free = 0;
+    uint64_t total_free = 0;
   };
 
   // The index of a new chunk of at least 'min_size' bytes (and 'chunk_size'), or UINT32_MAX.
@@ -1841,20 +1845,40 @@ private:
     chunk.buffer = std::move(buffer);
     chunk.cpu = static_cast<u8 *>(mapped);
     chunk.size = size;
-    chunk.free.emplace(kChunkGuard, size - kChunkGuard);  // fable2-nx (2026-11-19): see kChunkGuard
+    chunk.free.clear();
+    chunk.free.push_back({kChunkGuard, size - kChunkGuard});  // fable2-nx (2026-11-19): see kChunkGuard
+    chunk.max_free = size - kChunkGuard;
+    chunk.total_free = size - kChunkGuard;
     return index;
   }
 
   // First fit in chunk 'index'.
   PoolSpan Take(u32 index, uint64_t size) {
     Chunk &chunk = chunks_[index];
-    for (auto it = chunk.free.begin(); it != chunk.free.end(); ++it) {
-      if (it->second < size)
+    if (chunk.max_free < size)
+      return {};
+    uint64_t next_max = 0;
+    for (size_t i = 0; i < chunk.free.size(); ++i) {
+      if (chunk.free[i].size < size) {
+        next_max = std::max(next_max, chunk.free[i].size);
         continue;
-      const uint64_t offset = it->first, left = it->second - size;
-      chunk.free.erase(it);
-      if (left)
-        chunk.free.emplace(offset + size, left);
+      }
+      const uint64_t offset = chunk.free[i].offset;
+      const uint64_t span_size = chunk.free[i].size;
+      const uint64_t left = span_size - size;
+      if (left) {
+        chunk.free[i].offset = offset + size;
+        chunk.free[i].size = left;
+        next_max = std::max(next_max, left);
+      } else {
+        chunk.free.erase(chunk.free.begin() + std::ptrdiff_t(i));
+      }
+      if (span_size == chunk.max_free) {
+        for (size_t j = i + (left ? 1 : 0); j < chunk.free.size(); ++j)
+          next_max = std::max(next_max, chunk.free[j].size);
+        chunk.max_free = next_max;
+      }
+      chunk.total_free -= size;
       PoolSpan span;
       span.buffer = chunk.buffer.get();
       span.cpu = chunk.cpu + offset;
@@ -1867,20 +1891,29 @@ private:
   }
 
   static void Insert(Chunk &chunk, uint64_t offset, uint64_t size) {
-    auto next = chunk.free.lower_bound(offset);
-    if (next != chunk.free.begin()) {
-      auto prev = std::prev(next);
-      if (prev->first + prev->second == offset) {
-        offset = prev->first;
-        size += prev->second;
-        chunk.free.erase(prev);
-      }
+    chunk.total_free += size;
+    auto it = std::lower_bound(chunk.free.begin(), chunk.free.end(), offset,
+                               [](const FreeSpan &s, uint64_t off) { return s.offset < off; });
+    const bool merge_prev = it != chunk.free.begin() && std::prev(it)->offset + std::prev(it)->size == offset;
+    const bool merge_next = it != chunk.free.end() && offset + size == it->offset;
+    uint64_t merged_size = size;
+    if (merge_prev && merge_next) {
+      auto prev = std::prev(it);
+      prev->size += size + it->size;
+      merged_size = prev->size;
+      chunk.free.erase(it);
+    } else if (merge_prev) {
+      auto prev = std::prev(it);
+      prev->size += size;
+      merged_size = prev->size;
+    } else if (merge_next) {
+      it->offset = offset;
+      it->size += size;
+      merged_size = it->size;
+    } else {
+      chunk.free.insert(it, {offset, size});
     }
-    if (next != chunk.free.end() && offset + size == next->first) {
-      size += next->second;
-      chunk.free.erase(next);
-    }
-    chunk.free.emplace(offset, size);
+    chunk.max_free = std::max(chunk.max_free, merged_size);
   }
 
   std::vector<Chunk> chunks_;
@@ -1998,6 +2031,7 @@ struct CachedStream {
   u32 drops = 0;      // copies dropped because the guest bytes changed
   bool dynamic = false;
   bool whole = false;  // banjo-nx (2026-10-28): a whole buffer's entry (WholeStreamCopy): objects and memos may hold it
+  u16 copy_gen = 0;    // raised on DropCachedCopy so MeshObject can detect dropped spans without global g_mesh_gen
   uint64_t checked_frame = UINT64_MAX;  // g_stream_cache_frame the copy was last checked in
   uint64_t exact_frame = UINT64_MAX;    // banjo-nx: g_stream_cache_frame of its last exact check (repeat count)
   // bangaio-nx (2026-10-29, v5): kicks in a row at which its bytes differed from the kick before (ForgetChangingRanges),
@@ -2232,7 +2266,7 @@ void PrefetchCardLines(u32 offset) {
   __builtin_prefetch(&g_page_serial[page]);
 }
 
-bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
+bool PagesClean(const u8 *data, size_t bytes, uint64_t proven, bool early_exit = false) {
   u8 *cards = StoreCards();
   const u32 offset = cards && bytes ? PhysicalOf(data) : UINT32_MAX;
   const bool diag = banjo::renut_gpu::StoreCardsVerifyOn();
@@ -2268,6 +2302,44 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
   };
   for (; page <= last; ++page) {
 #if defined(__aarch64__)
+    // Wave 47: sixty-four pages at a time before the 16-page pass for large VB/IB regions.
+    if (!diag && page != 0 && last - page >= 63 && (page + 64 <= 0x1000u || page >= 0x1000u)) {
+      const uint8x16_t ca0 = vld1q_u8(cards + 0xA0000u + page), ca1 = vld1q_u8(cards + 0xA0000u + page + 16),
+                       ca2 = vld1q_u8(cards + 0xA0000u + page + 32), ca3 = vld1q_u8(cards + 0xA0000u + page + 48);
+      const uint8x16_t cc0 = vld1q_u8(cards + 0xC0000u + page), cc1 = vld1q_u8(cards + 0xC0000u + page + 16),
+                       cc2 = vld1q_u8(cards + 0xC0000u + page + 32), cc3 = vld1q_u8(cards + 0xC0000u + page + 48);
+      const uint8x16_t ce0 = vld1q_u8(cards + 0xE0000u + page - 1), ce1 = vld1q_u8(cards + 0xE0000u + page + 15),
+                       ce2 = vld1q_u8(cards + 0xE0000u + page + 31), ce3 = vld1q_u8(cards + 0xE0000u + page + 47);
+      uint8x16_t mn = vminq_u8(vminq_u8(vminq_u8(ca0, ca1), vminq_u8(ca2, ca3)),
+                               vminq_u8(vminq_u8(cc0, cc1), vminq_u8(cc2, cc3)));
+      mn = vminq_u8(mn, vminq_u8(vminq_u8(ce0, ce1), vminq_u8(ce2, ce3)));
+      if (page < 0x1000u) {
+        const uint8x16_t cf0 = vld1q_u8(cards + 0x7F000u + page), cf1 = vld1q_u8(cards + 0x7F000u + page + 16),
+                         cf2 = vld1q_u8(cards + 0x7F000u + page + 32), cf3 = vld1q_u8(cards + 0x7F000u + page + 48);
+        mn = vminq_u8(mn, vminq_u8(vminq_u8(cf0, cf1), vminq_u8(cf2, cf3)));
+      }
+      if (vminvq_u8(mn) != 0) {
+        if (groups_older(page, page + 63)) {
+          page += 63;
+          continue;
+        }
+        const uint32x4_t p = vdupq_n_u32(u32(proven));
+        const u32 *serials = g_page_serial + page;
+        uint32x4_t newer = vdupq_n_u32(0);
+        for (u32 k = 0; k < 64; k += 16) {
+          const uint32x4_t n0 = vorrq_u32(vcgeq_u32(vld1q_u32(serials + k), p), vcgeq_u32(vld1q_u32(serials + k + 4), p));
+          const uint32x4_t n1 = vorrq_u32(vcgeq_u32(vld1q_u32(serials + k + 8), p), vcgeq_u32(vld1q_u32(serials + k + 12), p));
+          newer = vorrq_u32(newer, vorrq_u32(n0, n1));
+        }
+        if (vmaxvq_u32(newer) != 0) {
+          if (early_exit)
+            return false;
+          clean = false;
+        }
+        page += 63;
+        continue;
+      }
+    }
     // banjo-nx (2026-10-23, render-thread round): sixteen pages at a time where none of their cards is written (all
     // four views' bytes non-zero: the scalar loop below would store nothing for them); then only their serials. Not
     // for page 0 (its 0xE0000000 card is another view's), nor across the 16 MB the 0x7F000000 view covers.
@@ -2284,8 +2356,11 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
         const u32 *serials = g_page_serial + page;
         const uint32x4_t newer = vorrq_u32(vorrq_u32(vcgeq_u32(vld1q_u32(serials), p), vcgeq_u32(vld1q_u32(serials + 4), p)),
                                            vorrq_u32(vcgeq_u32(vld1q_u32(serials + 8), p), vcgeq_u32(vld1q_u32(serials + 12), p)));
-        if (vmaxvq_u32(newer) != 0)
+        if (vmaxvq_u32(newer) != 0) {
+          if (early_exit)
+            return false;
           clean = false;
+        }
         page += 15;  // the loop's ++page makes 16
         continue;
       }
@@ -2304,8 +2379,11 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
         const uint32x4_t p = vdupq_n_u32(u32(proven));
         const u32 *serials = g_page_serial + page;
         const uint32x4_t newer = vorrq_u32(vcgeq_u32(vld1q_u32(serials), p), vcgeq_u32(vld1q_u32(serials + 4), p));
-        if (vmaxvq_u32(newer) != 0)
+        if (vmaxvq_u32(newer) != 0) {
+          if (early_exit)
+            return false;
           clean = false;
+        }
         page += 7;  // the loop's ++page makes 8
         continue;
       }
@@ -2333,8 +2411,11 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
         const uint32x4_t newer =
             vorrq_u32(vandq_u32(vcgeq_u32(vld1q_u32(serials), p), vcltq_u32(vld1q_u32(kLanes32), nn)),
                       vandq_u32(vcgeq_u32(vld1q_u32(serials + 4), p), vcltq_u32(vld1q_u32(kLanes32 + 4), nn)));
-        if (vmaxvq_u32(newer) != 0)
+        if (vmaxvq_u32(newer) != 0) {
+          if (early_exit)
+            return false;
           clean = false;
+        }
         sasrt::gpu_round::Count(sasrt::gpu_round::kRt2PagesTail);
         page += n - 1;  // the loop's ++page makes n
         continue;
@@ -2370,8 +2451,11 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
     }
     if ((!groups || ((!supers || g_page_serial_super[page >> 8] >= u32(proven)) &&
                      g_page_serial_group[page >> 4] >= u32(proven))) &&
-        g_page_serial[page] >= u32(proven))
+        g_page_serial[page] >= u32(proven)) {
+      if (early_exit && !diag)
+        return false;
       clean = false;
+    }
   }
   if (diag && !clean && !own_written && own_first != 0 && g_page_serial[own_first - 1] >= u32(proven))
     ++g_card_diag[6];
@@ -2415,7 +2499,7 @@ bool KickHeld(const u8 *data, size_t bytes, uint64_t made, uint64_t ring_resets,
     return false;
   if (checked == g_flush_serial)
     return true;
-  if (!PagesClean(data, bytes, made - 1))
+  if (!PagesClean(data, bytes, made - 1, true))
     return false;
   checked = g_flush_serial;
   return true;
@@ -2471,9 +2555,22 @@ bool FindContainingFetchCopy(const u8 *src, u32 size, const plume::RenderBuffer 
         break;
       FetchCopy &s = g_fetch_chunk_spans_vec[idx];
       if (s.src && src >= s.src && uint64_t(src - s.src) + size <= s.size) {
-        if (FetchCopyHeld(s, s.src, s.size, chunk)) {
-          out_offset = s.offset + u32(src - s.src);
-          return true;
+        if (s.buffer == chunk && s.ring_resets == UploadRing::Resets()) {
+          if (FetchCopyHeld(s, s.src, s.size, chunk)) {
+            out_offset = s.offset + u32(src - s.src);
+            return true;
+          }
+          if (KickReuseOn() && banjo::renut_gpu::StoreCardsOn() && s.made_serial > 0 &&
+              s.made_serial <= g_flush_serial && PagesClean(src, size, s.made_serial - 1, true)) {
+            if (!banjo::renut_gpu::StoreCardsVerifyOn() || !s.host ||
+                std::memcmp(s.host + size_t(src - s.src), src, size) == 0) {
+              banjo::renut_gpu::CountKickReuse(0, size);
+              out_offset = s.offset + u32(src - s.src);
+              return true;
+            }
+            banjo::renut_gpu::CountKickReuse(2, size);
+          }
+          continue;
         }
         g_fetch_chunk_spans_vec.erase(g_fetch_chunk_spans_vec.begin() + std::ptrdiff_t(idx));
         g_fetch_chunk_spans_dirty = true;
@@ -2674,16 +2771,14 @@ private:
   std::thread thread_;
 };
 ContentVerifier<StreamKey, HashGuestStream> g_stream_verifier;
+inline void InvalidateWholeRepeats();
 
 void DropCachedCopy(CachedStream &c) {
   if (!c.copy)
     return;
-  // blur-nx (2026-11-18, the Renut host batch's #36, blur_renut_mesh_gen_whole_only / A/B 240): mesh objects (and the
-  // geometry objects, the whole-repeat answer) name whole copies alone (WholeStreamCopy marks each entry it answers
-  // 'whole' before it returns), so a range copy's drop leaves them all valid. Every drop raised the generation: the
-  // console race's mesh objects missed 16,562 draws a 10 s as "of an older generation" (generation 5,555 by the end).
-  if (c.whole || !::renut::gpu::host_batch::On(::renut::gpu::host_batch::kMeshGenWhole))
-    ++g_mesh_gen;  // banjo-nx (2026-10-27): mesh objects may name it
+  ++c.copy_gen;
+  if (c.whole)
+    InvalidateWholeRepeats();
   g_stream_cache_bytes -= c.bytes;
   g_copy_pool.Free(c.copy);
   c.copy = {};
@@ -5076,8 +5171,16 @@ struct PreshaderShadow {
   uint64_t generation = ~0ull;
   u32 count = 0;
   u32 words[kPreshaderRegisters * 4] = {};
+  const std::vector<uint32_t> *last_prog = nullptr;
+  const ShaderCacheEntry *last_entry = nullptr;
+  uint64_t in_ps_groups = ~0ull;
+  u32 in_sc_lines = ~0u;
+  bool valid_deps = false;
+  bool nan_flush = false;
 };
 PreshaderShadow g_pre_shadow, g_pre2_shadow;
+uint64_t g_pre_ps_dirty[2] = {~0ull, ~0ull};
+u32 g_pre_sc_dirty[2] = {~0u, ~0u};
 uint64_t g_pre_draws = 0, g_pre_pushes = 0;
 // ssasr-nx (2026-12-01, ssasr_diag_clamp_census): the preshader's min / max against +-FLT_MAX, and those that changed
 // the value (the clamps the shader would have made at every pixel).
@@ -5123,10 +5226,33 @@ u32 PreF2i(u32 b) {
     return 0x7FFFFFFFu;
   return u32(int32_t(f));
 }
+struct PreshaderMemo {
+  const std::vector<uint32_t> *prog = nullptr;
+  uint64_t ps_hash = 0;
+  const ShaderCacheEntry *entry = nullptr;
+  bool nan_flush = false;
+  u8 num_inputs = 0;
+  u8 overflow = 0;
+  u16 count = 0;
+  u8 lru = 0;
+  uint64_t in_ps_groups = 0;
+  u32 in_sc_lines = 0;
+  u32 in_tag[64] = {};
+  u32 in_val[64] = {};
+  u32 out_words[kPreshaderRegisters * 4] = {};
+};
+constexpr u32 kPreshaderMemoSets = 256;
+constexpr u32 kPreshaderMemoWays = 4;
+PreshaderMemo g_preshader_memo[kPreshaderMemoSets][kPreshaderMemoWays];
+u8 g_preshader_memo_clock = 0;
+
 // One program (the first set's or the second's) into 'out' (at most 'max_slots'); false if it did not run.
 bool RunPreshaderProgram(const std::vector<uint32_t> &program, const ShaderRecord &ps, const FloatConstants &constants,
-                         const SharedConstants &sc, u32 *out, u32 max_slots, u32 &count);
+                         const SharedConstants &sc, u32 *out, u32 max_slots, u32 &count,
+                         PreshaderMemo *rec = nullptr);
 bool SsasrClampCensusOn();  // ssasr-nx (2026-12-01): ssasr_diag_clamp_census, defined with the Sunshine items
+inline bool IsDrawShared(const SharedConstants &sc);
+inline u32 DrawSharedDirtyBits();
 [[gnu::noinline]] void PushPreshaderLocked(plume::RenderCommandList *cmd, const ShaderRecord &ps,
                                            const FloatConstants &constants, const SharedConstants &sc, uint64_t ubo,
                                            bool first = true, bool second = false) {
@@ -5137,6 +5263,13 @@ bool SsasrClampCensusOn();  // ssasr-nx (2026-12-01): ssasr_diag_clamp_census, d
                 ps.hash);
     return;
   }
+  if (ps.preshader_host != ps.host) {
+    ps.preshader[0] = plume::Deko3DShaderPreshader(ps.host);
+    ps.preshader[1] = plume::Deko3DShaderPreshader2(ps.host);
+    ps.preshader_host = ps.host;
+  }
+  if (!ps.preshader[0] && !ps.preshader[1])
+    return;
   auto &s = State();
   static const bool clamp_census = SsasrClampCensusOn();
   if (clamp_census) [[unlikely]] {
@@ -5148,62 +5281,198 @@ bool SsasrClampCensusOn();  // ssasr-nx (2026-12-01): ssasr_diag_clamp_census, d
                 g_pre_clamps_fired, g_pre_clamps, g_pre_draws, g_pre_pushes);
     }
   }
+  const bool nan_flush = banjo::renut_gpu::ConstNanFlushOn();
+  const u32 *sc_words = reinterpret_cast<const u32 *>(&sc);
+  const bool tracked_sc = IsDrawShared(sc);
   for (int set = 0; set < 2; ++set) {
     if (!(set ? second : first))
       continue;
-    const std::vector<uint32_t> *prog =
-        set ? plume::Deko3DShaderPreshader2(ps.host) : plume::Deko3DShaderPreshader(ps.host);
+    const std::vector<uint32_t> *prog = ps.preshader[set];
     if (!prog)
       continue;
-    u32 out[kPreshaderRegisters * 4] = {};
-    u32 count = 0;
     const u32 max_slots = set ? kPreshader2Registers * 4 : kPreshaderRegisters * 4;
     ++g_pre_draws;
-    if (!RunPreshaderProgram(*prog, ps, constants, sc, out, max_slots, count)) [[unlikely]] {
-      static uint32_t logged = 0;
-      if (logged++ < 8)
-        RGPU_WARN("[ssasr] preshader: the program of PS {:016X} did not run (its slots left as they were)", ps.hash);
+    PreshaderShadow &shadow = set ? g_pre2_shadow : g_pre_shadow;
+    const u32 sc_chg = tracked_sc ? (g_pre_sc_dirty[set] | DrawSharedDirtyBits()) : ~0u;
+    if (!clamp_census && shadow.generation == s.list_generation && shadow.valid_deps &&
+        shadow.last_prog == prog && shadow.last_entry == ps.entry && shadow.nan_flush == nan_flush &&
+        (g_pre_ps_dirty[set] & shadow.in_ps_groups) == 0 && (sc_chg & shadow.in_sc_lines) == 0) {
+      g_pre_ps_dirty[set] = 0;
+      g_pre_sc_dirty[set] = 0;
       continue;
     }
+    PreshaderMemo *const ways =
+        g_preshader_memo[((uintptr_t(prog) >> 4) ^ (uintptr_t(ps.entry) >> 4) ^ (u32(set) * 29u)) &
+                         (kPreshaderMemoSets - 1u)];
+    const u32 *result_words = nullptr;
+    u32 count = 0;
+    bool memo_hit = false;
+    uint64_t dep_ps_groups = 0;
+    u32 dep_sc_lines = 0;
+    bool dep_valid = false;
+    if (!clamp_census) {
+      for (u32 w = 0; w < kPreshaderMemoWays; ++w) {
+        PreshaderMemo &memo = ways[w];
+        if (memo.prog != prog || memo.ps_hash != ps.hash || memo.entry != ps.entry ||
+            memo.nan_flush != nan_flush || memo.overflow || memo.count > max_slots)
+          continue;
+        bool ok_inputs = true;
+        for (u32 idx = 0; idx < memo.num_inputs; ++idx) {
+          const u32 tag = memo.in_tag[idx];
+          u32 cur;
+          if (tag & 0x80000000u)
+            cur = sc_words[tag & 0xFFFFu];
+          else
+            std::memcpy(&cur, constants.Register(tag >> 2) + 4u * (tag & 3u), 4);
+          if (cur != memo.in_val[idx]) {
+            ok_inputs = false;
+            break;
+          }
+        }
+        if (ok_inputs) {
+          memo_hit = true;
+          memo.lru = ++g_preshader_memo_clock;
+          count = memo.count;
+          result_words = memo.out_words;
+          dep_ps_groups = memo.in_ps_groups;
+          dep_sc_lines = memo.in_sc_lines;
+          dep_valid = true;
+          break;
+        }
+      }
+    }
+    u32 out[kPreshaderRegisters * 4];
+    if (!memo_hit) {
+      PreshaderMemo *rec = nullptr;
+      if (!clamp_census) {
+        u32 victim = 0;
+        u8 best_age = 0;
+        const u8 clk = g_preshader_memo_clock;
+        for (u32 w = 0; w < kPreshaderMemoWays; ++w) {
+          if (!ways[w].prog) {
+            victim = w;
+            break;
+          }
+          const u8 age = u8(clk - ways[w].lru);
+          if (age >= best_age) {
+            best_age = age;
+            victim = w;
+          }
+        }
+        rec = &ways[victim];
+        rec->prog = nullptr;
+        rec->num_inputs = 0;
+        rec->overflow = 0;
+        rec->in_ps_groups = 0;
+        rec->in_sc_lines = 0;
+      }
+      if (!RunPreshaderProgram(*prog, ps, constants, sc, out, max_slots, count, rec)) [[unlikely]] {
+        static uint32_t logged = 0;
+        if (logged++ < 8)
+          RGPU_WARN("[ssasr] preshader: the program of PS {:016X} did not run (its slots left as they were)", ps.hash);
+        continue;
+      }
+      if (rec && !rec->overflow && count <= max_slots) {
+        rec->ps_hash = ps.hash;
+        rec->entry = ps.entry;
+        rec->nan_flush = nan_flush;
+        rec->count = u16(count);
+        rec->lru = ++g_preshader_memo_clock;
+        std::memcpy(rec->out_words, out, count * 4u);
+        rec->prog = prog;
+        dep_ps_groups = rec->in_ps_groups;
+        dep_sc_lines = rec->in_sc_lines;
+        dep_valid = true;
+      }
+      result_words = out;
+    }
     const u32 bytes = (count + 3u) / 4u * 16u;
-    PreshaderShadow &shadow = set ? g_pre2_shadow : g_pre_shadow;
-    if (shadow.generation == s.list_generation && shadow.count >= count &&
-        std::memcmp(shadow.words, out, count * 4) == 0)
+    const bool same_shadow = shadow.generation == s.list_generation && shadow.count >= count &&
+                             std::memcmp(shadow.words, result_words, count * 4) == 0;
+    shadow.last_prog = prog;
+    shadow.last_entry = ps.entry;
+    shadow.nan_flush = nan_flush;
+    shadow.in_ps_groups = dep_ps_groups;
+    shadow.in_sc_lines = dep_sc_lines;
+    shadow.valid_deps = dep_valid && tracked_sc;
+    g_pre_ps_dirty[set] = 0;
+    g_pre_sc_dirty[set] = 0;
+    if (same_shadow)
       continue;
     banjo::renut_gpu::record::PushUniform(cmd, ubo, kFloatConstantsUboBytes,
-                                          (set ? kPreshader2Register : kPreshaderRegister) * 16, out, bytes);
+                                          (set ? kPreshader2Register : kPreshaderRegister) * 16, result_words, bytes);
     if (shadow.generation != s.list_generation) {
       shadow.generation = s.list_generation;
       shadow.count = 0;
     }
-    std::memcpy(shadow.words, out, bytes);
+    std::memcpy(shadow.words, result_words, bytes);
     shadow.count = std::max(shadow.count, (count + 3u) / 4u * 4u);
     ++g_pre_pushes;
   }
 }
 bool RunPreshaderProgram(const std::vector<uint32_t> &program, const ShaderRecord &ps, const FloatConstants &constants,
-                         const SharedConstants &sc, u32 *out, u32 max_slots, u32 &count) {
+                         const SharedConstants &sc, u32 *out, u32 max_slots, u32 &count, PreshaderMemo *rec) {
   const std::vector<uint32_t> *prog = &program;
   const ShaderCacheEntry *const entry = ps.entry;
   const bool nan_flush = banjo::renut_gpu::ConstNanFlushOn();
+  uint64_t lit_mask[4] = {};
+  if (entry && entry->literalCount) {
+    for (u32 i = 0; i < entry->literalCount; ++i) {
+      const u32 lr = g_activeShaderLiterals[entry->literalOffset + i].reg;
+      if (lr < 256u)
+        lit_mask[lr >> 6] |= 1ull << (lr & 63u);
+    }
+  }
+  auto note_input = [&](u32 tag, u32 val, u32 r, u32 sc_word) {
+    if (!rec || rec->overflow)
+      return;
+    if (tag & 0x80000000u) {
+      const u32 line = sc_word >> 4;
+      if (line >= 32u) {
+        rec->overflow = 1u;
+        return;
+      }
+      rec->in_sc_lines |= 1u << line;
+    } else {
+      if (r >= 256u) {
+        rec->overflow = 1u;
+        return;
+      }
+      rec->in_ps_groups |= uint64_t(1) << (63u - (r >> 2));
+    }
+    for (u32 i = 0; i < rec->num_inputs; ++i) {
+      if (rec->in_tag[i] == tag)
+        return;
+    }
+    if (rec->num_inputs < 64u) {
+      rec->in_tag[rec->num_inputs] = tag;
+      rec->in_val[rec->num_inputs] = val;
+      ++rec->num_inputs;
+    } else {
+      rec->overflow = 1u;
+    }
+  };
   auto reg = [&](u32 r, u32 c) -> u32 {
-    if (entry) {
+    if (entry && entry->literalCount && (r >= 256u || (lit_mask[r >> 6] & (1ull << (r & 63u))))) {
       for (u32 i = 0; i < entry->literalCount; ++i) {
         const ShaderLiteral &l = g_activeShaderLiterals[entry->literalOffset + i];
         if (l.reg == r)
           return l.value[c];
       }
     }
-    u32 w;
-    std::memcpy(&w, constants.Register(r) + 4 * c, 4);
-    w = __builtin_bswap32(w);
+    u32 raw_w;
+    std::memcpy(&raw_w, constants.Register(r) + 4 * c, 4);
+    note_input((r << 2) | c, raw_w, r, 0u);
+    u32 w = __builtin_bswap32(raw_w);
     if (nan_flush && (w & 0x7F800000u) == 0x7F800000u)
       w = 0;
     return w;
   };
+#if !defined(__aarch64__)
   const int mode = std::fegetround();
   if (mode != FE_TONEAREST)
     std::fesetround(FE_TONEAREST);
+#endif
   u32 stack[64];
   u32 sp = 0;
   int slot = -1;
@@ -5240,7 +5509,16 @@ bool RunPreshaderProgram(const std::vector<uint32_t> &program, const ShaderRecor
       sp = 0;
       break;
     case Deko3DPreP: push(reg(arg >> 2, arg & 3u)); break;
-    case Deko3DPreS: push((arg >> 2) < 97u ? words[(arg >> 2) * 4 + (arg & 3u)] : 0u); break;
+    case Deko3DPreS: {
+      u32 sv = 0u;
+      if ((arg >> 2) < 97u) {
+        const u32 word_idx = (arg >> 2) * 4u + (arg & 3u);
+        sv = words[word_idx];
+        note_input(0x80000000u | word_idx, sv, 0u, word_idx);
+      }
+      push(sv);
+      break;
+    }
     case Deko3DPreK:
       if (i + 1 < n)
         push((*prog)[++i]);
@@ -5298,8 +5576,10 @@ bool RunPreshaderProgram(const std::vector<uint32_t> &program, const ShaderRecor
     }
   }
   finish();
+#if !defined(__aarch64__)
   if (mode != FE_TONEAREST)
     std::fesetround(mode);
+#endif
   count = std::min<u32>(u32(slot + 1), max_slots);
   return ok;
 }
@@ -5357,6 +5637,22 @@ bool LiteralGroupsKeptOn_slow_() {
   static const bool on = REXCVAR_GET(renut_literal_groups_kept);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsLiteralGroupsKeptOn, on);
 }
+[[gnu::cold, gnu::noinline]] void PushFloatConstantsGroupsSlow(plume::RenderCommandList *cmd,
+                                                                 const FloatConstants &constants, ConstantUpload &last,
+                                                                 uint64_t ubo, u32 first, u32 count, bool nan_flush,
+                                                                 bool verify) {
+  alignas(16) u32 lanes[64 * kConstantGroupBytes / 4];
+  for (u32 k = 0; k < count; ++k) {
+    const u32 group = first + k;
+    const u8 *guest = constants.Register(group * 4);
+    if (verify) [[unlikely]]
+      std::memcpy(last.bytes + group * kConstantGroupBytes, guest, kConstantGroupBytes);
+    alignas(16) u8 held[kConstantGroupBytes];
+    CopyAndSwapGroup(guest, held, reinterpret_cast<u8 *>(lanes + k * (kConstantGroupBytes / 4)), nan_flush);
+  }
+  banjo::renut_gpu::record::PushUniform(cmd, ubo, kFloatConstantsUboBytes, first * kConstantGroupBytes, lanes,
+                                        count * kConstantGroupBytes);
+}
 [[gnu::noinline]] void PushFloatConstantsGroups(plume::RenderCommandList *cmd, const FloatConstants &constants,
                                                 const u32 used[8], ConstantUpload &last, const ShaderCacheEntry *entry,
                                                 uint64_t ubo, const GroupSummary &summary) {
@@ -5389,39 +5685,35 @@ bool LiteralGroupsKeptOn_slow_() {
     return;
   }
   uint64_t pushed_bytes = 0;
+  const bool nan_flush = banjo::renut_gpu::ConstNanFlushOn();
+#if defined(PLUME_DEKO3D)
+  const bool can_raw = cmd == banjo::renut_gpu::record::g_proxy && StageSwapOn();
+#endif
   for (uint64_t remaining = push; remaining;) {
     const u32 first = u32(std::countl_zero(remaining));
     const u32 count = u32(std::countl_one(remaining << first));
-    const bool nan_flush = banjo::renut_gpu::ConstNanFlushOn();
 #if defined(PLUME_DEKO3D)
-    u8 *const raw = cmd == banjo::renut_gpu::record::g_proxy && StageSwapOn()
-                        ? banjo::renut_gpu::record::detail::PushUniformRawBegin(
-                              ubo, kFloatConstantsUboBytes, first * kConstantGroupBytes, count * kConstantGroupBytes,
-                              nan_flush)
-                        : nullptr;
-#else
-    u8 *const raw = nullptr;
-#endif
-    alignas(16) u32 lanes[64 * kConstantGroupBytes / 4];
-    for (u32 k = 0; k < count; ++k) {
-      const u32 group = first + k;
-      const u8 *guest = constants.Register(group * 4);
-      if (verify) [[unlikely]]
-        std::memcpy(last.bytes + group * kConstantGroupBytes, guest, kConstantGroupBytes);
-      if (raw) {
-        CopyGroupRawOnly(guest, raw + k * kConstantGroupBytes);
-      } else {
-        alignas(16) u8 held[kConstantGroupBytes];
-        CopyAndSwapGroup(guest, held, reinterpret_cast<u8 *>(lanes + k * (kConstantGroupBytes / 4)), nan_flush);
-      }
-    }
-#if defined(PLUME_DEKO3D)
-    if (raw)
+    u8 *const raw = can_raw ? banjo::renut_gpu::record::detail::PushUniformRawBegin(
+                                  ubo, kFloatConstantsUboBytes, first * kConstantGroupBytes, count * kConstantGroupBytes,
+                                  nan_flush)
+                            : nullptr;
+    if (raw && !verify) {
+      for (u32 k = 0; k < count; ++k)
+        CopyGroupRawOnly(constants.Register((first + k) * 4), raw + k * kConstantGroupBytes);
       banjo::renut_gpu::record::detail::PushUniformRawEnd();
-    else
+    } else if (raw) {
+      for (u32 k = 0; k < count; ++k) {
+        const u32 group = first + k;
+        const u8 *guest = constants.Register(group * 4);
+        std::memcpy(last.bytes + group * kConstantGroupBytes, guest, kConstantGroupBytes);
+        CopyGroupRawOnly(guest, raw + k * kConstantGroupBytes);
+      }
+      banjo::renut_gpu::record::detail::PushUniformRawEnd();
+    } else
 #endif
-      banjo::renut_gpu::record::PushUniform(cmd, ubo, kFloatConstantsUboBytes, first * kConstantGroupBytes, lanes,
-                                            count * kConstantGroupBytes);
+    {
+      PushFloatConstantsGroupsSlow(cmd, constants, last, ubo, first, count, nan_flush, verify);
+    }
     pushed_bytes += count * kConstantGroupBytes;
     remaining &= count + first >= 64 ? 0 : (~uint64_t(0) >> (first + count));
   }
@@ -5868,6 +6160,8 @@ constexpr u32 kSharedLines = (u32(sizeof(SharedConstants)) + 63) / 64;
 constexpr u32 kAllSharedLines = (1u << kSharedLines) - 1;
 static_assert(kSharedLines == 25);  // halo3-nx: 22 before the loop constants (24); renut-ultimate: the clip planes; the tail, bit 24, is still 16 bytes
 u32 g_sc_dirty = kAllSharedLines;
+inline bool IsDrawShared(const SharedConstants &sc) { return &sc == &g_draw_sc; }
+inline u32 DrawSharedDirtyBits() { return g_sc_dirty; }
 // banjo-nx (2026-11-21, the spec answers kept): the lines of g_draw_sc written with a new value since the fast path last
 // made its spec answers (every push adds g_sc_dirty; a push of another block, all lines). FastDrawLocked clears it.
 u32 g_spec_lines_seen = ~0u;
@@ -5979,6 +6273,13 @@ void PushSharedConstants(plume::RenderCommandList *cmd, const SharedConstants &s
   // since its last push (g_sc_dirty), the held copy being the block in every other line.
   const bool tracked = &sc == &g_draw_sc;
   g_spec_lines_seen |= tracked ? g_sc_dirty : ~0u;  // banjo-nx (2026-11-21): the spec answers kept
+  const u32 pre_sc = tracked ? (g_bound.pushed_shared_valid ? g_sc_dirty : ~0u) : ~0u;
+  g_pre_sc_dirty[0] |= pre_sc;
+  g_pre_sc_dirty[1] |= pre_sc;
+  if (tracked && g_sc_dirty == 0 && g_bound.pushed_shared_valid && !PersistentSharedVerifyOn()) {
+    banjo::renut_gpu::CountPushedConstants(0, 1);
+    return;
+  }
   if (!g_bound.pushed_shared_valid) {
     g_spec_lines_seen = ~0u;  // banjo-nx (2026-11-21): a whole push does not need the marks, so trust none
     DiagPushLines(0, kSharedLines);  // banjo-nx (2026-10-28, diagnostic)
@@ -6361,10 +6662,22 @@ DrawSharedTrack g_draw_sc_track;
 constexpr u32 kDefaultTextureWords[3] = {kNullTextureSlot, kNullTexture3DSlot, kNullTextureCubeSlot};
 
 // A slot's three texture words (the dimension's index, the others' defaults) and its sampler word.
+bool TexelStepKnown(u32 slot, u32 code, u32 heights);
+u16 g_sc_texel_step_ok[2] = {};
+u32 g_sc_texel_step_heights = 0;
+uint64_t g_sc_texel_step_dims_epoch = 0;
+bool g_sc_texel_step_valid = false;
 inline void SetSlotWords(SharedConstants &sc, u32 r, u32 dim, u32 index, u32 sampler) {
   for (u32 d = 0; d < 3; ++d)
     SetShared(sc, sc.texture_indices[d][r], d == dim ? index : kDefaultTextureWords[d]);
   SetShared(sc, sc.sampler_indices[r], sampler);
+  if (g_sc_texel_step_valid && &sc == &g_draw_sc && r < 16u) {
+    const u16 bit = u16(1u << r);
+    g_sc_texel_step_ok[0] &= ~bit;
+    g_sc_texel_step_ok[1] &= ~bit;
+    if (dim < 2u && TexelStepKnown(index & 0xFFFFFu, (index >> 26) & 7u, g_sc_texel_step_heights))
+      g_sc_texel_step_ok[dim] |= bit;
+  }
 }
 inline void SetSlotDefaults(SharedConstants &sc, u32 r);
 
@@ -6825,14 +7138,11 @@ bool FillFirstPassSkipOn_slow_() {
       last_set = h;
     }
   }
+  const bool cpu_memos = banjo::renut_gpu::CpuMemosOn();
   for (u32 bits = fetch_mask; bits; bits &= bits - 1) {
     const u32 r = u32(std::countr_zero(bits));
     const TextureFetch &fetch = fetches[r];
     const u32 texture_va = SlotTextureVa(device, r);
-    const auto *header = SlotHeader(texture_va);  // sasrt-nx (2026-10-29, sasrt_renut_texture_memo_fetch_only)
-    const bool memo = banjo::renut_gpu::CpuMemosOn() && header;
-    if (all_memo && !memo)
-      *all_memo = false;
     SlotLast &last = g_slot_last[r];
     // banjo-nx (2026-10-27, Phase A): the slot's texture object's answer (no guest header, no memo, no epoch buckets
     // while the binding generation holds).
@@ -6845,7 +7155,7 @@ bool FillFirstPassSkipOn_slow_() {
     // frame's content check held then and nothing they read changed), apply no transition (the layout epoch is the
     // same), write no word (the block holds this object's words) and store the same effects. Only the depth counters
     // count again. A draw changing one texture slot made every other slot of its mask go the whole way.
-    if (obj && memo && persistent && slot_skip && last.obj == obj && last.obj_fx == slot_fx &&
+    if (obj && cpu_memos && texture_va && persistent && slot_skip && last.obj == obj && last.obj_fx == slot_fx &&
         last.obj_gen == g_texture_bind_gen && last.obj_frame == TextureFrameLocked() &&
         last.obj_layout == g_layout_epoch && last.va == texture_va && SameBytes<24>(last.device, fetch.dword)) {
       static const bool skip_verify = REXCVAR_GET(banjo_renut_texture_slot_skip_verify);
@@ -6870,7 +7180,9 @@ bool FillFirstPassSkipOn_slow_() {
       ++g_tex_slot_skips;
       continue;
     }
-    if (obj && memo) {
+    const d3d::BaseTexture *header = nullptr;
+    bool memo = false;
+    if (obj && cpu_memos && texture_va) {
       bool refreshed = false;
       if (TextureObjectHolds(*obj, fetch, texture_va, refreshed)) {
         if (obj->layout_epoch != g_layout_epoch || refreshed) {
@@ -6884,6 +7196,8 @@ bool FillFirstPassSkipOn_slow_() {
         if (obj->fx.words_viewed)
           banjo::renut_gpu::CountDepthWords(true);
         if (objects_verify) [[unlikely]] {
+          header = SlotHeader(texture_va);
+          memo = cpu_memos && header;
           ++g_tex_obj_verified;
           const bool header_same = obj->va == texture_va && SameBytes<24>(obj->header, &header->Format);
           g_tex_obj_header_differ += !header_same;
@@ -6940,6 +7254,10 @@ bool FillFirstPassSkipOn_slow_() {
         continue;
       }
     }
+    header = SlotHeader(texture_va);  // sasrt-nx (2026-10-29, sasrt_renut_texture_memo_fetch_only)
+    memo = cpu_memos && header;
+    if (all_memo && !memo)
+      *all_memo = false;
     if (persistent && memo && SlotLastHolds(last, texture_va, fetch, header)) {
       // banjo-nx (2026-10-26, API-level stage 1): the memo hit's work with the slot's last answer; its words are in the
       // block already. (Round 4, ARM: the transitions only after a layout changed somewhere since they last held for
@@ -7143,6 +7461,7 @@ inline u32 last_dim(const SharedConstants &sc, u32 r) {
   g_draw_sc_track.ready = true;
   g_draw_sc_clip_plane = false;  // deadpool-nx (deadpool_clip_plane_skip): the memset above
   g_clip_kept_seq = 0;
+  g_sc_texel_step_valid = false;
   g_sc_dirty = kAllSharedLines;
 }
 [[gnu::always_inline]] inline SharedConstants &DrawSharedLocked() {
@@ -7437,6 +7756,7 @@ struct CachedIndices {
   u32 index_count = 0, lo = 0, max_index = 0;
   bool wide = false;
   bool whole = false;  // blur-nx (2026-11-18, #36): a whole buffer's entry (WholeIndexCopy), as CachedStream's
+  u16 copy_gen = 0;    // raised on DropCachedIndices so MeshObject can detect dropped spans without global g_mesh_gen
   uint64_t checked_frame = UINT64_MAX;  // frame the range was last hashed or checked in
   uint64_t exact_frame = UINT64_MAX;    // banjo-nx: g_stream_cache_frame of its last exact check (repeat count)
 };
@@ -7454,8 +7774,9 @@ ContentVerifier<IndexKey, HashIndices> g_index_verifier;
 void DropCachedIndices(CachedIndices &c) {
   if (!c.copy)
     return;
-  if (c.whole || !::renut::gpu::host_batch::On(::renut::gpu::host_batch::kMeshGenWhole))  // blur-nx (2026-11-18, #36): as DropCachedCopy
-    ++g_mesh_gen;  // banjo-nx (2026-10-27): mesh objects may name it
+  ++c.copy_gen;
+  if (c.whole)
+    InvalidateWholeRepeats();
   g_stream_cache_bytes -= c.bytes;
   g_copy_pool.Free(c.copy);
   c.copy = {};
@@ -8247,7 +8568,7 @@ bool WholeRangeHeld(const u8 *data, size_t bytes, uint64_t &seen, uint64_t &chec
   }
   if (checked != g_flush_serial) {
     checked = g_flush_serial;
-    if (!PagesClean(data, bytes, seen)) {
+    if (!PagesClean(data, bytes, seen, true)) {
       seen = g_flush_serial;
       return false;
     }
@@ -8767,10 +9088,12 @@ bool WholeOverlapsLive(const StreamKey &key, const u8 *lo, const u8 *hi) {
 // bloating g_stream_cache past 65K dead nodes and forcing 16-frame DropReplacedRanges walks).
 struct WholeSighting {
   uint64_t hash = 0;
+  uint64_t content_hash = 0;
   uint64_t seen = UINT64_MAX;
   uint64_t checked = UINT64_MAX;
   uint64_t dirty_frame = UINT64_MAX;
   u8 dirty_streak = 0;
+  u8 content_stable = 0;
 };
 constexpr u32 kWholeSightingSlots = 65536;
 WholeSighting g_whole_sightings[kWholeSightingSlots];
@@ -8853,55 +9176,97 @@ inline bool DynamicEndGated(u32 end) {
 
 CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs, bool *out_dirty = nullptr,
                               bool *out_not_in_cache = nullptr) {
+  bool content_proven = false;
   WholeLastStream &last = g_whole_last_stream[key.stream % kMaxVertexStreams];
   if (!last.c || !(last.key == key)) {
     const size_t kh = StreamKeyHash{}(key);
-    StreamCache::value_type *existing = g_stream_memo.Get(g_stream_cache, key, kh, false);
+    StreamCache::value_type *existing = g_stream_memo.Find(key, kh);
     if (!existing) {
-      if (out_not_in_cache)
-        *out_not_in_cache = true;
-      if (!banjo::renut_gpu::StoreCardsOn() || !banjo::renut_gpu::ExactStreamsOn())
+      if (!banjo::renut_gpu::StoreCardsOn() || !banjo::renut_gpu::ExactStreamsOn()) {
+        if (out_not_in_cache)
+          *out_not_in_cache = true;
         return WholeMiss<CachedStream>(kWhyStreamDynamic);
+      }
       const uint64_t tag = uint64_t(kh) | 1ull;
       WholeSighting &ws = g_whole_sightings[kh & (kWholeSightingSlots - 1)];
-      if (ws.hash != tag) {
-        ws.hash = tag;
-        ws.seen = g_flush_serial;
-        ws.checked = g_flush_serial;
-        ws.dirty_frame = UINT64_MAX;
-        ws.dirty_streak = 1;
-        return WholeMiss<CachedStream>(kWhyStreamWritten);
-      }
-      if (ws.dirty_frame == g_stream_cache_frame && ws.dirty_streak >= 2) {
+      if (ws.hash == tag && ws.dirty_frame == g_stream_cache_frame && ws.dirty_streak >= 2) {
+        if (out_not_in_cache)
+          *out_not_in_cache = true;
         if (out_dirty)
           *out_dirty = true;
         g_whole_wait_skip = true;
         return WholeMiss<CachedStream>(kWhyStreamWritten);
       }
-      if (ws.checked == g_flush_serial) {
-        if (out_dirty && ws.seen == g_flush_serial && ws.dirty_streak >= 2)
-          *out_dirty = true;
-        return WholeMiss<CachedStream>(kWhyStreamWritten);
-      }
-      ws.checked = g_flush_serial;
-      if (!PagesClean(key.guest, size_t(key.count) * key.stride, ws.seen)) {
-        ws.seen = g_flush_serial;
-        if (ws.dirty_streak < 255u)
-          ++ws.dirty_streak;
-        if (ws.dirty_streak >= 2) {
-          ws.dirty_frame = g_stream_cache_frame;
+      existing = g_stream_memo.Get(g_stream_cache, key, kh, false);
+      if (!existing) {
+        if (out_not_in_cache)
+          *out_not_in_cache = true;
+        if (ws.hash != tag) {
+          ws.hash = tag;
+          ws.content_hash = 0;
+          ws.seen = g_flush_serial;
+          ws.checked = g_flush_serial;
+          ws.dirty_frame = UINT64_MAX;
+          ws.dirty_streak = 1;
+          ws.content_stable = 0;
+          return WholeMiss<CachedStream>(kWhyStreamWritten);
+        }
+        if (ws.dirty_frame == g_stream_cache_frame && ws.dirty_streak >= 2) {
           if (out_dirty)
             *out_dirty = true;
+          g_whole_wait_skip = true;
+          return WholeMiss<CachedStream>(kWhyStreamWritten);
         }
-        return WholeMiss<CachedStream>(kWhyStreamWritten);
+        if (ws.checked == g_flush_serial) {
+          if (out_dirty && ws.seen == g_flush_serial && ws.dirty_streak >= 2)
+            *out_dirty = true;
+          return WholeMiss<CachedStream>(kWhyStreamWritten);
+        }
+        ws.checked = g_flush_serial;
+        const size_t raw_bytes = size_t(key.count) * key.stride;
+        if (!PagesClean(key.guest, raw_bytes, ws.seen, true)) {
+          bool promoted_by_hash = false;
+          if (raw_bytes > 0 && raw_bytes <= (256u << 10)) {
+            const uint64_t ch = XXH3_64bits(key.guest, raw_bytes);
+            if (ws.content_hash == ch && ch != 0) {
+              if (ws.content_stable < 255u)
+                ++ws.content_stable;
+              if (ws.content_stable >= kWholeStableFlushes)
+                promoted_by_hash = true;
+              else
+                return WholeMiss<CachedStream>(kWhyStreamWritten);
+            } else {
+              ws.content_hash = ch;
+              ws.content_stable = 0;
+            }
+          }
+          if (!promoted_by_hash) {
+            ws.seen = g_flush_serial;
+            if (ws.dirty_streak < 255u)
+              ++ws.dirty_streak;
+            if (ws.dirty_streak >= 2) {
+              ws.dirty_frame = g_stream_cache_frame;
+              if (out_dirty)
+                *out_dirty = true;
+            }
+            return WholeMiss<CachedStream>(kWhyStreamWritten);
+          }
+          ws.dirty_streak = 0;
+          ws.dirty_frame = UINT64_MAX;
+          content_proven = true;
+          existing = g_stream_memo.Make(g_stream_cache, key, kh);
+          existing->second.whole_seen = g_flush_serial;
+          existing->second.whole_checked = g_flush_serial;
+        } else {
+          ws.dirty_streak = 0;
+          ws.dirty_frame = UINT64_MAX;
+          if (g_flush_serial < ws.seen + kWholeStableFlushes)
+            return WholeMiss<CachedStream>(kWhyStreamWritten);
+          existing = g_stream_memo.Make(g_stream_cache, key, kh);
+          existing->second.whole_seen = ws.seen;
+          existing->second.whole_checked = g_flush_serial;
+        }
       }
-      ws.dirty_streak = 0;
-      ws.dirty_frame = UINT64_MAX;
-      if (g_flush_serial < ws.seen + kWholeStableFlushes)
-        return WholeMiss<CachedStream>(kWhyStreamWritten);
-      existing = g_stream_memo.Make(g_stream_cache, key, kh);
-      existing->second.whole_seen = ws.seen;
-      existing->second.whole_checked = g_flush_serial;
     }
     last = {key, &existing->second};
   }
@@ -8919,7 +9284,7 @@ CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs, 
     return WholeMiss<CachedStream>(kWhyStreamWritten);
   }
   const uint64_t seen_before = c.whole_seen;
-  if (!WholeRangeHeld(key.guest, size_t(key.count) * key.stride, c.whole_seen, c.whole_checked)) {
+  if (!content_proven && !WholeRangeHeld(key.guest, size_t(key.count) * key.stride, c.whole_seen, c.whole_checked)) {
     if (backoff)
       NoteWholeWritten(c, seen_before);
     return WholeMiss<CachedStream>(kWhyStreamWritten);
@@ -9197,6 +9562,8 @@ struct alignas(64) MeshObject {
   CachedIndices *indices = nullptr;
   u8 streams[kMeshStreams] = {};
   bool is32 = false;
+  u16 copy_gen[kMeshStreams] = {};
+  u16 index_copy_gen = 0;
   // Line 3: the parts' guest ranges, for a new interval's proof.
   alignas(64) const u8 *guest[kMeshStreams] = {};
   const u8 *index_src = nullptr;
@@ -9255,7 +9622,7 @@ bool PartClean(const u8 *guest, u32 bytes, uint64_t proven) {
   RangeProof &r = g_range_proofs[(u32(uintptr_t(guest) >> 6) ^ bytes) * 0x9E3779B1u >> 27];
   if (r.at == now && r.guest == guest && r.bytes == bytes && r.since <= proven)
     return true;
-  if (!PagesClean(guest, bytes, proven))
+  if (!PagesClean(guest, bytes, proven, true))
     return false;
   r = {now, proven, guest, bytes};
   return true;
@@ -9444,6 +9811,18 @@ bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &l
     ++g_mesh_stale;
     return false;
   }
+  for (u32 i = 0; i < p.count; ++i) {
+    if (const CachedStream *c = e.copies[i]) {
+      if (!c->copy || c->copy_gen != e.copy_gen[i]) {
+        ++g_mesh_stale;
+        return false;
+      }
+    }
+  }
+  if (call.indexed && (!e.indices || !e.indices->copy || e.indices->copy_gen != e.index_copy_gen)) {
+    ++g_mesh_stale;
+    return false;
+  }
   if (e.proven_flush != g_flush_serial) {
     bool by_object = false;
     if (MeshReproveByObjectOn() && e.proven_flush != UINT64_MAX && banjo::renut_gpu::StoreCardsOn() &&
@@ -9561,14 +9940,18 @@ void MeshObjectKeep(const DrawCall &call, const MeshProbe &p, const HostVertexLa
     e.copies[i] = copies[p.streams[i]];
     e.guest[i] = keys[i].guest;
     e.guest_bytes[i] = keys[i].count * keys[i].stride;
-    if (const CachedStream *c = e.copies[i])
+    if (const CachedStream *c = e.copies[i]) {
+      e.copy_gen[i] = c->copy_gen;
       KeepSpan(c->copy, c->bytes, e.bind_buffer[i], e.bind_offset[i], e.bind_bytes[i]);
-    else
+    } else {
+      e.copy_gen[i] = 0;
       e.bind_buffer[i] = nullptr, e.bind_offset[i] = 0, e.bind_bytes[i] = 0;
+    }
   }
   for (u32 i = p.count; i < kMeshStreams; ++i)
-    e.bind_buffer[i] = nullptr, e.bind_offset[i] = 0, e.bind_bytes[i] = 0;
+    e.copy_gen[i] = 0, e.bind_buffer[i] = nullptr, e.bind_offset[i] = 0, e.bind_bytes[i] = 0;
   e.indices = call.indexed ? indices : nullptr;
+  e.index_copy_gen = (call.indexed && indices) ? indices->copy_gen : 0;
   e.is32 = index_key.is32;
   e.index_src = index_key.src;
   e.index_bytes = index_key.count * (index_key.is32 ? 4u : 2u);
@@ -9601,13 +9984,20 @@ inline bool GeometryObjectsOn(int ab) {
 
 bool GeometryObjectsHit(const DrawCall &call, const ShaderRecord &vs, const u32 *shader_strides,
                         const HostVertexLayout &layout, uint64_t layout_hash, int64_t base, bool exports_pending,
-                        const DrawResources &res, u32 active_mask, Geometry &g, CachedStream *copies[kMaxVertexStreams]) {
+                        const DrawResources &res, u32 active_mask, Geometry &g, CachedStream *copies[kMaxVertexStreams],
+                        bool *out_missing = nullptr) {
   for (u32 left = active_mask; left; left &= left - 1) {  // deadpool-nx: layout.used_mask with the key off
     const u32 stream = u32(std::countr_zero(left));
     if (!layout.streams[stream].used)
       continue;
     const GeometryObject *o = ((res.obj_mask >> stream) & 1) ? res.streams[stream] : nullptr;
     const GeometryAnswer *a = nullptr;
+    if (!o) {
+      if (out_missing)
+        *out_missing = true;
+      ++g_geo_misses;
+      return false;
+    }
     if (o) {
       if (o->dynamic_frame == g_stream_cache_frame + 1) {
         ++g_geo_misses;
@@ -9647,6 +10037,8 @@ bool GeometryObjectsHit(const DrawCall &call, const ShaderRecord &vs, const u32 
   }
   if (call.indexed) {
     const GeometryObject *o = res.index_obj;
+    if (!o && out_missing)
+      *out_missing = true;
     const GeometryAnswer *a = o ? &o->answer[0] : nullptr;
     if (!a || a->entry_gen != g_geometry_gen || call.count > a->count || call.start_index > a->count - call.count) {
       ++g_geo_misses;
@@ -9732,6 +10124,10 @@ struct WholeRepeat {
 // (draws that take turns between a few meshes of one kick: a kart's body and wheels, a view's props); [0] alone off.
 WholeRepeat g_whole_repeats[4];
 u32 g_whole_repeat_next = 0;
+inline void InvalidateWholeRepeats() {
+  for (auto &wr : g_whole_repeats)
+    wr.valid = false;
+}
 [[gnu::always_inline]] inline void WholeRepeatWords(const GuestDevice &device, u32 stream, u32 w[4]) {
   const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
   w[0] = device.VertexFetchWord(fetch_index, 0);
@@ -9877,14 +10273,15 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
   // banjo-nx (2026-10-27, geometry objects): the buffers' objects' copies, when they all answer (GeometryObjectsHit).
   const int geo_ab = banjo::renut_gpu::g_ab_off_plain;
   const bool geo = res && GeometryObjectsOn(geo_ab);
+  bool geo_missing = false;
   if (geo && GeometryObjectsHit(call, vs, shader_strides, layout, layout_hash, base, exports_pending, *res, active_mask,
-                                g, copies))
+                                g, copies, &geo_missing))
     return true;
   // banjo-nx (2026-10-27, #8): the mesh's object, when it has one (see MeshObject). With exports pending, only when no
   // stream and not the index buffer reads an export window (the old path's own tests, below, by the same words:
-  // the emulator's title screen has exports pending at nearly every draw). (Not with the geometry objects on.)
+  // the emulator's title screen has exports pending at nearly every draw).
   MeshProbe probe;
-  const bool mesh = !geo && MeshObjectsOn(geo_ab) &&
+  const bool mesh = (!geo || geo_missing || GeometryObjectsFull()) && MeshObjectsOn(geo_ab) &&
                     MeshProbeMake(device, call, vs, shader_strides, layout, layout_hash, u32(base), have_ib, ib_words,
                                   active_mask, probe);
   if (mesh && (!exports_pending || MeshExportFree(call, probe)) &&
@@ -10025,7 +10422,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     if (go && go->dynamic_frame == g_stream_cache_frame + 1) {
       if (DynamicBuffersOn())
         NoteDynamicEnd(key_ends[i]);
-      if (dynamic_written_mask)
+      if (dynamic_written_mask && key_voffs[i] == 0)
         *dynamic_written_mask |= (1u << stream);
       if (all_streams) {
         all_streams = false;
@@ -10040,13 +10437,13 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     if (!c) {
       if (g_whole_wait_skip && DynamicBuffersOn())
         NoteDynamicEnd(key_ends[i]);
-      if (stream_dirty) {
+      if (stream_dirty && key_voffs[i] == 0) {
         if (dynamic_written_mask)
           *dynamic_written_mask |= (1u << stream);
         if (go)
           go->dynamic_frame = g_stream_cache_frame + 1;
       }
-      if (stream_not_in_cache && out_not_in_cache_mask)
+      if (stream_not_in_cache && key_voffs[i] == 0 && out_not_in_cache_mask)
         *out_not_in_cache_mask |= (1u << stream);
       if (all_streams) {
         all_streams = false;
@@ -10371,7 +10768,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
         partial_whole[stream]->proven_flush == g_flush_serial && queued && src.stride && !src.held &&
         !g.per_instance && first < src.vertex_count && count <= src.vertex_count - first) {
       const CachedStream *wc = partial_whole[stream];
-      const size_t skip = size_t(first) * hs.host_stride;
+      const size_t skip = size_t(first + g.whole_stream_offset[stream]) * hs.host_stride;
       if (skip + bytes <= wc->bytes) {
         plume::RenderBufferReference ref = wc->copy.Ref();
         ref.offset += skip;
@@ -10394,7 +10791,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     const bool dumped = stream_dump && StreamDumpLog(vs, stream, src, hs, guest, first, count, call);
     const bool whole_range_draw = (first == 0u && count == src.vertex_count);
     const bool skip_range_entry =
-        (((dynamic_written_mask >> stream) & 1u) != 0u && whole_range_draw) ||
+        (((dynamic_written_mask >> stream) & 1u) != 0u) ||
         (((not_in_cache_mask >> stream) & 1u) != 0u && whole_range_draw);
     CachedStream *const cached =
         queued && src.stride && !src.held && !skip_range_entry ? RangeEntry(key, key_hash) : nullptr;
@@ -10591,7 +10988,7 @@ struct BoundFetchPlan {
 BoundFetchPlan g_bound_fetch_plan;
 StreamSource StreamSourceMemo(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs,
                               const u32 *shader_strides, u32 stream) {
-  if (!StreamSourceMemoOn() || stream >= kMaxVertexStreams || (stream == 0 && call.up_vertices) || g_draw_resources ||
+  if (!StreamSourceMemoOn() || stream >= kMaxVertexStreams || (stream == 0 && call.up_vertices) ||
       !g_held_exports.empty())
     return GetStreamSource(device, call, vs, shader_strides, stream);
   const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
@@ -10638,10 +11035,16 @@ u32 DescribeBoundFetches(const GuestDevice &device, const DrawCall &call, const 
       plan.valid = true;
     }
     u32 mask = 0;
+    u16 resolved_mask = 0;
+    StreamSource resolved[kMaxVertexStreams];
     for (u32 k = 0; k < plan.n; ++k) {
       const BoundFetchPlan::Match &m = plan.m[k];
       const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(m.stream);
-      const StreamSource src = StreamSourceMemo(device, call, vs, shader_strides, m.stream);
+      if (!((resolved_mask >> m.stream) & 1u)) {
+        resolved[m.stream] = StreamSourceMemo(device, call, vs, shader_strides, m.stream);
+        resolved_mask |= u16(1u << m.stream);
+      }
+      const StreamSource &src = resolved[m.stream];
       u32 *const f = sc.bound_fetch[m.input];
       f[0] = fetch_index;
       f[1] = m.offset_words;
@@ -11397,7 +11800,7 @@ constexpr u32 kSpecLines =
 // those fetches as the old format.
 constexpr u32 kSpecTextureBits = 0x1FF00000u;
 constexpr u32 kSpecSamplerBits = 0x000FE000u;
-constexpr u32 kSpecScalars = 20;  // port 461 (ssasr-nx 2026-11-30): + pixel_origin[0-1] and tessellation[3]
+constexpr u32 kSpecScalars = 11;  // Wave 48: 6 boolean/flag scalars packed into [10]
 // asura-nx (v1.0.0): the per-target specialisation (SasrtSpecWordsOf's 7e3 clamp bits, MakeKey's gamma and bias bits)
 // only for the targets the colour mask writes: fewer pipeline variants, the same pixels. false: every bound target, as
 // before (the spec answers kept by SpecKeep then compare a constant mask).
@@ -11418,6 +11821,8 @@ struct SpecKeep {
   u32 color_count = 0;
   u32 color_info[4] = {};
   u32 color_mask = 0xFFFFu;  // asura-nx: the mask SasrtSpecWordsOf was given
+  uint64_t spec_hash = 0;
+  u32 ver = 0;
   FetchSpec fetch{};
   u32 plain = 0, clip = 0;
   SasrtSpecWords words{};
@@ -11435,6 +11840,7 @@ u8 g_spec_keep_rr[kSpecKeepSets] = {};
 SpecKeep g_spec_keep_uncached;
 u32 g_spec_keep_gen = 1;
 u32 g_spec_keep_last = kSpecKeepSlots;
+u32 g_spec_keep_ver = 1;
 uint64_t g_spec_kept = 0, g_spec_by_words = 0, g_spec_made = 0, g_spec_verify_differ = 0;
 void ForgetSpecKeepLocked() {
   g_spec_keep_last = kSpecKeepSlots;
@@ -11448,18 +11854,19 @@ inline u32 SpecKeepSet(const ShaderCacheEntry *vs_entry, const ShaderCacheEntry 
   const uint64_t h = (uintptr_t(vs_entry) * 0x9E3779B97F4A7C15ull) ^
                      (uintptr_t(ps_entry) * 0xBF58476D1CE4E5B9ull) ^
                      (uint64_t(color_count) * 0x94D049BB133111EBull);
-  return u32(h >> 57);
+  return u32(h >> 56);
 }
 [[gnu::always_inline]] inline void SpecScalarsOf(const SharedConstants &sc, u32 out[kSpecScalars]) {
   out[0] = sc.tessellation[0];
   for (u32 k = 0; k < 9; ++k)  // port 450: every slot FetchSpecWords reads (renut_fetch_spec_slots at most 9)
     out[1 + k] = sc.bound_fetch[k][3];
-  std::memcpy(out + 10, sc.user_clip_planes[0], 16);
-  std::memcpy(out + 14, &sc.resolution_scale, 4);
-  out[15] = sc.screen_space;
-  std::memcpy(out + 16, &sc.depth_remap[0], 4);
-  std::memcpy(out + 17, sc.pixel_origin, 8);  // ssasr-nx (2026-11-30, ssasr_gpu_pixel_origin_spec)
-  out[19] = sc.tessellation[3];               // ssasr-nx (2026-11-30, ssasr_gpu_base_index_spec)
+  out[10] = (sc.tessellation[3] != 0 ? 1u : 0u) | (sc.screen_space != 0 ? 2u : 0u) |
+            (sc.depth_remap[0] != 0.0f ? 4u : 0u) |
+            ((sc.pixel_origin[0] == 0.0f && sc.pixel_origin[1] == 0.0f && !std::signbit(sc.pixel_origin[0]) &&
+              !std::signbit(sc.pixel_origin[1]))
+                 ? 8u
+                 : 0u) |
+            (sc.resolution_scale == 1.0f ? 16u : 0u) | (SasrtClipBit(sc) != 0 ? 32u : 0u);
 }
 // The words read, kept with the answers made (fetches and memory_fetches set).
 [[gnu::noinline]] void SpecKeepInputs(SpecKeep &k, const SharedConstants &sc) {
@@ -11529,6 +11936,29 @@ bool TexelStepKnown(u32 slot, u32 code, u32 heights) {
 void SsasrTexelStepWords(const SharedConstants &sc, u32 ps_fetches, u32 out[2]) {
   u32 heights;
   std::memcpy(&heights, &sc.pad_1352[1], 4);  // the internal heights word (InternalHeightsWord)
+  if (&sc == &g_draw_sc) {
+    const uint64_t dims_epoch = Video::TextureSlotDimsEpochLocked();
+    if (!g_sc_texel_step_valid || g_sc_texel_step_heights != heights || g_sc_texel_step_dims_epoch != dims_epoch) {
+      u16 ok0 = 0, ok1 = 0;
+      for (u32 r = 0; r < 16u; ++r) {
+        const u32 w0 = sc.texture_indices[0][r];
+        if (TexelStepKnown(w0 & 0xFFFFFu, (w0 >> 26) & 7u, heights))
+          ok0 |= u16(1u << r);
+        const u32 w1 = sc.texture_indices[1][r];
+        if (TexelStepKnown(w1 & 0xFFFFFu, (w1 >> 26) & 7u, heights))
+          ok1 |= u16(1u << r);
+      }
+      g_sc_texel_step_ok[0] = ok0;
+      g_sc_texel_step_ok[1] = ok1;
+      g_sc_texel_step_heights = heights;
+      g_sc_texel_step_dims_epoch = dims_epoch;
+      g_sc_texel_step_valid = true;
+    }
+    const u32 m = ps_fetches & 0xFFFFu;
+    out[0] = u32(g_sc_texel_step_ok[0]) & m;
+    out[1] = u32(g_sc_texel_step_ok[1]) & m;
+    return;
+  }
   out[0] = out[1] = 0;
   for (u32 bits = ps_fetches & 0xFFFFu; bits; bits &= bits - 1) {
     const u32 r = u32(std::countr_zero(bits));
@@ -11539,7 +11969,14 @@ void SsasrTexelStepWords(const SharedConstants &sc, u32 ps_fetches, u32 out[2]) 
     }
   }
 }
-[[gnu::noinline]] bool SpecInputsSame(const SpecKeep &k, const SharedConstants &sc) {
+struct SpecBoundCache {
+  bool have = false;
+  int ab = 0;
+  u32 bound[16] = {};
+  u32 types_hi[12] = {};
+};
+[[gnu::always_inline]] inline bool SpecInputsSameFast(const SpecKeep &k, const SharedConstants &sc,
+                                                      const u32 now[kSpecScalars], SpecBoundCache &bc) {
   u32 d = 0;
   for (u32 bits = k.fetches; bits; bits &= bits - 1) {
     const u32 r = u32(std::countr_zero(bits));
@@ -11551,27 +11988,35 @@ void SsasrTexelStepWords(const SharedConstants &sc, u32 ps_fetches, u32 out[2]) 
     const u32 i = u32(std::countr_zero(bits));
     d |= (sc.vertex_fetch_slots[64 + i] & 3u) ^ k.slots[i];
   }
-  u32 now[kSpecScalars];
-  SpecScalarsOf(sc, now);
   for (u32 j = 0; j < kSpecScalars; ++j)
     d |= now[j] ^ k.scalars[j];
-  // ssasr-nx (2026-11-30): the bound fetch words read all sixteen entries and their slots' byte order: made again here
-  // (they read only those) and compared with the kept ones.
-  if (d == 0 && k.bound_fetches) {
-    u32 bound[16] = {}, types_hi[12] = {};
-    BoundSpecWords(sc, k.ab, bound, types_hi);
-    if (!SameBytes<sizeof(bound)>(bound, k.fetch.bound) || !SameBytes<sizeof(types_hi)>(types_hi, k.fetch.types_hi))
+  if (d != 0)
+    return false;
+  if (k.bound_fetches) {
+    if (!bc.have || bc.ab != k.ab) {
+      std::memset(bc.bound, 0, sizeof(bc.bound));
+      std::memset(bc.types_hi, 0, sizeof(bc.types_hi));
+      BoundSpecWords(sc, k.ab, bc.bound, bc.types_hi);
+      bc.ab = k.ab;
+      bc.have = true;
+    }
+    if (!SameBytes<sizeof(bc.bound)>(bc.bound, k.fetch.bound) ||
+        !SameBytes<sizeof(bc.types_hi)>(bc.types_hi, k.fetch.types_hi))
       return false;
   }
-  // ssasr-nx (2026-12-01, ssasr_gpu_texel_step_size / _rcp): the step words read the 2D words' slots (not compared
-  // above) and the heights: made again and compared with the kept ones.
-  if (d == 0 && (k.words.w[35] & 12u) && k.ps_entry) {
+  if ((k.words.w[35] & 12u) && k.ps_entry) {
     u32 known[2];
     SsasrTexelStepWords(sc, k.ps_entry->textureFetchMask, known);
     if (known[0] != (k.words.w[35] >> 16) || known[1] != ((k.words.w[7] >> 11) & 0xFFFFu))
       return false;
   }
-  return d == 0;
+  return true;
+}
+[[gnu::noinline]] bool SpecInputsSame(const SpecKeep &k, const SharedConstants &sc) {
+  u32 now[kSpecScalars];
+  SpecScalarsOf(sc, now);
+  SpecBoundCache bc;
+  return SpecInputsSameFast(k, sc, now, bc);
 }
 // sasrt-nx (2026-11-08, sasrt_gpu_export_format_spec): [8]-[11] (cold: export shaders only).
 [[gnu::noinline]] void SasrtExportFormatWords(SasrtSpecWords &s, const ShaderCacheEntry &vs, const FloatConstants &vsc) {
@@ -12247,6 +12692,8 @@ void GatherMemExportStreams(const ShaderCacheEntry *entry, const FloatConstants 
   }
   if (!summary.any)
     return;
+  if (!g_any_memexport_seen.load(std::memory_order_relaxed))
+    g_any_memexport_seen.store(true, std::memory_order_release);
   // Only the registers the shader exports through (most draws have none).
   for (u32 word = 0; word < 8; ++word) {
     for (u32 bits = entry->memExportConstants[word]; bits; bits &= bits - 1) {
@@ -15276,6 +15723,10 @@ struct FastState {
   // deadpool-nx (deadpool_rs_key_words): the bools MakeKey reads (rs[10..17] & the draw's shaders' BoolSpecMask).
   u32 rs_masked_bools[8] = {};
   bool rs_bool_spec = false;
+  bool targets_sig_valid = false;
+  u32 targets_sig[8] = {};
+  u32 last_sk_slot = 1024u;  // kSpecKeepSlots
+  u32 last_sk_ver = 0;
   // banjo-nx (2026-10-27, render thread night, A/B 36): the fetch data the draw before bound.
   bool fetch_kept = false;
   u32 fetch_kept_mask = 0;
@@ -15364,32 +15815,60 @@ struct RenderStateIdEntry {
   u32 rs[20];
   u32 targets[8];  // MakeKey's inputs from the targets: count, formats, depth format, samples, depth words
   uint64_t id;
+  u8 has_bools = 1;
 };
 RenderStateIdEntry g_rs_ids[256];
 uint64_t g_rs_next_id = 1;
 uint64_t g_rs_id_hits = 0, g_rs_id_new = 0;  // the 10 s line's
-// deadpool-nx (deadpool_rs_id_4way): the 4-way table (made at its first use; never with the key off). 'tag' is the
-// full hash the set was picked from: a quick reject before the words are compared.
+// deadpool-nx (deadpool_rs_id_4way): the 4-way table (made at its first use; never with the key off). 'tags[4]' lives
+// in one cache line for quick reject before reading way[i].
 constexpr u32 kRsIdSets = 1024, kRsIdWays = 4;
 struct alignas(64) RenderStateIdWay {
-  uint64_t tag = 0;
   uint64_t id = 0;
   u32 rs[20] = {};
   u32 targets[8] = {};
+  u8 has_bools = 0;
 };
-struct RenderStateIdSet {
-  RenderStateIdWay way[kRsIdWays];
+struct alignas(64) RenderStateIdSet {
+  uint64_t tags[kRsIdWays] = {};  // 0: empty, non-zero: tag | 1
   u8 mru = 0, next = 0;
+  RenderStateIdWay way[kRsIdWays];
 };
 RenderStateIdSet *g_rs_id_sets = nullptr;
-uint64_t RenderStateIdWaysLocked(const u32 rs[20], const u32 sig[8], u32 set, uint64_t tag) {
+[[gnu::always_inline]] inline void FillTargetsSig(const Targets &t, u32 sig[8]) {
+  std::memset(sig, 0, 32);
+  sig[0] = t.color_count | (t.depth || t.depth_dropped ? 0x100u : 0u);
+  for (u32 i = 0; i < t.color_count && i < 4; ++i)
+    sig[1 + i] = u32(t.colors[i]->format);
+  sig[5] = t.depth ? u32(t.depth->format) : u32(plume::RenderFormat::UNKNOWN);
+  const HostSurface *first = t.color_count ? t.colors[0] : t.depth;
+  sig[6] = first ? u32(first->samples) : 0u;
+  if (banjo::renut_gpu::TargetGammaBiasOn())
+    for (u32 i = 0; i < t.color_count && i < 4; ++i)
+      sig[7] |= (((t.colors[i]->color_info_word >> 16) & 0xFu) == 1 ? 1u << i : 0u) |
+                (((t.colors[i]->color_info_word >> 20) & 0x3Fu) << (4 + 6 * i));
+  if (banjo::renut_gpu::DmcWideAlphaOn())
+    for (u32 i = 0; i < t.color_count && i < 4; ++i) {
+      const u32 cf = (u32(t.colors[i]->color_info_word) >> 16) & 0xFu;
+      if ((cf == 5u || cf == 7u) && ((u32(t.colors[i]->color_info_word) >> 20) & 0x3Fu) != 0u)
+        sig[7] |= 0x10000000u << i;
+    }
+}
+[[gnu::always_inline]] inline bool SameRsWords(const u32 a[20], u8 a_has_bools, const u32 b[20], bool b_has_bools) {
+  return SameBytes<40>(a, b) && SameBytes<8>(a + 18, b + 18) && a_has_bools == (b_has_bools ? 1 : 0) &&
+         (!b_has_bools || SameBytes<32>(a + 10, b + 10));
+}
+uint64_t RenderStateIdWaysLocked(const u32 rs[20], bool has_bools, const u32 sig[8], u32 set, uint64_t tag) {
   if (!g_rs_id_sets) [[unlikely]]
     g_rs_id_sets = new RenderStateIdSet[kRsIdSets];
   RenderStateIdSet &s = g_rs_id_sets[set & (kRsIdSets - 1)];
+  tag |= 1ull;
   for (u32 w = 0; w < kRsIdWays; ++w) {
     const u32 i = (s.mru + w) & (kRsIdWays - 1);
+    if (s.tags[i] != tag)
+      continue;
     const RenderStateIdWay &e = s.way[i];
-    if (e.id && e.tag == tag && SameBytes<sizeof(e.rs)>(e.rs, rs) && SameBytes<sizeof(e.targets)>(e.targets, sig)) {
+    if (SameRsWords(e.rs, e.has_bools, rs, has_bools) && SameBytes<32>(e.targets, sig)) {
       s.mru = u8(i);
       ++g_rs_id_hits;
       return e.id;
@@ -15398,61 +15877,54 @@ uint64_t RenderStateIdWaysLocked(const u32 rs[20], const u32 sig[8], u32 set, ui
   // An empty way, else the next in turn, never the one that answered last.
   u32 victim = s.next;
   for (u32 w = 0; w < kRsIdWays; ++w) {
-    if (!s.way[w].id) {
+    if (!s.tags[w]) {
       victim = w;
       break;
     }
   }
-  if (s.way[victim].id && victim == s.mru)
+  if (s.tags[victim] && victim == s.mru)
     victim = (victim + 1) & (kRsIdWays - 1);
   s.next = u8((victim + 1) & (kRsIdWays - 1));
   s.mru = u8(victim);
+  s.tags[victim] = tag;
   RenderStateIdWay &e = s.way[victim];
   ++g_rs_id_new;
-  e.tag = tag;
+  e.has_bools = has_bools ? 1 : 0;
   std::memcpy(e.rs, rs, sizeof(e.rs));
   std::memcpy(e.targets, sig, sizeof(e.targets));
   e.id = ++g_rs_next_id;
   return e.id;
 }
-uint64_t RenderStateIdLocked(const u32 rs[20], const Targets &t) {
-  u32 sig[8] = {};
-  sig[0] = t.color_count | (t.depth || t.depth_dropped ? 0x100u : 0u);
-  for (u32 i = 0; i < t.color_count && i < 4; ++i)
-    sig[1 + i] = u32(t.colors[i]->format);
-  sig[5] = t.depth ? u32(t.depth->format) : u32(plume::RenderFormat::UNKNOWN);
-  const HostSurface *first = t.color_count ? t.colors[0] : t.depth;
-  sig[6] = first ? u32(first->samples) : 0u;
-  // renut-ultimate (hardening, found by the asura-nx and deadpool-nx audits): MakeKey reads each colour target's
-  // RB_COLOR_INFO gamma (bits 16-19) and exponent bias (bits 20-25) under halo3_renut_target_gamma_bias, so two targets
-  // of one host format that differ only there must not share a number (and so a fast pipeline). Bit i: target i is
-  // gamma; bits 4 + 6i: its bias. 0 with the key off, as before.
-  if (banjo::renut_gpu::TargetGammaBiasOn())
-    for (u32 i = 0; i < t.color_count && i < 4; ++i)
-      sig[7] |= (((t.colors[i]->color_info_word >> 16) & 0xFu) == 1 ? 1u << i : 0u) |
-                (((t.colors[i]->color_info_word >> 20) & 0x3Fu) << (4 + 6 * i));
-  // dmc_devil-nx (dmc_renut_target_wide_alpha): SasrtSpecWordsOf's [7] bits 24-27 read each target's RB_COLOR_INFO format
-  // too (5 or 7, biased), which two targets of one host format (16_16_16_16_FLOAT and 2_10_10_10_FLOAT_AS_16_16_16_16)
-  // can differ in: bits 28-31. 0 with the key off, as before.
-  if (banjo::renut_gpu::DmcWideAlphaOn())
-    for (u32 i = 0; i < t.color_count && i < 4; ++i) {
-      const u32 cf = (u32(t.colors[i]->color_info_word) >> 16) & 0xFu;
-      if ((cf == 5u || cf == 7u) && ((u32(t.colors[i]->color_info_word) >> 20) & 0x3Fu) != 0u)
-        sig[7] |= 0x10000000u << i;
-    }
+uint64_t RenderStateIdLocked(const u32 rs[20], const Targets &t, const u32 *cached_sig = nullptr,
+                             bool has_bools = true) {
+  u32 local_sig[8];
+  const u32 *sig = cached_sig;
+  if (!sig) {
+    FillTargetsSig(t, local_sig);
+    sig = local_sig;
+  }
   u32 slot;
   const bool ways = RsIdWaysOn();  // deadpool-nx (deadpool_rs_id_4way)
   u32 way_set = 0;
   uint64_t way_tag = 0;
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
-  // sasrt-nx (2026-11-20, sasrt_rt4_state_id_crc; the third table's #25, the first's #42): the table's index from a
-  // CRC32C of the words, 8 bytes an instruction (14, 3 cycles each on the A57), not 27 dependent multiplies; a hit
-  // compares the words either way, so only the slots the states land in change.
   if (sasrt::gpu_round::On(sasrt::gpu_round::kRt4StateIdCrc)) {
-    uint32_t c = 0xFFFFFFFFu;
-    for (u32 i = 0; i < 20; i += 2) {
+    uint32_t c = has_bools ? 0xFFFFFFFFu : 0xA5A5A5A5u;
+    for (u32 i = 0; i < 10; i += 2) {
       uint64_t w;
       std::memcpy(&w, rs + i, 8);
+      c = __builtin_aarch64_crc32cx(c, w);
+    }
+    if (has_bools) {
+      for (u32 i = 10; i < 18; i += 2) {
+        uint64_t w;
+        std::memcpy(&w, rs + i, 8);
+        c = __builtin_aarch64_crc32cx(c, w);
+      }
+    }
+    {
+      uint64_t w;
+      std::memcpy(&w, rs + 18, 8);
       c = __builtin_aarch64_crc32cx(c, w);
     }
     for (u32 i = 0; i < 8; i += 2) {
@@ -15468,17 +15940,20 @@ uint64_t RenderStateIdLocked(const u32 rs[20], const Targets &t) {
   } else
 #endif
   {
-    uint64_t h = 0x9E3779B97F4A7C15ull;
-    for (u32 i = 0; i < 20; ++i)
+    uint64_t h = has_bools ? 0x9E3779B97F4A7C15ull : 0x517CC1B727220A95ull;
+    for (u32 i = 0; i < 10; ++i)
       h = (h ^ rs[i]) * 0xFF51AFD7ED558CCDull;
-    // Port 429 (2026-11-30; Theft4-NX's U18 MAX): every word of sig, [7] too (the targets' gamma, exponent biases and
-    // dmc's wide alpha), as the CRC path above: states that differed only there landed in one slot and evicted each other
-    // (a new number each time, fast-pipeline misses). Only which slot a state lands in changes.
+    if (has_bools) {
+      for (u32 i = 10; i < 18; ++i)
+        h = (h ^ rs[i]) * 0xFF51AFD7ED558CCDull;
+    }
+    h = (h ^ rs[18]) * 0xFF51AFD7ED558CCDull;
+    h = (h ^ rs[19]) * 0xFF51AFD7ED558CCDull;
     for (u32 i = 0; i < 8; ++i)
       h = (h ^ sig[i]) * 0xC4CEB9FE1A85EC53ull;
     slot = u32(h >> 56);
     if (ways) {
-      uint64_t m = h ^ (h >> 30);  // the low bits pick the set: mixed down first
+      uint64_t m = h ^ (h >> 30);
       m *= 0xBF58476D1CE4E5B9ull;
       m ^= m >> 27;
       way_set = u32(m);
@@ -15486,15 +15961,16 @@ uint64_t RenderStateIdLocked(const u32 rs[20], const Targets &t) {
     }
   }
   if (ways)
-    return RenderStateIdWaysLocked(rs, sig, way_set, way_tag);
+    return RenderStateIdWaysLocked(rs, has_bools, sig, way_set, way_tag);
   RenderStateIdEntry &e = g_rs_ids[slot];
-  if (e.id && SameBytes<sizeof(e.rs)>(e.rs, rs) && SameBytes<sizeof(sig)>(e.targets, sig)) {
+  if (e.id && SameRsWords(e.rs, e.has_bools, rs, has_bools) && SameBytes<32>(e.targets, sig)) {
     ++g_rs_id_hits;
     return e.id;
   }
   ++g_rs_id_new;
+  e.has_bools = has_bools ? 1 : 0;
   std::memcpy(e.rs, rs, sizeof(e.rs));
-  std::memcpy(e.targets, sig, sizeof(sig));
+  std::memcpy(e.targets, sig, 32);
   e.id = ++g_rs_next_id;
   return e.id;
 }
@@ -15643,15 +16119,12 @@ struct FastPipeline {
   uint8_t stamp = 0;  // blur-nx (2026-11-18, #16): g_fast_pipeline_stamp at its last use (the older way is replaced)
   KeyHot hot;
   uint64_t made_ticks = 0;  // port 743: when a provisional answer was made (ProvisionalTicks)
-  PipelineKey key{};
+  uint64_t spec_hash = 0;
 };
 static_assert(offsetof(FastPipeline, hot) == 64, "FastPipeline: line 0 the check, line 1 the key's draw-time fields");
-// banjo-nx (2026-10-27): 1,024 entries (512 before): with numbers by content the frame's pipelines are found again
-// from one frame to the next, and they are more than 512.
-// banjo-nx (2026-10-28, per-draw night): 4,096 (1,024 kept evicting a city frame's ~3,200 pipelines: 7.5 % of the fast
-// draws made their key again in d4; 1.3 MB, kept at that for the heap's sake).
-constexpr u32 kFastPipelines = 32768;
+constexpr u32 kFastPipelines = 8192;
 FastPipeline g_fast_pipelines[kFastPipelines];
+PipelineKey g_fast_pipeline_keys[kFastPipelines];
 inline uint64_t FastPipelineSpecHash(u32 plain_fetches, u32 clip_bit, const u32 sasrt_words[36],
                                      const u32 fetch_types[4], u32 fetch_kind) {
   uint64_t h = (uint64_t(plain_fetches) | (uint64_t(clip_bit) << 32)) * 0x9E3779B97F4A7C15ull;
@@ -15848,6 +16321,9 @@ void ForgetBoundGraphicsStateLocked() {
 void InvalidateFastDrawLocked() {
   ForgetSpecKeepLocked();
   g_fast.valid = false;
+  g_fast.targets_sig_valid = false;
+  g_fast.last_sk_slot = kSpecKeepSlots;
+  g_fast.last_sk_ver = 0;
   g_skipped_chain_fields = 0;
   ++g_fast_pipeline_generation;
   ++g_packet_epoch;  // banjo-nx (2026-10-28, host packets)
@@ -15862,6 +16338,8 @@ void InvalidateFastDrawLocked() {
 // the full path and made their pipeline keys again.
 void InvalidateFastDrawForRecordLocked(const void *record) {
   ForgetSpecKeepLocked();  // banjo-nx (2026-11-21): the kept spec answers read the vertex shader record's summary
+  g_fast.last_sk_slot = kSpecKeepSlots;
+  g_fast.last_sk_ver = 0;
   if (g_fast.vs == record || g_fast.ps == record || g_fast.declaration == record) {
     g_fast.valid = false;
     g_skipped_chain_fields = 0;
@@ -16150,8 +16628,10 @@ bool FetchUploadMemoOn_slow_() {
   static const bool on = REXCVAR_GET(renut_fetch_upload_memo);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchUploadMemo, on);
 }
-constexpr u32 kFetchMemoSlots = 4;
-constexpr u32 kFetchMemoEntries = 32;
+constexpr u32 kFetchMemoSlots = 8;
+constexpr u32 kFetchMemoSets = 256;
+constexpr u32 kFetchMemoWays = 2;
+constexpr u32 kFetchMemoEntries = kFetchMemoSets * kFetchMemoWays;
 struct FetchUploadMemo {
   uint64_t flush = ~0ull, resets = ~0ull, list = ~0ull, export_gen = ~0ull;
   const plume::RenderBuffer *chunk = nullptr;
@@ -16165,6 +16645,7 @@ struct FetchUploadMemo {
   FetchRecordCopy copies[kFetchMemoSlots];
 };
 FetchUploadMemo g_fetch_upload_memo[kFetchMemoEntries];
+u8 g_fetch_memo_next[kFetchMemoSets] = {};
 UploadAllocation UploadVertexFetchDataMemo(const GuestDevice &device, const DrawCall &call, u32 mask,
                                            SharedConstants &sc, uint64_t list_generation,
                                            uint64_t export_generation) {
@@ -16181,29 +16662,36 @@ UploadAllocation UploadVertexFetchDataMemo(const GuestDevice &device, const Draw
     h = (h ^ words[k][0]) * 0xFF51AFD7ED558CCDull;
     h = (h ^ words[k][1]) * 0xC4CEB9FE1A85EC53ull;
   }
-  FetchUploadMemo &m = g_fetch_upload_memo[h >> 59];
+  const u32 set = u32((h >> 56) & (kFetchMemoSets - 1u));
+  FetchUploadMemo *const ways = &g_fetch_upload_memo[set * kFetchMemoWays];
   const plume::RenderBuffer *const chunk_now = Video::UploadsLocked().CurrentBuffer();
-  const bool held = m.mask == mask && m.flush == g_flush_serial && m.resets == UploadRing::Resets() &&
-                    m.list == list_generation && m.export_gen == export_generation &&
-                    (m.pool || m.chunk == chunk_now) && std::memcmp(m.words, words, sizeof(words)) == 0;
-  if (held) {
-    k = 0;
-    for (u32 bits = mask; bits; bits &= bits - 1, ++k)
-      sc.vertex_fetch_slots[64 + std::countr_zero(bits)] = m.slots[k];
-    sc.vertex_fetch_data = m.data;
-    sc.vertex_fetch_bytes = m.bytes;
-    g_fetch_record.count = n;
-    g_fetch_record.unusable = false;
-    for (u32 i = 0; i < n; ++i)
-      g_fetch_record.copies[i] = m.copies[i];
-    g_fetch_from_pool = m.pool;
-    return m.alloc;
+  const uint64_t resets_now = UploadRing::Resets();
+  for (u32 w = 0; w < kFetchMemoWays; ++w) {
+    FetchUploadMemo &m = ways[w];
+    if (m.mask == mask && m.flush == g_flush_serial && m.resets == resets_now && m.list == list_generation &&
+        m.export_gen == export_generation && (m.pool || m.chunk == chunk_now) &&
+        SameBytes<sizeof(words)>(m.words, words)) {
+      k = 0;
+      for (u32 bits = mask; bits; bits &= bits - 1, ++k)
+        sc.vertex_fetch_slots[64 + std::countr_zero(bits)] = m.slots[k];
+      sc.vertex_fetch_data = m.data;
+      sc.vertex_fetch_bytes = m.bytes;
+      g_fetch_record.count = n;
+      g_fetch_record.unusable = false;
+      for (u32 i = 0; i < n; ++i)
+        g_fetch_record.copies[i] = m.copies[i];
+      g_fetch_from_pool = m.pool;
+      return m.alloc;
+    }
   }
   const UploadAllocation alloc = UploadVertexFetchData(device, call, mask, sc);
   if (!alloc || g_fetch_record.unusable || g_fetch_record.count != n)
     return alloc;
+  const u8 v = g_fetch_memo_next[set];
+  g_fetch_memo_next[set] = u8((v + 1u) & (kFetchMemoWays - 1u));
+  FetchUploadMemo &m = ways[v];
   m.flush = g_flush_serial;
-  m.resets = UploadRing::Resets();
+  m.resets = resets_now;
   m.list = list_generation;
   m.export_gen = export_generation;
   m.chunk = alloc.ref.ref;
@@ -16800,7 +17288,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     f.layout_epoch = g_layout_epoch;
   } else if (textures_inputs) {
     u32 keep_mask = 0;
-    if (f.textures_valid && f.tex_bytes_valid && !tex_objects && TexSlotsKeptOn() && ab != 492 &&
+    if (f.textures_valid && f.tex_bytes_valid && TexSlotsKeptOn() && ab != 492 &&
         f.texture_frame == TextureFrameLocked() && f.texture_epoch == g_texture_epoch &&
         f.depth_epoch == g_depth_epoch && f.texture_bind_gen == g_texture_bind_gen) {
       const u32 candidates = texture_mask & f.tex_bytes_mask & ~g_fetch_3d_mask & ((1u << d3d::kTextureFetchSlots) - 1u);
@@ -16812,9 +17300,16 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
         if (std::memcmp(f.tex_fetch_bytes[r], device_state + kTextureFetchDeviceOffset + 24 * r, 24) != 0 ||
             std::memcmp(&f.tex_word_bytes[r], device_state + d3d::kDeviceOffsetTextures + 4 * r, 4) != 0)
           continue;
-        const auto *header = SlotHeader(f.texture_va[r]);
-        if (!header || !SameBytes<24>(f.texture_header[r], &header->Format))
-          continue;
+        if (tex_objects) {
+          if (!f.texture_obj[r] || f.texture_obj[r] != g_draw_resources->slot[r])
+            continue;
+        } else {
+          if (f.texture_obj[r])
+            continue;
+          const auto *header = SlotHeader(f.texture_va[r]);
+          if (!header || !SameBytes<24>(f.texture_header[r], &header->Format))
+            continue;
+        }
         keep_mask |= 1u << r;
       }
       if (keep_mask) {
@@ -17180,6 +17675,10 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // (PushFloatConstants' tracked case), as if this draw were not there.
   if (ps || ab == 31) {
     const FloatConstants ps_constants = DrawFloatConstants(device_state, replay, true);
+    const uint64_t ps_chg =
+        (ps_constants.replay && g_bound.pushed_ps.replay == ps_constants.replay) ? *ps_constants.dirty : ~0ull;
+    g_pre_ps_dirty[0] |= ps_chg;
+    g_pre_ps_dirty[1] |= ps_chg;
     PushFloatConstants(cmd, ps_constants, ps_used, g_bound.pushed_ps, ps ? ps->entry : nullptr,
                        g_pushed_buffers.address + kPushedFloatStride, ps ? DrawSummaryOf(*ps) : SummaryOf(kNoRegisters));
   }
@@ -17263,20 +17762,25 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // two contents, so one the table has given this content again since still names it alone).
   // deadpool-nx (deadpool_rs_key_words): the number of what MakeKey reads: the depth and stencil words (5-7) only with
   // a depth target or a dropped one (MakeKey's depth_words), the bools through the masks; 18 (clip_disable) as it is.
+  if (targets_changed || !f.targets_sig_valid) {
+    FillTargetsSig(targets, f.targets_sig);
+    f.targets_sig_valid = true;
+  }
   if (rs_new) {
     if (!rs_key_words) {
       f.rs_epoch = ab_off == 28                                     ? g_rs_next_id++ + (uint64_t(1) << 62)
                    : pk_targets && SameBytes<80>(f.rs, pk->rs) ? pk->rs_epoch
-                                                                    : RenderStateIdLocked(f.rs, targets);
+                                                                    : RenderStateIdLocked(f.rs, targets, f.targets_sig, true);
     } else {
       u32 key_rs[20];
       std::memcpy(key_rs, f.rs, sizeof(key_rs));
       if (!targets.depth && !targets.depth_dropped)
         key_rs[5] = key_rs[6] = key_rs[7] = 0;
-      std::memcpy(key_rs + 10, f.rs_masked_bools, 32);
+      if (f.rs_bool_spec)
+        std::memcpy(key_rs + 10, f.rs_masked_bools, 32);
       f.rs_epoch = ab_off == 28                                     ? g_rs_next_id++ + (uint64_t(1) << 62)
                    : pk_targets && SameBytes<80>(f.rs, pk->rs) ? pk->rs_epoch
-                                                                    : RenderStateIdLocked(key_rs, targets);
+                                                                    : RenderStateIdLocked(key_rs, targets, f.targets_sig, f.rs_bool_spec);
     }
   }
   const uint64_t prebuild_epoch = PrebuildEpochLocked();
@@ -17295,59 +17799,72 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     const u32 sk_set = SpecKeepSet(vs->entry, ps_entry, targets.color_count);
     const u32 base_slot = sk_set * kSpecKeepWays;
     u32 empty_slot = kSpecKeepSlots;
-    for (u32 w = 0; w < kSpecKeepWays; ++w) {
-      const u32 cand_slot = base_slot + w;
-      SpecKeep &cand = g_spec_keep[cand_slot];
-      if (cand.gen != g_spec_keep_gen) {
-        if (empty_slot == kSpecKeepSlots)
-          empty_slot = cand_slot;
-        continue;
-      }
-      if (cand.vs_entry != vs->entry || cand.ps_entry != ps_entry || cand.color_count != targets.color_count ||
-          cand.bound_fetches != sk_bound || cand.per_instance != geometry.per_instance || cand.ab != ab_off ||
-          cand.color_mask != sk_mask)
-        continue;
-      bool ci_ok = true;
+    auto meta_ok = [&](const SpecKeep &cand) {
+      if (cand.gen != g_spec_keep_gen || cand.vs_entry != vs->entry || cand.ps_entry != ps_entry ||
+          cand.color_count != targets.color_count || cand.bound_fetches != sk_bound ||
+          cand.per_instance != geometry.per_instance || cand.ab != ab_off || cand.color_mask != sk_mask)
+        return false;
       for (u32 i = 0; i < sk_colors; ++i) {
-        if (cand.color_info[i] != (targets.colors[i] ? targets.colors[i]->color_info_word : 0u)) {
-          ci_ok = false;
-          break;
-        }
+        if (cand.color_info[i] != (targets.colors[i] ? targets.colors[i]->color_info_word : 0u))
+          return false;
       }
-      if (!ci_ok)
-        continue;
-      const bool dims_stale = cand.fetches != 0 && cand.dims_epoch != cur_dims_epoch;
-      if (!dims_stale && cand_slot == g_spec_keep_last && (g_spec_lines_seen & kSpecLines) == 0) {
-        sk_slot = cand_slot;
+      return true;
+    };
+    if ((g_spec_lines_seen & kSpecLines) == 0 && g_spec_keep_last >= base_slot &&
+        g_spec_keep_last < base_slot + kSpecKeepWays) {
+      const SpecKeep &last_cand = g_spec_keep[g_spec_keep_last];
+      if (meta_ok(last_cand) && !(last_cand.fetches != 0 && last_cand.dims_epoch != cur_dims_epoch)) {
+        sk_slot = g_spec_keep_last;
         sk_hit = true;
-        break;
       }
-      if (SpecInputsSame(cand, sc)) {
-        bool stack_ok = true;
-#if defined(PLUME_DEKO3D)
-        if (dims_stale && ps_entry && (ps_entry->textureFetchMask & 0xFF00u) && SsasrStackLayersOn()) {
-          u32 sl = 0;
-          for (u32 bits = ps_entry->textureFetchMask & 0xFF00u; bits; bits &= bits - 1) {
-            const u32 r = u32(std::countr_zero(bits));
-            const u32 word = sc.texture_indices[1][r];
-            if (word == kNullTexture3DSlot || !(word >> 31))
-              continue;
-            const u32 layers = Video::TextureSlotDimsLocked(word & 0xFFFFFu)[2];
-            if (layers && layers <= 64 && !(layers & (layers - 1)))
-              sl |= (u32(std::countr_zero(layers)) + 1u) << (8 + 3 * (r - 8));
-          }
-          stack_ok = ((cand.words.w[34] & 0xFFFFFF00u) == sl);
+    }
+    if (!sk_hit) {
+      u32 now_scalars[kSpecScalars];
+      SpecScalarsOf(sc, now_scalars);
+      SpecBoundCache bound_cache;
+      for (u32 w = 0; w < kSpecKeepWays; ++w) {
+        const u32 cand_slot = base_slot + w;
+        SpecKeep &cand = g_spec_keep[cand_slot];
+        if (cand.gen != g_spec_keep_gen) {
+          if (empty_slot == kSpecKeepSlots)
+            empty_slot = cand_slot;
+          continue;
         }
-#endif
-        if (stack_ok) {
-          if (dims_stale)
-            cand.dims_epoch = cur_dims_epoch;
+        if (!meta_ok(cand))
+          continue;
+        const bool dims_stale = cand.fetches != 0 && cand.dims_epoch != cur_dims_epoch;
+        if (!dims_stale && cand_slot == g_spec_keep_last && (g_spec_lines_seen & kSpecLines) == 0) {
           sk_slot = cand_slot;
           sk_hit = true;
-          sk_by_words = true;
-          g_spec_keep_last = cand_slot;
-          g_spec_lines_seen = 0;
           break;
+        }
+        if (SpecInputsSameFast(cand, sc, now_scalars, bound_cache)) {
+          bool stack_ok = true;
+#if defined(PLUME_DEKO3D)
+          if (dims_stale && ps_entry && (ps_entry->textureFetchMask & 0xFF00u) && SsasrStackLayersOn()) {
+            u32 sl = 0;
+            for (u32 bits = ps_entry->textureFetchMask & 0xFF00u; bits; bits &= bits - 1) {
+              const u32 r = u32(std::countr_zero(bits));
+              const u32 word = sc.texture_indices[1][r];
+              if (word == kNullTexture3DSlot || !(word >> 31))
+                continue;
+              const u32 layers = Video::TextureSlotDimsLocked(word & 0xFFFFFu)[2];
+              if (layers && layers <= 64 && !(layers & (layers - 1)))
+                sl |= (u32(std::countr_zero(layers)) + 1u) << (8 + 3 * (r - 8));
+            }
+            stack_ok = ((cand.words.w[34] & 0xFFFFFF00u) == sl);
+          }
+#endif
+          if (stack_ok) {
+            if (dims_stale)
+              cand.dims_epoch = cur_dims_epoch;
+            sk_slot = cand_slot;
+            sk_hit = true;
+            sk_by_words = true;
+            g_spec_keep_last = cand_slot;
+            g_spec_lines_seen = 0;
+            break;
+          }
         }
       }
     }
@@ -17385,6 +17902,10 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     sk.plain = SasrtPlainFetchMask(sc, ps_entry, vs->entry);  // sasrt-nx (2026-11-08); vivapinata-nx: vs
     sk.clip = SasrtClipBit(sc);  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
     sk.words = SasrtSpecWordsOf(sc, vs->entry, ps_entry, &vs_constants, &targets, sk_mask);  // sasrt-nx (third round)
+    sk.spec_hash = FastPipelineSpecHash(sk.plain, sk.clip, sk.words.w, sk.fetch.types, sk.fetch.kind);
+    if (++g_spec_keep_ver == 0)
+      g_spec_keep_ver = 1;
+    sk.ver = g_spec_keep_ver;
     sk.color_mask = sk_mask;  // asura-nx
     sk.dims_epoch = cur_dims_epoch;  // ssasr-nx (2026-12-01)
     sk.gen = sk_cacheable ? g_spec_keep_gen : 0u;
@@ -17414,31 +17935,34 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const u32 plain_fetches = sk.plain;  // sasrt-nx (2026-11-08); vivapinata-nx: vs (kept or made above)
   const u32 clip_bit = sk.clip;  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
   const SasrtSpecWords &spec_words = sk.words;  // sasrt-nx (third round)
-  const bool key_inputs = f.key_rs_epoch != f.rs_epoch || !f.pipeline || !f.kp || depth_only != f.depth_only ||
-                          !SameBytes<sizeof(spec_words.w)>(f.kp->sasrt_words, spec_words.w) ||  // sasrt-nx; inline
-                          misc != f.key_misc || f.prebuild_epoch != prebuild_epoch ||
-                          f.kp->fetch_pad != (f.kp->pixel_shader ? plain_fetches : 0u) ||
-                          (f.kp->reserved & 8u) != clip_bit ||  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
-                          ((shaders_changed || (fields & kFieldDecl)) &&
-                           (vs->entry != f.kp->vertex_shader || ps_entry != f.kp->pixel_shader ||
-                            declaration->layout_hash != f.kp->layout_hash || ab_off == 41)) ||  // A/B 41: as before
-                          FetchSpecDiffers(*f.kp, fetch_spec);  // banjo_gpu_fetch_spec; vivapinata-nx (2026-11-12): every draw
+  const bool spec_kept_for_kp =
+      sk_hit && sk_cacheable && sk_slot == f.last_sk_slot && sk.ver == f.last_sk_ver && !verify && f.kp;
+  const bool key_inputs =
+      f.key_rs_epoch != f.rs_epoch || !f.pipeline || !f.kp || depth_only != f.depth_only || misc != f.key_misc ||
+      f.prebuild_epoch != prebuild_epoch ||
+      ((shaders_changed || (fields & kFieldDecl)) &&
+       (vs->entry != f.kp->vertex_shader || ps_entry != f.kp->pixel_shader ||
+        declaration->layout_hash != f.kp->layout_hash || ab_off == 41)) ||  // A/B 41: as before
+      (!spec_kept_for_kp &&
+       (!SameBytes<sizeof(spec_words.w)>(f.kp->sasrt_words, spec_words.w) ||  // sasrt-nx; inline
+        f.kp->fetch_pad != (f.kp->pixel_shader ? plain_fetches : 0u) ||
+        (f.kp->reserved & 8u) != clip_bit ||  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
+        FetchSpecDiffers(*f.kp, fetch_spec)));  // banjo_gpu_fetch_spec; vivapinata-nx (2026-11-12): every draw
   if (key_inputs) {
-    // blur-nx (2026-11-18, the Renut host batch's #16, blur_renut_fast_pipeline_two_way / A/B 235): the entry and its
-    // neighbour. An entry answers when it was made from this draw's inputs (same_inputs: all that MakeKey reads and the
-    // words set after it) in this generation and prebuild epoch (or not provisional); a miss fills the way with this
-    // draw's inputs from an earlier epoch, else an empty one, else the one used longer ago. The race had 7,652
-    // conflicts a 10 s (27 a frame), each a MakeKey and GetPipelineLocked.
-    const uint64_t fp_spec = FastPipelineSpecHash(plain_fetches, clip_bit, spec_words.w, fetch_spec.types,
-                                                  fetch_spec.kind);
+    const uint64_t fp_spec =
+        sk_hit || sk_cacheable ? sk.spec_hash
+                               : FastPipelineSpecHash(plain_fetches, clip_bit, spec_words.w, fetch_spec.types,
+                                                      fetch_spec.kind);
     const u32 fp_index = FastPipelineIndex(f.rs_epoch, vs->entry, ps_entry, declaration->layout_hash, misc, fp_spec);
     const auto same_inputs = [&](const FastPipeline &e) {
-      return e.pipeline && e.rs_epoch == f.rs_epoch && e.vs == vs->entry && e.ps == ps_entry &&
-             e.layout_hash == declaration->layout_hash && e.misc == misc &&
-             e.key.fetch_pad == (e.key.pixel_shader ? plain_fetches : 0u) &&  // sasrt-nx
-             (e.key.reserved & 8u) == clip_bit &&  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
-             SameBytes<sizeof(spec_words.w)>(e.key.sasrt_words, spec_words.w) &&  // sasrt-nx (the third round); inline
-             !FetchSpecDiffers(e.key, fetch_spec);  // banjo_gpu_fetch_spec; vivapinata-nx (2026-11-12): every draw
+      if (!e.pipeline || e.spec_hash != fp_spec || e.rs_epoch != f.rs_epoch || e.vs != vs->entry || e.ps != ps_entry ||
+          e.layout_hash != declaration->layout_hash || e.misc != misc)
+        return false;
+      const PipelineKey &ek = g_fast_pipeline_keys[&e - g_fast_pipelines];
+      return ek.fetch_pad == (ek.pixel_shader ? plain_fetches : 0u) &&  // sasrt-nx
+             (ek.reserved & 8u) == clip_bit &&  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
+             SameBytes<sizeof(spec_words.w)>(ek.sasrt_words, spec_words.w) &&  // sasrt-nx (the third round); inline
+             !FetchSpecDiffers(ek, fetch_spec);  // banjo_gpu_fetch_spec; vivapinata-nx (2026-11-12): every draw
     };
     // banjo-nx (2026-10-28, per-draw night, A/B 63): the prebuild epoch only for a provisional answer.
     const auto answers = [&](const FastPipeline &e) __attribute__((always_inline)) {
@@ -17481,7 +18005,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     c.stamp = ++g_fast_pipeline_stamp;
     if (hit) {
       ++g_fast_pipeline_hits;
-      f.kp = &c.key;
+      f.kp = &g_fast_pipeline_keys[&c - g_fast_pipelines];
       f.kp_hot = c.hot;
       f.blend_used = c.blend_used;
       f.pipeline = c.pipeline;
@@ -17493,24 +18017,22 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
                                      ? 1
                                  : c.generation == g_fast_pipeline_generation ? 2
                                                                               : 3];
-      // blur-nx (2026-11-18, the Renut host batch's #18, blur_renut_provisional_key_kept / A/B 237): an entry made from
-      // this draw's inputs in this generation (a provisional answer of an earlier prebuild epoch) holds the key MakeKey
-      // would make again: looked up again with it.
       const bool keep_key = c.generation == g_fast_pipeline_generation && same_inputs(c) &&
                             ::renut::gpu::host_batch::On(::renut::gpu::host_batch::kProvisionalKey);
+      PipelineKey &ck = g_fast_pipeline_keys[&c - g_fast_pipelines];
       if (!keep_key) {
-        c.key = MakeKey(device, vs, ps, declaration, targets, call.primitive, geometry.per_instance, sc.booleans,
-                        sc.alpha_test_func, fetch_spec);
-        c.key.fetch_pad = c.key.pixel_shader ? plain_fetches : 0u;  // sasrt-nx (2026-11-08, sasrt_gpu_plain_fetches)
-        c.key.reserved = (c.key.reserved & ~8u) | clip_bit;  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
-        std::memcpy(c.key.sasrt_words, spec_words.w, sizeof(spec_words.w));  // sasrt-nx (the third round)
-        c.blend_used = BlendConstantUsed(c.key);
-        c.hot = KeyHot::Of(c.key);
+        ck = MakeKey(device, vs, ps, declaration, targets, call.primitive, geometry.per_instance, sc.booleans,
+                     sc.alpha_test_func, fetch_spec);
+        ck.fetch_pad = ck.pixel_shader ? plain_fetches : 0u;  // sasrt-nx (2026-11-08, sasrt_gpu_plain_fetches)
+        ck.reserved = (ck.reserved & ~8u) | clip_bit;  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
+        std::memcpy(ck.sasrt_words, spec_words.w, sizeof(spec_words.w));  // sasrt-nx (the third round)
+        c.blend_used = BlendConstantUsed(ck);
+        c.hot = KeyHot::Of(ck);
       }
-      f.kp = &c.key;
+      f.kp = &ck;
       f.kp_hot = c.hot;
       f.blend_used = c.blend_used;
-      f.pipeline = GetPipelineLocked(c.key, {host_vs, draw_host_ps, &declaration->layout});
+      f.pipeline = GetPipelineLocked(ck, {host_vs, draw_host_ps, &declaration->layout});
       c.provisional = LastPipelineProvisionalLocked();  // banjo-nx (2026-10-28)
       if (c.provisional)
         c.made_ticks = ProvisionalTicks();  // port 743
@@ -17519,6 +18041,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       c.ps = ps_entry;
       c.layout_hash = declaration->layout_hash;
       c.misc = misc;
+      c.spec_hash = fp_spec;
       c.prebuild_epoch = prebuild_epoch;
       c.generation = g_fast_pipeline_generation;
       c.pipeline = f.pipeline;
@@ -17526,6 +18049,13 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     f.key_rs_epoch = f.rs_epoch;
     f.key_misc = misc;
     f.prebuild_epoch = prebuild_epoch;
+  }
+  if (sk_cacheable) {
+    f.last_sk_slot = sk_slot;
+    f.last_sk_ver = sk.ver;
+  } else {
+    f.last_sk_slot = kSpecKeepSlots;
+    f.last_sk_ver = 0;
   }
   if (verify) {
     PipelineKey key = MakeKey(device, vs, ps, declaration, targets, call.primitive, geometry.per_instance,
@@ -17931,6 +18461,9 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
   f.kp_hot = KeyHot::Of(key);  // banjo-nx (2026-10-28)
   f.blend_used = true;
   f.rs_valid = false;  // taken again at the next fast draw (a new epoch, unless the words are the same)
+  f.targets_sig_valid = false;
+  f.last_sk_slot = kSpecKeepSlots;
+  f.last_sk_ver = 0;
   f.key_rs_epoch = 0;  // the next fast draw takes its key from the cache or makes it
   f.key_misc = call.primitive | u32(per_instance) << 8 | alpha_test_func << 9 |
                u32(banjo::renut_gpu::g_ab_off_plain) << 16;
@@ -21289,6 +21822,10 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
     // banjo-nx (2026-10-23): the shaders' summaries from their records (DrawSummaryOf), not a memo per draw.
     PushFloatConstants(cmd, vs_constants, vs_used, g_bound.pushed_vs, vs->entry, g_pushed_buffers.address,
                        DrawSummaryOf(*vs));
+    const uint64_t ps_chg =
+        (ps_constants.replay && g_bound.pushed_ps.replay == ps_constants.replay) ? *ps_constants.dirty : ~0ull;
+    g_pre_ps_dirty[0] |= ps_chg;
+    g_pre_ps_dirty[1] |= ps_chg;
     PushFloatConstants(cmd, ps_constants, ps_used, g_bound.pushed_ps, ps ? ps->entry : nullptr,
                        g_pushed_buffers.address + kPushedFloatStride, ps ? DrawSummaryOf(*ps) : SummaryOf(kNoRegisters));
     // The replay's dirty masks were cleared for the pushed models: the ring uploads' tracking of them no longer holds.
@@ -21302,6 +21839,8 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
     // banjo-nx (2026-10-19): and the other way round: the uploads cleared the dirty masks the pushed models track.
     g_bound.pushed_vs.replay = 0;
     g_bound.pushed_ps.replay = 0;
+    g_pre_ps_dirty[0] = ~0ull;
+    g_pre_ps_dirty[1] = ~0ull;
   }
   for (u32 i = 0; i < prefetch_stream_count; ++i) {  // banjo-nx (2026-10-23): see prefetch_streams
     g_stream_memo.PrefetchEntry(prefetch_streams[i]);

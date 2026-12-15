@@ -1443,6 +1443,7 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc);
 std::mutex g_stack_headers_mutex;
 std::unordered_map<u32, d3d::SurfaceDesc> g_stack_headers;
 std::atomic<bool> g_has_noted_headers{false};
+std::atomic<uint32_t> g_stack_headers_gen{1};
 inline bool StackVa(u32 va) { return va >= 0x70000000u && va < 0x80000000u; }
 
 // Port 174 (from rehatched-nx, its commit e0794e0b of 2026-11-16; banjo_renut_all_surface_headers): Angry Birds Trilogy
@@ -1598,8 +1599,10 @@ int g_stack_header_mode = 0;
 
 int StackHeaderModeNow() { return g_stack_header_mode ? g_stack_header_mode : LatchStackHeaderMode(); }
 
-void CaptureStackHeaders(const u8 *device, StackHeaderSet &out) {
+void CaptureStackHeaders(const u8 *device, StackHeaderSet &out, bool *out_used_live) {
   out.count = 0;
+  if (out_used_live)
+    *out_used_live = false;
   if (::ssasr::host50::On(17) && device) {
     const int mode = g_stack_header_mode ? g_stack_header_mode : LatchStackHeaderMode();
     if (mode == 1 || banjo::renut_gpu::g_ab_off_plain == 215)  // (StackSurfaceHeadersOn's A/B half)
@@ -1628,13 +1631,14 @@ void CaptureStackHeaders(const u8 *device, StackHeaderSet &out) {
   const u32 vas[5] = {be(d3d::kDeviceOffsetRenderTargets), be(d3d::kDeviceOffsetRenderTargets + 4),
                       be(d3d::kDeviceOffsetRenderTargets + 8), be(d3d::kDeviceOffsetRenderTargets + 12),
                       be(d3d::kDeviceOffsetDepthStencil)};
+  const bool check_noted = AllSurfaceHeadersOn() && g_has_noted_headers.load(std::memory_order_acquire);
+  std::unique_lock<std::mutex> lock(g_stack_headers_mutex, std::defer_lock);
   for (const u32 va : vas) {
     if (!va || !CapturedHeaderVa(va) || out.count >= 5)  // port 174: every bound surface with the key on
       continue;
-    // Port 174 (rehatched-nx): with the key on, the header as it was when the surface was bound (NoteSurfaceHeader), as
-    // the console's GPU has it.
-    if (AllSurfaceHeadersOn() && g_has_noted_headers.load(std::memory_order_acquire)) {
-      std::lock_guard lock(g_stack_headers_mutex);
+    if (check_noted) {
+      if (!lock.owns_lock())
+        lock.lock();
       if (const auto it = g_stack_headers.find(va); it != g_stack_headers.end()) {
         out.va[out.count] = va;
         out.desc[out.count] = it->second;
@@ -1646,6 +1650,8 @@ void CaptureStackHeaders(const u8 *device, StackHeaderSet &out) {
       out.va[out.count] = va;
       out.desc[out.count] = *desc;
       ++out.count;
+      if (out_used_live)
+        *out_used_live = true;
     }
   }
 }
@@ -1681,7 +1687,11 @@ void NoteSurfaceHeader(u32 surface_va) {
   if (!desc)
     return;
   std::lock_guard lock(g_stack_headers_mutex);
-  g_stack_headers[surface_va] = *desc;
+  auto &slot = g_stack_headers[surface_va];
+  if (std::memcmp(&slot, desc, sizeof(*desc)) != 0) {
+    slot = *desc;
+    g_stack_headers_gen.fetch_add(1, std::memory_order_release);
+  }
   g_has_noted_headers.store(true, std::memory_order_release);
 }
 

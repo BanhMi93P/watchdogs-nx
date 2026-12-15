@@ -10,7 +10,7 @@
 
 <h1 align=center>Watch Dogs — Nintendo Switch (deko3d)</h1>
 
-<p align=center>Static recompilation of <b>Watch Dogs (Xbox 360, TU4 <code>v0.0.4.6</code>, Title ID <code>555308B7</code>)</b> running natively on Nintendo Switch via <b>ReXGlue</b> and <b>reNut's deko3d backend</b> (<code>watchdogs_nx.nro</code> v1.0.1), built with <b>ARM64 LTO</b> and Batch 4 CPU optimizations.</p>
+<p align=center>Static recompilation of <b>Watch Dogs (Xbox 360, TU4 <code>v0.0.4.6</code>, Title ID <code>555308B7</code>)</b> running natively on Nintendo Switch via <b>ReXGlue</b> and <b>reNut's deko3d backend</b> (<code>watchdogs_nx.nro</code> v1.0.1), built with <b>ARM64 PGO + LTO</b> and CPU/renderer optimizations.</p>
 
 > [!NOTE]
 > **You need your own copy of the game.** This repository contains no game files, no shaders, and no recompiled code generated from the game. Everything derived from your copy is generated on your own PC when building.
@@ -19,17 +19,27 @@
 
 ## Table of Contents
 
-1. [How to Install](#how-to-install)
-2. [Sphaira 39-Bit NSP Forwarder & 4-Core Unlock](#sphaira-39-bit-nsp-forwarder--4-core-unlock)
-3. [Multi-Disc Setup, Included Title Update 4 (TU4) & Optional DLC Installer](#multi-disc-setup-included-title-update-4-tu4--optional-dlc-installer)
-4. [Verified File Sizes & Checksums](#verified-file-sizes--checksums)
-5. [Controls (Nintendo Switch)](#controls-nintendo-switch)
-6. [In-Game Settings Menu & Graphics Tuning](#in-game-settings-menu--graphics-tuning)
-7. [Performance, Clocks & Recommended Overclock](#performance-clocks--recommended-overclock)
-8. [How It Works](#how-it-works)
-9. [Build](#build)
-10. [Contributors](#contributors)
-11. [Legal](#legal)
+1. [What's New in v1.0.1](#whats-new-in-v101)
+2. [How to Install](#how-to-install)
+3. [Sphaira 39-Bit NSP Forwarder & 4-Core Unlock](#sphaira-39-bit-nsp-forwarder--4-core-unlock)
+4. [Multi-Disc Setup, Included Title Update 4 (TU4) & Optional DLC Installer](#multi-disc-setup-included-title-update-4-tu4--optional-dlc-installer)
+5. [Verified File Sizes & Checksums](#verified-file-sizes--checksums)
+6. [Controls (Nintendo Switch)](#controls-nintendo-switch)
+7. [In-Game Settings Menu & Graphics Tuning](#in-game-settings-menu--graphics-tuning)
+8. [Performance, Clocks & Recommended Overclock](#performance-clocks--recommended-overclock)
+9. [How It Works](#how-it-works)
+10. [Build](#build)
+11. [Contributors](#contributors)
+12. [Legal](#legal)
+
+---
+
+## What's New in v1.0.1
+
+- **Bundled Title Update 4 (`TU4 v0.0.4.6`):** Pre-included in `Update/` (`game.xex`, `patch.dat`, `patch.fat`), eliminating the Xbox Live Title Update prompt and enabling full DLC support (*Bad Blood*, *Season Pass*, etc.) without manual TU installation.
+- **CPU & Renderer Optimizations:** Rebuilt with fresh on-console Switch PGO + ARM64 LTO (`400+` localized hot functions, `RENUT_QUIET_CARDS=OFF` removing veneer overhead), plus D3D/command-buffer/render-thread, LZX decompression, and upload-ring optimizations.
+- **Distant LOD & Traffic Tuning:** Trimmed distant building/object LOD and far traffic/fake-traffic draw overhead in `performance` preset while preserving full GI lighting.
+- **Release Config & Layout:** File logging and stall watchdog disabled by default for zero overhead (`log_level = "off"`, `log_file_writer = false`), `language = "English"` in `watchdogs_nx.toml`, and `disc1/` + `disc2/` placed directly beside `watchdogs_nx.nro`.
 
 ---
 
@@ -48,7 +58,7 @@ Copy the release package contents (including the pre-bundled `Update/` folder) t
 
 ```text
 sdmc:/switch/watchdogs-nx/
-  watchdogs_nx.nro           <- Main Switch executable (v1.0.1, ARM64 LTO + Batch 4)
+  watchdogs_nx.nro           <- Main Switch executable (v1.0.1, ARM64 PGO + LTO)
   watchdogs_nx.toml          <- Tuned Nintendo Switch configuration
   deko3d_glsl.bin            <- Pre-translated GLSL shader package (13,964 shaders)
   deko3d_shaders.bin         <- Precompiled Maxwell DKSH shader cache
@@ -102,8 +112,8 @@ Use the tables below to verify that your release files and patched Xbox 360 exec
 
 | File | Size | SHA-256 | MD5 |
 | --- | --- | --- | --- |
-| `watchdogs_nx.nro` (`v1.0.1`, ARM64 LTO) | `195,338,293 B` (`186.29 MiB`) | `131918f0b98230dbaec53a571151409329c3227739464c3aeb65a379f4e1596e` | `41da5350ff7c9ddb6a1091fc42177043` |
-| `watchdogs_nx.toml` | `5,725 B` | `44f1262c088914cd9e1190dd216edf248bf673302622ffa2946b5c104312cdc6` | `da1de1720158c80b9af5aac736a080e2` |
+| `watchdogs_nx.nro` (`v1.0.1`, ARM64 PGO + LTO) | `194,613,301 B` (`185.60 MiB`) | `f9b5f47149fd8e6c79ed36f74f86a002d6945cfb55c06dbadff12b64494542cc` | `5b14fb1d8b90b29789e2e0ff03350381` |
+| `watchdogs_nx.toml` | `5,721 B` | `d672f2ff959fe3dcbf6692f853581860543feecae50e2791bb5e510e0c026d09` | `1080e903dd21eb20652d3151de4d8ab6` |
 | `deko3d_glsl.bin` (`13,964` shaders) | `59,325,792 B` (`56.58 MiB`) | `549e5c67e3211c3f5c06be889c2a9615f7330ab21efa0754006883e18bf78bb2` | `0cfe1c84cc8860120b5766b1c64bbccf` |
 | `deko3d_shaders.bin` (Maxwell DKSH) | `556,632,888 B` (`530.85 MiB`) | `81240b2bb22b07d83d3b0f3817116f116d40b91032933f499a8b357df15b5a24` | `b68eed2e1ee8a84ef64379bece21a590` |
 | `deko3d_shaders.bin.idx` | `778,704 B` (`0.74 MiB`) | `a608fcb8d214109f1b4f9a4f340164bb39b17370557deeb650acc777c4754fd8` | `1d18bed77aefbd22c6d4ab29f393f375` |
@@ -214,7 +224,7 @@ Higher GPU and RAM clocks on Switch often require **Nintendo Switch OC Suite / E
 
 ## How It Works
 
-- **Static Recompilation with ARM64 LTO & Batch 4 CPU Optimizations:** [ReXGlue](https://github.com/rexglue/rexglue-sdk) statically recompiles **Watch Dogs TU4 (`game.xex`, `v0.0.4.6`)** (`169,554` functions, `0` veneers) into C++ compiled with **ARM64 LTO**, **`318`** register-localized hot functions (`11` curated + `307` bulk across `12` shards), **Port 755 Game-Code Batch 3** (`dot_merge.py`, `vec_unaligned_loads.py`, `byte_loops.py`, `interlocked.py`, `card_groups.py`), and **Batch 4 (`Ports 762 & 764–766`)** (`RexQuietCardMark`, `SemaphoreWord` direct futex wait/wake, shared indirect call trampolines + `2048`-entry function table, `late_forms.py` 64-bit stack range annotations across `128,159` forms, `tiny_calls.py` inlining, quiet text loops, inline `memcpy`/`memset`, and hidden symbol visibility).
+- **Static Recompilation with ARM64 PGO + LTO & CPU Optimizations:** [ReXGlue](https://github.com/rexglue/rexglue-sdk) statically recompiles **Watch Dogs TU4 (`game.xex`, `v0.0.4.6`)** (`169,554` functions, `0` veneers) into C++ compiled with **ARM64 PGO + LTO**, **`400+`** register-localized hot functions, **Port 755 Game-Code Batch 3** (`dot_merge.py`, `vec_unaligned_loads.py`, `byte_loops.py`, `interlocked.py`, `card_groups.py`), **Batch 4** (`RENUT_QUIET_CARDS=OFF`, `SemaphoreWord` direct futex wait/wake, shared indirect call trampolines + `2048`-entry function table, `late_forms.py`, `tiny_calls.py`, inline `memcpy`/`memset`, hidden symbol visibility), and native D3D/command-buffer/render-thread/LZX/upload-ring fast paths.
 - **Disrupt Engine Native Hooks & Kernels:** Hand-written ARM64/NEON kernels (`watchdogs_hand_natives.h`, `watchdogs_wave38_natives.cpp`) for LZX decompression and hot inner loops, paired with native `CRenderConfig`, `CRealtreeConfig`, `CEngineConfig::CPhysicConfig`, `CTrafficConfig`, and `CCivilianOptimizationSettings` tuning (`device.cpp`).
 - **deko3d GPU Backend & Real Occlusion Queries:** Ships with `13,964` pre-translated GLSL shaders (`deko3d_glsl.bin`) and precompiled Maxwell microcode (`deko3d_shaders.bin`) with `0` runtime `uam` stalls, hardware GPU occlusion queries timed via direct `cntpct_el0` reads (`OcclusionNowNs`), `rr6_frames_ahead = 2` render pipelining, and zero-overhead `< 8 KB` stream checks in `SameAsProven`.
 - **4-Core Horizon Scheduling:** Pins `Main XThread` to Core `0` and `renut render` to Core `1`, while unlocking Disrupt worker threads (`@83955598=0xF@2`), streaming (`@839C48F0`/`@839C4950=0xE@3`), and `rnbg ring cleaner=0xE@2` across free CPU headroom without stealing priority from Main/Render.

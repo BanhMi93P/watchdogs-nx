@@ -505,23 +505,74 @@ inline void SetOpCall(OpCall &o, const DrawCall &c, const u8 *device) {
 // banjo-nx (2026-10-27, setter rewrite): the arena's growth leaves its new bytes as they are: every op's state is copied
 // in whole right after (CopyState), and zeroing them first was a second write of the op's bytes on the recording threads
 // (their memset). Reserve zeroes what it hands out, as before.
-template <typename T>
-struct DefaultInitAllocator : std::allocator<T> {
-  template <typename U>
-  struct rebind {
-    using other = DefaultInitAllocator<U>;
-  };
-  DefaultInitAllocator() noexcept = default;
-  template <typename U>
-  DefaultInitAllocator(const DefaultInitAllocator<U> &) noexcept {}
-  template <typename U>
-  void construct(U *p) noexcept(std::is_nothrow_default_constructible_v<U>) {
-    ::new (static_cast<void *>(p)) U;
+// Wave 47: Flat POD byte arena eliminating libstdc++ std::vector<u8, DefaultInitAllocator> byte-by-byte construct/copy loops (4.86B arcs).
+class ByteArena {
+ public:
+  using value_type = u8;
+  ByteArena() noexcept = default;
+  ~ByteArena() { ::operator delete(data_); }
+  ByteArena(const ByteArena &) = delete;
+  ByteArena &operator=(const ByteArena &) = delete;
+  ByteArena(ByteArena &&o) noexcept : data_(o.data_), size_(o.size_), cap_(o.cap_) {
+    o.data_ = nullptr;
+    o.size_ = o.cap_ = 0;
   }
-  template <typename U, typename... Args>
-  void construct(U *p, Args &&...args) {
-    ::new (static_cast<void *>(p)) U(std::forward<Args>(args)...);
+  ByteArena &operator=(ByteArena &&o) noexcept {
+    if (this != &o) {
+      ::operator delete(data_);
+      data_ = o.data_;
+      size_ = o.size_;
+      cap_ = o.cap_;
+      o.data_ = nullptr;
+      o.size_ = o.cap_ = 0;
+    }
+    return *this;
   }
+  void swap(ByteArena &o) noexcept {
+    std::swap(data_, o.data_);
+    std::swap(size_, o.size_);
+    std::swap(cap_, o.cap_);
+  }
+  u8 *data() noexcept { return data_; }
+  const u8 *data() const noexcept { return data_; }
+  u8 *begin() noexcept { return data_; }
+  const u8 *begin() const noexcept { return data_; }
+  u8 *end() noexcept { return data_ + size_; }
+  const u8 *end() const noexcept { return data_ + size_; }
+  size_t size() const noexcept { return size_; }
+  size_t capacity() const noexcept { return cap_; }
+  bool empty() const noexcept { return size_ == 0; }
+  void clear() noexcept { size_ = 0; }
+  void reserve(size_t n) {
+    if (n <= cap_)
+      return;
+    u8 *p = static_cast<u8 *>(::operator new(n));
+    if (size_ && data_)
+      std::memcpy(p, data_, size_);
+    ::operator delete(data_);
+    data_ = p;
+    cap_ = n;
+  }
+  void resize(size_t n) {
+    if (n > cap_)
+      reserve(n);
+    size_ = n;
+  }
+  void append(const u8 *src, size_t n) {
+    const size_t need = size_ + n;
+    if (need > cap_)
+      reserve(need);
+    if (n)
+      std::memcpy(data_ + size_, src, n);
+    size_ = need;
+  }
+  u8 &operator[](size_t i) noexcept { return data_[i]; }
+  const u8 &operator[](size_t i) const noexcept { return data_[i]; }
+
+ private:
+  u8 *data_ = nullptr;
+  size_t size_ = 0;
+  size_t cap_ = 0;
 };
 
 // banjo-nx (2026-10-27, banjo_renut_shadow_sort): a run's draws in their sorted order, each with the device bytes that
@@ -570,7 +621,7 @@ uint64_t g_sort_verified = 0, g_sort_verify_differ = 0;  // banjo_renut_shadow_s
 
 struct HostCommandBuffer {
   std::vector<Op> ops;
-  std::vector<u8, DefaultInitAllocator<u8>> arena;
+  ByteArena arena;
   uint64_t id = 0;  // banjo-nx (2026-10-26): a number per recording (the objects are pooled), for the census
   // halo3-nx (2026-11-03, banjo_renut_replay_inherits): the device words this recording set, a bit a word, against the
   // device at its Begin; the ranges it did not set, which a replay takes from the running device (BuildInheritRuns).
@@ -644,6 +695,7 @@ struct DeviceRecording {
   // banjo-nx (2026-10-26, banjo_renut_tags): the shadow is the device's as of its last op and the device's marks have
   // been taken since (the next op may compare only the marked chunks); ops since the last whole check.
   bool primed = false;
+  bool geo_recorded = false;
   u32 unchecked = 0;
   TagCounts counts;
   // The device as its last op saw it, in the device layout; only the chunks
@@ -654,6 +706,13 @@ struct DeviceRecording {
   // of the device's last op). Zero together at the start (the XOR of zeros); a buffer's first op copies every chunk.
   uint64_t chunk_key[64] = {};
   uint64_t state_key = 0;
+  u32 last_rt_vas[5] = {};
+  u32 stack_headers_gen = 0;
+  bool stack_headers_valid = false;
+  bool last_stack_live = false;
+  u32 last_binding_vs = 0;
+  u32 last_binding_gen = ~0u;
+  u32 last_binding_id = 0;
 };
 
 // A RunCommandBuffer's buffer and every buffer it runs in turn, as they were
@@ -916,10 +975,10 @@ size_t Reserve(HostCommandBuffer &buffer, size_t size) {
 // Appends rather than going through Reserve: resize would zero the bytes the
 // copy then overwrites (a device snapshot per op).
 size_t CopyIn(HostCommandBuffer &buffer, const u8 *data, size_t size) {
-  ReserveArena(buffer.arena, ((buffer.arena.size() + 15) & ~size_t(15)) + size);  // banjo-nx (2026-10-28)
-  buffer.arena.resize((buffer.arena.size() + 15) & ~size_t(15));
-  const size_t offset = buffer.arena.size();
-  buffer.arena.insert(buffer.arena.end(), data, data + size);
+  const size_t offset = (buffer.arena.size() + 15) & ~size_t(15);
+  ReserveArena(buffer.arena, offset + size);
+  buffer.arena.resize(offset);
+  buffer.arena.append(data, size);
   return offset;
 }
 
@@ -1094,6 +1153,17 @@ inline uint64_t TakeLastChunk(const u8 *device, u8 *shadow) {
   return differs;
 #endif
 }
+#if defined(__aarch64__)
+inline u32 ChunkWordMaskXor(const uint8x16_t d0, const uint8x16_t d1, const uint8x16_t d2, const uint8x16_t d3) {
+  const uint32x4_t u0 = vreinterpretq_u32_u8(d0), u1 = vreinterpretq_u32_u8(d1),
+                   u2 = vreinterpretq_u32_u8(d2), u3 = vreinterpretq_u32_u8(d3);
+  const uint16x8_t n01 = vcombine_u16(vmovn_u32(vtstq_u32(u0, u0)), vmovn_u32(vtstq_u32(u1, u1)));
+  const uint16x8_t n23 = vcombine_u16(vmovn_u32(vtstq_u32(u2, u2)), vmovn_u32(vtstq_u32(u3, u3)));
+  static const uint8_t kWeights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+  const uint8x16_t bits = vandq_u8(vcombine_u8(vmovn_u16(n01), vmovn_u16(n23)), vld1q_u8(kWeights));
+  return u32(vaddv_u8(vget_low_u8(bits))) | (u32(vaddv_u8(vget_high_u8(bits))) << 8);
+}
+#endif
 uint64_t ChangedChunksMarked(const u8 *device, u8 *shadow, uint64_t marked) {
   constexpr u32 kLast = kPlainChunks - 1;
   constexpr u32 kLastAt = kTailBegin + (kTailChunks - 1) * kChunkBytes;
@@ -1184,6 +1254,90 @@ u32 WholeChunkFields(uint64_t chunks) {
   for (; chunks; chunks &= chunks - 1)
     fields |= kPlainFields.chunk[std::countr_zero(chunks)];
   return fields;
+}
+uint64_t ScanMarkedChunks(const u8 *device, u8 *shadow, uint64_t marked, u32 &out_fields, u32 &out_fetch_slots,
+                          u32 &out_va_slots, uint64_t fetch_mask, uint64_t va_mask) {
+  constexpr u32 kLast = kPlainChunks - 1;
+  constexpr u32 kLastAt = kTailBegin + (kTailChunks - 1) * kChunkBytes;
+  uint64_t changed = 0;
+  u32 fields = 0, fetch_slots = 0, va_slots = 0;
+  if ((marked >> kLast) & 1) {
+    if ((kPlainFields.mixed >> kLast) & 1) {
+      for (u32 words = ChunkWordMask(device + kLastAt, shadow + kLastAt, kLastChunkBytes); words; words &= words - 1)
+        fields |= kPlainFields.word[kLast][std::countr_zero(words)];
+    }
+    if ((va_mask >> kLast) & 1) {
+      for (u32 words = ChunkWordMask(device + kLastAt, shadow + kLastAt, kLastChunkBytes); words; words &= words - 1) {
+        const u32 off = kLastAt + u32(std::countr_zero(words)) * 4u;
+        if (off >= d3d::kDeviceOffsetTextures && off < d3d::kDeviceOffsetTextures + d3d::kTextureFetchSlots * 4u)
+          va_slots |= 1u << ((off - d3d::kDeviceOffsetTextures) >> 2);
+      }
+    }
+    changed = TakeLastChunk(device + kLastAt, shadow + kLastAt) << kLast;
+  }
+  const uint64_t classify = kPlainFields.mixed | fetch_mask | va_mask;
+  for (uint64_t rem = marked & ~(uint64_t(1) << kLast); rem; rem &= rem - 1) {
+    const u32 c = u32(std::countr_zero(rem));
+    const u32 at = kFetchBegin + c * kChunkBytes + (c >= kFetchChunks ? kTailBegin - kFetchBegin - kFetchBytes : 0u);
+#if defined(__aarch64__)
+    const uint8x16_t a0 = vld1q_u8(device + at), a1 = vld1q_u8(device + at + 16);
+    const uint8x16_t a2 = vld1q_u8(device + at + 32), a3 = vld1q_u8(device + at + 48);
+    const uint8x16_t d0 = veorq_u8(a0, vld1q_u8(shadow + at)), d1 = veorq_u8(a1, vld1q_u8(shadow + at + 16));
+    const uint8x16_t d2 = veorq_u8(a2, vld1q_u8(shadow + at + 32)), d3 = veorq_u8(a3, vld1q_u8(shadow + at + 48));
+    vst1q_u8(shadow + at, a0);
+    vst1q_u8(shadow + at + 16, a1);
+    vst1q_u8(shadow + at + 32, a2);
+    vst1q_u8(shadow + at + 48, a3);
+    if (vmaxvq_u8(vorrq_u8(vorrq_u8(d0, d1), vorrq_u8(d2, d3))) != 0) {
+      changed |= uint64_t(1) << c;
+      if ((classify >> c) & 1) {
+        const u32 wm = ChunkWordMaskXor(d0, d1, d2, d3);
+        if ((kPlainFields.mixed >> c) & 1) {
+          for (u32 words = wm; words; words &= words - 1)
+            fields |= kPlainFields.word[c][std::countr_zero(words)];
+        }
+        if ((fetch_mask >> c) & 1) {
+          for (u32 words = wm; words; words &= words - 1) {
+            const u32 slot = (c * kChunkBytes + u32(std::countr_zero(words)) * 4u) / 24u;
+            if (slot < d3d::kTextureFetchSlots)
+              fetch_slots |= 1u << slot;
+          }
+        }
+        if ((va_mask >> c) & 1) {
+          for (u32 words = wm; words; words &= words - 1) {
+            const u32 off = at + u32(std::countr_zero(words)) * 4u;
+            if (off >= d3d::kDeviceOffsetTextures && off < d3d::kDeviceOffsetTextures + d3d::kTextureFetchSlots * 4u)
+              va_slots |= 1u << ((off - d3d::kDeviceOffsetTextures) >> 2);
+          }
+        }
+      }
+    }
+#else
+    if ((kPlainFields.mixed >> c) & 1) {
+      for (u32 words = ChunkWordMask(device + at, shadow + at, kChunkBytes); words; words &= words - 1)
+        fields |= kPlainFields.word[c][std::countr_zero(words)];
+    }
+    if ((fetch_mask >> c) & 1) {
+      for (u32 words = ChunkWordMask(device + at, shadow + at, kChunkBytes); words; words &= words - 1) {
+        const u32 slot = (c * kChunkBytes + u32(std::countr_zero(words)) * 4u) / 24u;
+        if (slot < d3d::kTextureFetchSlots)
+          fetch_slots |= 1u << slot;
+      }
+    }
+    if ((va_mask >> c) & 1) {
+      for (u32 words = ChunkWordMask(device + at, shadow + at, kChunkBytes); words; words &= words - 1) {
+        const u32 off = at + u32(std::countr_zero(words)) * 4u;
+        if (off >= d3d::kDeviceOffsetTextures && off < d3d::kDeviceOffsetTextures + d3d::kTextureFetchSlots * 4u)
+          va_slots |= 1u << ((off - d3d::kDeviceOffsetTextures) >> 2);
+      }
+    }
+    changed |= TakeChunk(device + at, shadow + at) << c;
+#endif
+  }
+  out_fields = fields;
+  out_fetch_slots = fetch_slots;
+  out_va_slots = va_slots;
+  return changed;
 }
 static_assert(native::kTouchFetchBegin == kFetchBegin && native::kTouchFetchEnd == kFetchBegin + kFetchBytes &&
               native::kTouchTailBegin == kTailBegin && native::TouchBit(kFetchBegin) == 1 &&
@@ -1745,8 +1899,10 @@ void FlushDevicePending(u32 device_va);
 // thread. Each recording device's thread has a memo of its own by the fetch words (textures repeat); a slot
 // covers fetch bytes [24 r, 24 r + 24), and the first op of a buffer (every chunk) gives all 26.
 struct ExtentMemoEntry {
+  u32 raw_words[6];
   u32 words[6];
   SlotExtent e;
+  bool is_tex = false;
   bool valid = false;
 };
 struct ExtentMemo {
@@ -1764,15 +1920,23 @@ ExtentMemo g_extent_memos[native::kTouchSlots];
 // False (nothing written) for words that are not a texture's (the last slots share their bytes with vertex fetch
 // constants): such a slot is left out of the record, and a draw that samples it takes the answers table.
 inline bool SlotExtentOf(const d3d::TextureFetchConstant &guest, ExtentMemo *memo, u32 slot, SlotExtent &out) {
-  const TextureFetch fetch = TextureFetch::FromGuest(guest);
-  if (!fetch.IsTexture())
-    return false;
-  ExtentMemoEntry *m = nullptr;
+  u32 raw[6];
+  std::memcpy(raw, &guest, sizeof(raw));
   ExtentMemoEntry *last = memo ? &memo->last[slot] : nullptr;
-  if (last && last->valid && SameWords<6>(last->words, fetch.dword)) {
+  if (last && last->valid && SameWords<6>(last->raw_words, raw)) {
     out = last->e;
-    return true;
+    return last->is_tex;
   }
+  const TextureFetch fetch = TextureFetch::FromGuest(guest);
+  if (!fetch.IsTexture()) {
+    if (last) {
+      std::memcpy(last->raw_words, raw, sizeof(raw));
+      last->is_tex = false;
+      last->valid = true;
+    }
+    return false;
+  }
+  ExtentMemoEntry *m = nullptr;
   if (memo) {
     uint64_t h = 0;
     for (u32 i = 0; i < 6; ++i)
@@ -1780,12 +1944,16 @@ inline bool SlotExtentOf(const d3d::TextureFetchConstant &guest, ExtentMemo *mem
     ExtentMemoEntry *set = memo->entry[u32(h >> 56)];
     if (set[0].valid && SameWords<6>(set[0].words, fetch.dword)) {
       out = set[0].e;
+      std::memcpy(set[0].raw_words, raw, sizeof(raw));
+      set[0].is_tex = true;
       *last = set[0];
       return true;
     }
     if (set[1].valid && SameWords<6>(set[1].words, fetch.dword)) {  // blur-nx (2026-11-13, M-32)
       std::swap(set[0], set[1]);
       out = set[0].e;
+      std::memcpy(set[0].raw_words, raw, sizeof(raw));
+      set[0].is_tex = true;
       *last = set[0];
       return true;
     }
@@ -1800,8 +1968,10 @@ inline bool SlotExtentOf(const d3d::TextureFetchConstant &guest, ExtentMemo *mem
   out.pages[1] = mip_bytes ? fetch.MipPage() : 0;
   out.sizes[1] = mip_bytes;
   if (m) {
+    std::memcpy(m->raw_words, raw, sizeof(raw));
     std::memcpy(m->words, fetch.dword, sizeof(m->words));
     m->e = out;
+    m->is_tex = true;
     m->valid = true;
     *last = *m;
   }
@@ -1828,8 +1998,10 @@ static_assert(sizeof(d3d::TextureFetchConstant) == 24 && d3d::kTextureFetchSlots
 
 // The op's extents record in the arena: the slots its chunks changed, those of them that hold a texture's words, then
 // each of those slots' SlotExtent, in slot order.
-u32 RecordExtents(HostCommandBuffer &buffer, const u8 *device, uint64_t plain_dirty, u32 touch_slot) {
-  const u32 changed = SlotsOfFetchChunks(plain_dirty & ((uint64_t(1) << kFetchChunks) - 1));
+u32 RecordExtents(HostCommandBuffer &buffer, const u8 *device, uint64_t plain_dirty, u32 touch_slot,
+                  u32 exact_fetch_slots = UINT32_MAX) {
+  const u32 changed = (exact_fetch_slots != UINT32_MAX) ? exact_fetch_slots
+                                                        : SlotsOfFetchChunks(plain_dirty & ((uint64_t(1) << kFetchChunks) - 1));
   if (!changed)
     return kNoExtents;
   ExtentMemo *memo = touch_slot - 1 < native::kTouchSlots - 1 ? &g_extent_memos[touch_slot] : nullptr;
@@ -1988,7 +2160,8 @@ struct ResourcePlan {
   u32 tex_words[d3d::kTextureFetchSlots][6];
   uint64_t tex_hash[d3d::kTextureFetchSlots];
 };
-void PlanResources(ResourcePlan &p, const u8 *device, uint64_t plain_dirty, OpKind kind, u32 touch_slot) {
+void PlanResources(ResourcePlan &p, const u8 *device, uint64_t plain_dirty, OpKind kind, u32 touch_slot,
+                   u32 exact_tex_slots = UINT32_MAX, bool keep_geo = false) {
   u32 &slots = p.slots;
   ResourceHead &head = p.head;
   u32 (&tex_va)[d3d::kTextureFetchSlots] = p.tex_va;
@@ -2006,10 +2179,17 @@ void PlanResources(ResourcePlan &p, const u8 *device, uint64_t plain_dirty, OpKi
   u32 (&tex_words)[d3d::kTextureFetchSlots][6] = p.tex_words;
   uint64_t (&tex_hash)[d3d::kTextureFetchSlots] = p.tex_hash;
   u32 &tex_lookups = p.tex_lookups;
-  for (uint64_t bits = plain_dirty & kAllChunks; bits; bits &= bits - 1)
-    slots |= kTextureSlotsOfChunk[std::countr_zero(bits)];
+  if (exact_tex_slots != UINT32_MAX) {
+    slots = exact_tex_slots;
+  } else {
+    for (uint64_t bits = plain_dirty & kAllChunks; bits; bits &= bits - 1)
+      slots |= kTextureSlotsOfChunk[std::countr_zero(bits)];
+  }
   head.slots = slots;
   const bool draw = kind == OpKind::Draw;
+  const bool capture_geo = draw && !keep_geo;
+  if (draw && keep_geo)
+    head.flags |= 8;
   // banjo-nx (2026-10-28, banjo_renut_record_lookups / A/B 50): the lookups in three steps, each step's misses together
   // (the guest headers' lines, then the tables' lines), and the device's memo first. Off: one lookup after the other,
   // as before.
@@ -2034,7 +2214,7 @@ void PlanResources(ResourcePlan &p, const u8 *device, uint64_t plain_dirty, OpKi
   const d3d::IndexBuffer *ib = nullptr;
   const d3d::VertexBuffer *vb[16];
   u32 vb_set = 0;  // the streams with a source (vb[s] set)
-  if (draw) {
+  if (capture_geo) {
     ib = GuestPtr<const d3d::IndexBuffer>(word(d3d::kDeviceOffsetIndexBuffer));
     if (batch && ib)
       __builtin_prefetch(ib);
@@ -2053,7 +2233,7 @@ void PlanResources(ResourcePlan &p, const u8 *device, uint64_t plain_dirty, OpKi
     }
   }
   // Step 2: the headers' words and the keys; the memo's objects; for the others the hash (which fetches the table line).
-  if (draw) {
+  if (capture_geo) {
     if (ib) {
       head.ib[0] = u32(ib->resource.Common);
       head.ib[1] = u32(ib->Address);
@@ -2072,7 +2252,7 @@ void PlanResources(ResourcePlan &p, const u8 *device, uint64_t plain_dirty, OpKi
   // FindStreamObject: the stream's fetch words, source, stride byte | stream << 8, the source header's two words).
   // flags bit 1: a word of their mask (and a pad word) and their pointers follow the header words; bit 2: then the
   // index buffer's.
-  if (draw && GeometryObjectsRecorded()) {
+  if (capture_geo && GeometryObjectsRecorded()) {
     const uint64_t neg_gen = StreamCacheFrame() >> 6;
     for (u32 bits = head.vb_mask; bits; bits &= bits - 1) {
       const u32 s = u32(std::countr_zero(bits));
@@ -2374,8 +2554,9 @@ inline void ApplyResources(DrawResources &table, const u8 *record, bool draw, bo
     table.slot[r] = obj;
     table.mask = obj ? table.mask | (1u << r) : table.mask & ~(1u << r);
   }
-  // A draw's own index buffer and vertex buffer words (a draw without them has none: never an earlier draw's).
-  if (draw) {
+  // A draw's own index buffer and vertex buffer words (or bit 3 when unchanged since previous draw in this buffer).
+  const bool keep_geo = (head.flags & 8) != 0;
+  if (draw && !keep_geo) {
     table.ib_valid = (head.flags & 1) != 0;
     table.vb_mask = head.vb_mask;
   }
@@ -2402,7 +2583,7 @@ inline void ApplyResources(DrawResources &table, const u8 *record, bool draw, bo
       }
     }
   }
-  if (draw) {
+  if (draw && !keep_geo) {
     table.obj_mask = object_mask;
     table.index_obj = nullptr;
     if (head.flags & 4) {
@@ -2605,25 +2786,48 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   const auto *bytes = reinterpret_cast<const u8 *>(device);
   // halo3-nx (2026-11-03): NoteSetWords. blur-nx (2026-11-13): after 'changed' below (NoteSetWordsOf).
   {
-    StackHeaderSet headers;  // blur-nx (2026-11-10, port 76; its key 215: blur_renut_stack_surface_headers)
-    CaptureStackHeaders(bytes, headers);
-    const u32 op_idx = u32(buffer.ops.size() - 1);
-    if (buffer.stack_headers.empty()) {
-      if (headers.count) {
+    u32 cur_vas[5];
+    std::memcpy(cur_vas, bytes + d3d::kDeviceOffsetRenderTargets, 16);
+    std::memcpy(cur_vas + 4, bytes + d3d::kDeviceOffsetDepthStencil, 4);
+    const u32 sh_gen = StackHeadersGenNow();
+    if (!first && set.stack_headers_valid && !set.last_stack_live && set.stack_headers_gen == sh_gen &&
+        std::memcmp(cur_vas, set.last_rt_vas, 20) == 0) {
+      // Unchanged bound targets/depth and identical header snapshot generation.
+    } else {
+      StackHeaderSet headers;  // blur-nx (2026-11-10, port 76; its key 215: blur_renut_stack_surface_headers)
+      bool used_live = false;
+      CaptureStackHeaders(bytes, headers, &used_live);
+      std::memcpy(set.last_rt_vas, cur_vas, 20);
+      set.stack_headers_gen = sh_gen;
+      set.last_stack_live = used_live;
+      set.stack_headers_valid = true;
+      const u32 op_idx = u32(buffer.ops.size() - 1);
+      if (buffer.stack_headers.empty()) {
+        if (headers.count) {
+          buffer.stack_headers.emplace_back(op_idx, headers);
+          if (hb_census)  // blur-nx (2026-11-18, the census's #21)
+            ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kOpsStackHeaders);
+        }
+      } else if (!StackHeaderSetsEqual(buffer.stack_headers.back().second, headers)) {
         buffer.stack_headers.emplace_back(op_idx, headers);
-        if (hb_census)  // blur-nx (2026-11-18, the census's #21)
+        if (hb_census && headers.count)
           ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kOpsStackHeaders);
       }
-    } else if (!StackHeaderSetsEqual(buffer.stack_headers.back().second, headers)) {
-      buffer.stack_headers.emplace_back(op_idx, headers);
-      if (hb_census && headers.count)
-        ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kOpsStackHeaders);
     }
   }
   if (kind == OpKind::Draw) {
     u32 vs_word;
     std::memcpy(&vs_word, bytes + d3d::kDeviceOffsetVertexShader, 4);
-    op.binding = LastBindingOf(__builtin_bswap32(vs_word));
+    const u32 vs_va = __builtin_bswap32(vs_word);
+    const u32 bgen = g_last_binding_gen.load(std::memory_order_acquire);
+    if (vs_va == set.last_binding_vs && bgen == set.last_binding_gen) {
+      op.binding = set.last_binding_id;
+    } else {
+      op.binding = LastBindingOf(vs_va);
+      set.last_binding_vs = vs_va;
+      set.last_binding_gen = bgen;
+      set.last_binding_id = op.binding;
+    }
   }
   // banjo-nx (2026-10-23, batch 6b): fast_chunks. banjo-nx (2026-10-26): one static (one guard test an op, not three).
   struct ChunkConfig {
@@ -2646,6 +2850,9 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   const bool from_marks = tracked && set.primed && fast_chunks && !g_tags_failed.load(std::memory_order_relaxed) &&
                           banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 21;
   set.primed = tracked;
+  static const bool replays_inherit = REXCVAR_GET(banjo_renut_replay_inherits);
+  uint32_t exact_fetch_slots = UINT32_MAX;
+  uint32_t exact_tex_slots = UINT32_MAX;
   uint64_t changed;
   u32 fields;
   if (first) {
@@ -2659,26 +2866,42 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
     if (from_marks) {
       for (uint64_t bits = marked & kAllChunks; bits; bits &= bits - 1)
         __builtin_prefetch(set.shadow + ChunkOffset(u32(std::countr_zero(bits))));
-    }
-    // banjo-nx (2026-10-26, Unleashed-style step 1): the mixed chunks' changed words, before the shadow takes them.
-    fields = MixedChunkFields(bytes, set.shadow, from_marks ? marked & kAllChunks : kAllChunks);
-    if (from_marks) {
-      changed = ChangedChunksMarked(bytes, set.shadow, marked & kAllChunks);
+      constexpr u32 kTexVaFirstChunk = kTextureVaChunk0;
+      constexpr u32 kTexVaLastChunk =
+          kFetchChunks + (d3d::kDeviceOffsetTextures + d3d::kTextureFetchSlots * 4 - 1 - kTailBegin) / kChunkBytes;
+      constexpr uint64_t kTexVaChunkMask = [] {
+        uint64_t m = 0;
+        for (u32 c = kTexVaFirstChunk; c <= kTexVaLastChunk; ++c)
+          m |= uint64_t(1) << c;
+        return m;
+      }();
+      constexpr uint64_t kFetchChunkMask = (uint64_t(1) << kFetchChunks) - 1;
+      u32 fetch_slots = 0, va_slots = 0;
+      changed = ScanMarkedChunks(bytes, set.shadow, marked & kAllChunks, fields, fetch_slots, va_slots,
+                                 kFetchChunkMask, kTexVaChunkMask);
       if (check_period && ++set.unchecked >= check_period) {
         set.unchecked = 0;
         ++set.counts.checks;
         if (const uint64_t unmarked = DifferingChunks(bytes, set.shadow)) {
           NoteUnmarked(bytes, set.shadow, unmarked, kind, check_period == 1, tags);
+          fields |= MixedChunkFields(bytes, set.shadow, unmarked);
           CopyChunks(bytes, set.shadow, unmarked);
           changed |= unmarked;
-          fields |= WholeChunkFields(unmarked);  // banjo-nx (2026-10-26): as a whole (its words are gone)
+          fields |= WholeChunkFields(unmarked & ~kPlainFields.mixed);
+          fetch_slots |= SlotsOfFetchChunks(unmarked);
+          for (uint64_t ub = unmarked & kAllChunks; ub; ub &= ub - 1)
+            va_slots |= kTextureSlotsOfChunk[std::countr_zero(ub)];
         }
       }
+      exact_fetch_slots = fetch_slots;
+      exact_tex_slots = fetch_slots | va_slots;
     } else {
+      fields = MixedChunkFields(bytes, set.shadow, kAllChunks);
       changed = fast_chunks ? ChangedChunks(bytes, set.shadow) : (ChangedChunksReference(bytes, set.shadow), kAllChunks);
     }
   }
-  NoteSetWordsOf(buffer, set, bytes, first ? kAllChunks : changed);  // blur-nx (2026-11-13): the changed chunks' blocks
+  if (replays_inherit)
+    NoteSetWordsOf(buffer, set, bytes, first ? kAllChunks : changed);  // blur-nx (2026-11-13): the changed chunks' blocks
   TagCounts &counts = set.counts;
   static const bool census = REXCVAR_GET(banjo_renut_diag_fast_census);
   if (census && from_marks) {
@@ -2731,17 +2954,21 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   // replays as one recorded with the keys off. Blur: every replay inherits (0 of 131,072 as recorded), yet each op
   // planned and made its objects (FinishResources 0.44 ms a frame, the lookups' 2,000 a frame) and its extents
   // (RecordExtents 0.39 ms), and the render thread applied and prefetched them.
-  static const bool replays_inherit = REXCVAR_GET(banjo_renut_replay_inherits);
   const bool skip_unused = replays_inherit && ::renut::gpu::host_batch::On(::renut::gpu::host_batch::kSkipUnused);
   static const bool resource_objects_key = ResourceObjectsOn();
   const bool resource_objects = resource_objects_key && !skip_unused;
+  const bool draw = (kind == OpKind::Draw);
+  const bool keep_geo = draw && !first && set.geo_recorded &&
+                        !(op.fields & (kFieldStreams | kFieldVertexFetch | kFieldIndex));
+  if (resource_objects && draw && !keep_geo)
+    set.geo_recorded = true;
   ResourcePlan plan;
   if (resource_objects)
-    PlanResources(plan, bytes, op.plain_dirty, kind, touch_slot);
+    PlanResources(plan, bytes, op.plain_dirty, kind, touch_slot, exact_tex_slots, keep_geo);
   op.state = CopyState(buffer, bytes, op.plain_dirty, op.vs_dirty, op.ps_dirty);
   // banjo-nx (2026-10-27): the changed texture slots' extents (banjo_renut_record_extents).
-  if (RecordExtentsOn() && !skip_unused)
-    op.extents = RecordExtents(buffer, bytes, op.plain_dirty, touch_slot);
+  if (RecordExtentsOn() && !skip_unused && g_any_memexport_seen.load(std::memory_order_relaxed))
+    op.extents = RecordExtents(buffer, bytes, op.plain_dirty, touch_slot, exact_fetch_slots);
   // banjo-nx (2026-10-27, Phase A): the op's resources (banjo_renut_resource_objects).
   if (resource_objects)
     op.resources = FinishResources(buffer, plan);
@@ -3258,7 +3485,7 @@ void WarmOp(const Target &t, size_t j) {
   if (op.state != kNone && op.state < size) {
     const u32 bytes = std::min<u32>(u32(std::popcount(op.plain_dirty)) * kChunkBytes +
                                         u32(std::popcount(op.vs_dirty) + std::popcount(op.ps_dirty)) * kConstantGroupBytes,
-                                    4096u);
+                                    kStreamStateBytes);
     for (u32 at = 0; at < bytes && op.state + at < size; at += 64)
       __builtin_prefetch(arena + op.state + at);
   }
@@ -3859,7 +4086,7 @@ struct Scope {
         }
       }
       if (op.binding)
-        ApplyBindingLocked(op.binding);  // halo3-nx (2026-11-03)
+        ApplyBindingFastLocked(op.binding);  // halo3-nx (2026-11-03)
       SetReplayStackHeaders(StackHeadersOf(buffer, op_index));  // blur-nx (2026-11-10, port 76; its key 215)
       DrawStateLocked(state, call, &constants);
       SetReplayStackHeaders(nullptr);
@@ -3947,14 +4174,19 @@ void BeginRecording(u32 device_va, u32 command_buffer_va) {
   DeviceRecording &set = g_recording_devices[device_va];
   set.vs = 0;
   set.ps = 0;
-  std::memset(slot->set_words, 0, sizeof(slot->set_words));  // halo3-nx (2026-11-03)
-  slot->inherit_runs.clear();
-  slot->inherit_built = false;
-  slot->inherit_chunk_ready = false;  // blur-nx (2026-11-18, #3)
+  set.geo_recorded = false;
+  static const bool replays_inherit = REXCVAR_GET(banjo_renut_replay_inherits);
+  if (replays_inherit) {
+    std::memset(slot->set_words, 0, sizeof(slot->set_words));  // halo3-nx (2026-11-03)
+    slot->inherit_runs.clear();
+    slot->inherit_built = false;
+    slot->inherit_chunk_ready = false;  // blur-nx (2026-11-18, #3)
+  }
   if (const auto *device = GuestPtr<const d3d::Device>(device_va)) {
     set.vs = u64(device->m_Pending[0]);
     set.ps = u64(device->m_Pending[1]);
-    std::memcpy(set.begin_image, device, sizeof(set.begin_image));
+    if (replays_inherit)
+      std::memcpy(set.begin_image, device, sizeof(set.begin_image));
   }
   if (banjo::renut_gpu::CpuMemosOn()) {
     const u32 touch_slot = native::TouchSlotOf(device_va);

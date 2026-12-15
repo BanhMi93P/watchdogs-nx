@@ -85,6 +85,7 @@ public:
   }
   UploadAllocation Upload(const void *data, uint64_t size, uint64_t alignment = 256);
   uint64_t Bytes() const;
+  uint64_t UnflushedBytes() const;
   // Port 506 (dmc_upload_ring_reclaim): called when a chunk could not be made, before the smaller sizes are tried; without
   // one, a failed chunk fails as before.
   void SetReclaimCallback(std::function<void()> cb) { reclaim_fn_ = std::move(cb); }
