@@ -32,7 +32,7 @@ input_rumble = true
 input_menu_combo = "PLUS+MINUS"
 asura_input_menu_combo_whole_hidden = true
 
-# Diagnostics & logging (release: file logs and stall watchdog OFF for max FPS; toggle overlays with PLUS+MINUS)
+# Diagnostics & logging (logging and stall watchdog ON for testing; toggle overlays with PLUS+MINUS)
 banjo_show_fps = true
 banjo_show_profiler = false
 banjo_renut_diag_gpu_shaders = false
@@ -40,10 +40,10 @@ sasrt_deko3d_diag_barriers = false
 renut_gpu_profile = 0.0
 banjo_deko3d_log_misses = false
 banjo_renut_draw_counts = false
-log_level = "off"
-log_file_writer = false
-banjo_stall_watch_seconds = 0
-banjo_stall_watch_waits = false
+log_level = "info"
+log_file_writer = true
+banjo_stall_watch_seconds = 3
+banjo_stall_watch_waits = true
 switch_profile_stacks = false
 switch_profile_stacks_ms = 20
 switch_perf_count_calls = false
@@ -87,7 +87,7 @@ kernel_handle_lookup_striped = true
 kernel_critsec_direct_futex = true
 kernel_critsec_spin = 48
 thread_mutant_acquire_fast = true
-thread_semaphore_address_wait = false
+thread_semaphore_address_wait = true
 clock_no_scaling = true
 banjo_code_blocks = false
 ssasr_gpu_vfetch_layout = false

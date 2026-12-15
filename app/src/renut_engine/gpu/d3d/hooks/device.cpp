@@ -181,7 +181,7 @@ constexpr u32 kSideBufferSize = 0x12C0;
 constexpr u32 kDeviceOffsetsMinusOne[] = {21968, 21972, 15340};
 constexpr u32 kDeviceTypeNoHardware = 2;
 constexpr u32 kDeviceOffsetGlobalQword = 11008;
-constexpr u32 kGlobalQwordVa = 0x82CCABB0;
+constexpr u32 kGlobalQwordVa = 0x84082700;
 // Hardware-path fields: two critical sections, QueryPerformanceFrequency and
 // its reciprocal as floats, and words set to -1.
 constexpr u32 kDeviceOffsetCriticalSection0 = 15348;
@@ -251,10 +251,10 @@ u16 LoadCfgU16(const u8 *p, u32 off) {
   return u16(*reinterpret_cast<const be_u16 *>(p + off));
 }
 
-constexpr u32 kGuestRenderConfigGlobalVa = 0x8413B330u;
-constexpr u32 kGuestRendererGlobalVa = 0x8413AC80u;
-constexpr u32 kGuestEngineConfigGlobalVa = 0x84123DD8u;
-constexpr u32 kGuestRealtreeConfigGlobalVa = 0x84126964u;
+constexpr u32 kGuestRenderConfigGlobalVa = 0x8413FA30u;
+constexpr u32 kGuestRendererGlobalVa = 0x8413F390u;
+constexpr u32 kGuestEngineConfigGlobalVa = 0x84128968u;
+constexpr u32 kGuestRealtreeConfigGlobalVa = 0x8412AFD4u;
 constexpr u32 kGuestTrafficConfigGlobalVa = 0x84110C4Cu;
 constexpr u32 kVtEngineConfig = 0x82165E64u;
 constexpr u32 kVtEngineServicesConfig = 0x8218794Cu;

@@ -1828,6 +1828,7 @@ extern "C" uint32_t RexSetGuestThreadCoreLayout(int main_core, uint32_t others_m
   g_guest_core_mask.store(others_mask, std::memory_order_relaxed);
   g_guest_main_core.store(main_core, std::memory_order_relaxed);
   g_guest_layout_gen.fetch_add(1, std::memory_order_acq_rel);
+  rex::kernel::NextWaitGateGeneration();
   rex::system::ApplyGuestCoreLayoutAtWait();  // the caller's own, now
   auto* kernel = rex::system::kernel_state();
   if (!kernel) return 0;
@@ -1860,7 +1861,6 @@ extern "C" bool RexSwitchSetCustomGuestThreadPlacement(int preferred_core, uint3
   bool ok = true;
   if (core_mask) ok = RexSwitchSetCurrentThreadMask(preferred_core, core_mask) && ok;
   if (priority >= 0) ok = RexSwitchSetCurrentThreadPriorityOk(priority) && ok;
-  rex::kernel::NextWaitGateGeneration();
   return ok;
 #else
   (void)preferred_core;

@@ -938,7 +938,7 @@ namespace {
 void NtWaitForSingleObjectEx_raw(PPCContext& ctx, uint8_t* base) {
   if (rex::kernel::g_wait_gate.load(std::memory_order_acquire) == ctx.host_counters[PPCContext::kWaitGateSlot] &&
       ctx.r5.u32 == 0) [[likely]] {
-    if (ctx.r6.u32 == 0 || *rex::memory::GuestPtr<const uint64_t*>(base, ctx.r6.u32) != 0)
+    if (ctx.r6.u32 == 0 || (ctx.r6.u32 >= 0x10000u && *rex::memory::GuestPtr<const uint64_t*>(base, ctx.r6.u32) != 0))
       rex::kernel::RunGuestBlockHook();
     if (REX_KERNEL_OBJECTS()->Peek(ctx.r3.u32, ctx.host_counters[PPCContext::kHandleStripeSlot],
                                    [](XObject* object) {
@@ -957,7 +957,7 @@ void NtReleaseSemaphore_raw(PPCContext& ctx, uint8_t* base) {
   constexpr uint32_t kReasons = rex::kernel::kWaitGateNotReady | rex::kernel::kWaitGateCensus |
                                 rex::kernel::kWaitGateNotes;
   const uint32_t units = ctx.r4.u32;
-  if ((rex::kernel::g_wait_gate.load(std::memory_order_relaxed) & kReasons) == 0 &&
+  if ((rex::kernel::g_wait_gate.load(std::memory_order_acquire) & kReasons) == 0 &&
       units - 1u < rex::thread::SemaphoreWord::kMost) [[likely]] {
     int32_t previous = 0;
     if (REX_KERNEL_OBJECTS()->Peek(ctx.r3.u32, ctx.host_counters[PPCContext::kHandleStripeSlot],
