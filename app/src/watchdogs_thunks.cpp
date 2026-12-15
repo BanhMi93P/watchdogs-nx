@@ -6,6 +6,11 @@
 
 REX_EXTERN(__imp__sub_83B1C740);
 REX_EXTERN(__imp__sub_8379C1A0);
+REX_EXTERN(__imp__sub_838D08A8);
+REX_EXTERN(__imp__sub_82E69C7C);
+#if defined(__SWITCH__)
+extern "C" unsigned char rex_card_groups[];
+#endif
 
 namespace watchdogs {
 
@@ -20,6 +25,16 @@ inline uint32_t ReadBE32(const uint8_t* base, uint32_t addr) {
 inline void WriteBE32(uint8_t* base, uint32_t addr, uint32_t val) {
   const uint32_t be = __builtin_bswap32(val);
   std::memcpy(base + addr, &be, 4);
+}
+
+inline void MarkCardByte(uint8_t* base, uint32_t addr) {
+  if (static_cast<int32_t>(addr) < 0) {
+    base[addr >> 12] = 0u;
+#if defined(__SWITCH__)
+    __asm__ volatile("dmb ishst" ::: "memory");
+    rex_card_groups[addr >> 18] = 0u;
+#endif
+  }
 }
 
 rex::runtime::FunctionDispatcher* g_fd = nullptr;
@@ -193,6 +208,66 @@ void wd_wrap_8379C1A0(PPCContext& ctx, uint8_t* base) {
   __imp__sub_8379C1A0(ctx, base);
 }
 
+// 0x824BEB60 / 0x824BEB68 / 0x824BEB70 (TU4): shared serializer tails inside sub_824BEB58 (vtable 0x8230F4B8).
+void wd_stream_rw_n(PPCContext& ctx, uint8_t* base, uint32_t size) {
+  const uint32_t obj = ctx.r3.u32;
+  const uint32_t buf = ctx.r4.u32;
+  const uint32_t mode = ReadBE32(base, obj + 4u);
+  const uint8_t same_endian = base[obj + 32u];
+  const uint32_t pos = ReadBE32(base, obj + 24u);
+  if (mode == 0u) {
+    for (uint32_t i = 0; i < size; ++i) {
+      const uint32_t idx = (same_endian != 0u) ? i : (size - 1u - i);
+      base[buf + i] = base[pos + idx];
+      MarkCardByte(base, buf + i);
+    }
+  } else {
+    for (uint32_t i = 0; i < size; ++i) {
+      const uint32_t idx = (same_endian != 0u) ? i : (size - 1u - i);
+      base[pos + i] = base[buf + idx];
+      MarkCardByte(base, pos + i);
+    }
+  }
+  const uint32_t next_pos = pos + size;
+  WriteBE32(base, obj + 24u, next_pos);
+  MarkCardByte(base, obj + 24u);
+  ctx.r5.s64 = static_cast<int32_t>(size);
+  ctx.r11.u64 = next_pos;
+}
+
+void wd_thunk_824BEB60(PPCContext& ctx, uint8_t* base) { wd_stream_rw_n(ctx, base, 2u); }
+void wd_thunk_824BEB68(PPCContext& ctx, uint8_t* base) { wd_stream_rw_n(ctx, base, 4u); }
+void wd_thunk_824BEB70(PPCContext& ctx, uint8_t* base) { wd_stream_rw_n(ctx, base, 8u); }
+
+// 0x8391E3A8 (TU4): addi r3, r3, 320; b 0x838D08A8 (adjustor thunk in vtable 0x8223C338+232).
+void wd_thunk_8391E3A8(PPCContext& ctx, uint8_t* base) {
+  ctx.r3.s64 = ctx.r3.s64 + 320;
+  __imp__sub_838D08A8(ctx, base);
+}
+
+// 0x82E69C30 (TU4): 25-insn vtable method tail-calling sub_82E69C7C (vtable 0x82102B78+24).
+void wd_thunk_82E69C30(PPCContext& ctx, uint8_t* base) {
+  const uint32_t obj = ctx.r3.u32;
+  const uint32_t p0 = ReadBE32(base, obj + 4u);
+  const uint32_t p1 = ReadBE32(base, p0 + 0xD8u);
+  ctx.r11.u64 = p1;
+  if (p1 == 0u) {
+    ctx.r3.s64 = 0;
+    return;
+  }
+  uint8_t flag = base[obj + 16u];
+  if (flag != 0u && base[p1 + 0x1ACu] == 0u) {
+    base[obj + 16u] = 0u;
+    MarkCardByte(base, obj + 16u);
+    flag = 0u;
+  }
+  if (flag == 0u && base[p1 + 0x1ACu] != 0u) {
+    ctx.r3.s64 = 0;
+    return;
+  }
+  __imp__sub_82E69C7C(ctx, base);
+}
+
 }  // namespace
 
 void RegisterExtraThunks(rex::runtime::FunctionDispatcher* fd) {
@@ -211,6 +286,11 @@ void RegisterExtraThunks(rex::runtime::FunctionDispatcher* fd) {
       {0x83A45180u, &wd_fix_83A45180},
       {0x83B1D350u, &wd_thunk_83B1D350},
       {0x8379C1A0u, &wd_wrap_8379C1A0},
+      {0x824BEB60u, &wd_thunk_824BEB60},
+      {0x824BEB68u, &wd_thunk_824BEB68},
+      {0x824BEB70u, &wd_thunk_824BEB70},
+      {0x8391E3A8u, &wd_thunk_8391E3A8},
+      {0x82E69C30u, &wd_thunk_82E69C30},
   };
   int count = 0;
   for (const auto& entry : kThunks) {
